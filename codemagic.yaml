@@ -16,13 +16,18 @@ workflows:
           chmod +x gradlew
       - name: Create .env from secure variable
         script: |
-          echo "GEMINI_API_KEY=$GEMINI_API_KEY" > .env
-          echo ".env created"
+          if [ -z "$GEMINI_API_KEY" ]; then
+            echo "ERROR: GEMINI_API_KEY is empty in Codemagic - check Environment Variables"
+            exit 1
+          fi
+          printf 'GEMINI_API_KEY="%s"\n' "$GEMINI_API_KEY" > .env
+          echo ".env created, key length: ${#GEMINI_API_KEY}"
       - name: Create debug keystore if missing
         script: |
           if [ ! -f debug.keystore ]; then
             keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey -keypass android -storepass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
+          ls -lh debug.keystore
       - name: Create dummy google-services.json if missing
         script: |
           if [ ! -f app/google-services.json ]; then
@@ -36,7 +41,7 @@ workflows:
     publishing:
       email:
         recipients:
-          - your_real_email@gmail.com
+          - boiremi45@gmail.com
         notify:
           success: true
           failure: true
