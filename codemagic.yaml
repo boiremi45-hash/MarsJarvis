@@ -3,6 +3,8 @@ workflows:
     name: Mars Jarvis Android
     max_build_duration: 60
     environment:
+      groups:
+        - Gemini
       java: 17
     triggering:
       events:
