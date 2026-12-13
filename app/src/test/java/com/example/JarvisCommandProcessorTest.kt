@@ -151,4 +151,21 @@ class JarvisCommandProcessorTest {
         )
         assertEquals("STOP_SCREEN_SHARE", stopShare.intentName)
     }
+
+    @Test
+    fun `api key repository uses expected key name and fallback field`() {
+        assertEquals(
+            "user_gemini_api_key",
+            com.example.data.repository.ApiKeyRepository.KEY_USER_GEMINI_API_KEY.name
+        )
+        assertNotNull(BuildConfig.GEMINI_API_KEY)
+        assertEquals(
+            null,
+            com.example.data.repository.ApiKeyRepository.normalizeBuiltInKey("GEMINI_API_KEY_DEFAULT_VALUE")
+        )
+        assertEquals(
+            "AIzaTestKey123",
+            com.example.data.repository.ApiKeyRepository.normalizeBuiltInKey("  AIzaTestKey123  ")
+        )
+    }
 }

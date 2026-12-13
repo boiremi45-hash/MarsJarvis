@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -15,15 +16,21 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Upload
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
@@ -36,18 +43,26 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.data.model.JarvisSettings
 import com.example.ui.components.HudGlassCard
 import com.example.ui.theme.ArcCyan
 import com.example.ui.theme.DangerCrimson
 import com.example.ui.theme.DeepSpaceSurface
+import com.example.ui.theme.GoldAmber
+import com.example.ui.theme.GoldPrimary
 import com.example.ui.theme.HudBorderCyan
 import com.example.ui.theme.HudBorderMuted
 import com.example.ui.theme.MarsEmber
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.SignalEmerald
+import com.example.ui.theme.StatusErrorRed
+import com.example.ui.theme.StatusSuccessGreen
+import com.example.ui.theme.StatusWarningYellow
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.viewmodel.JarvisUiState
@@ -66,9 +81,15 @@ fun SettingsScreen(
     onExportJson: () -> Unit,
     onImportJson: () -> Unit,
     onResetMemory: () -> Unit,
+    onSaveApiKey: (String) -> Unit = {},
+    onTestApiKey: (String) -> Unit = {},
+    onClearApiKey: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val settings = uiState.memory.settings
+    var apiKeyDraft by remember(uiState.savedGeminiApiKey) { mutableStateOf(uiState.savedGeminiApiKey) }
+    var showApiKey by remember { mutableStateOf(false) }
     var operatorDraft by remember(settings.operatorName) { mutableStateOf(settings.operatorName) }
     var wakeWordDraft by remember(settings.wakeWord) { mutableStateOf(settings.wakeWord) }
     var showResetDialog by remember { mutableStateOf(false) }
@@ -92,6 +113,135 @@ fun SettingsScreen(
                 style = MaterialTheme.typography.labelSmall,
                 color = TextSecondary
             )
+        }
+
+        // AI API KEY Section (Top of Settings)
+        item {
+            HudGlassCard(borderColor = HudBorderCyan) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Key,
+                        contentDescription = "AI API Key",
+                        tint = GoldPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "AI API KEY",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = GoldPrimary
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = if (uiState.hasSavedGeminiApiKey) {
+                        "Status: API Key Saved \u2713"
+                    } else {
+                        "Status: No API Key - Using built-in key"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (uiState.hasSavedGeminiApiKey) StatusSuccessGreen else StatusWarningYellow,
+                    modifier = Modifier.testTag("api_key_status_text")
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = apiKeyDraft,
+                    onValueChange = { apiKeyDraft = it },
+                    label = { Text("Gemini API Key") },
+                    placeholder = { Text("Paste your Gemini API key (AIza...)") },
+                    singleLine = true,
+                    visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(
+                            onClick = { showApiKey = !showApiKey },
+                            modifier = Modifier.testTag("toggle_api_key_visibility_button")
+                        ) {
+                            Icon(
+                                imageVector = if (showApiKey) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                contentDescription = if (showApiKey) "Hide API Key" else "Show API Key",
+                                tint = GoldPrimary
+                            )
+                        }
+                    },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = GoldPrimary,
+                        unfocusedBorderColor = HudBorderMuted,
+                        focusedLabelColor = GoldPrimary,
+                        unfocusedLabelColor = TextSecondary,
+                        cursorColor = GoldPrimary,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("gemini_api_key_input")
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Button(
+                    onClick = {
+                        onSaveApiKey(apiKeyDraft)
+                        Toast.makeText(context, "API Key Saved", Toast.LENGTH_SHORT).show()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = GoldPrimary,
+                        contentColor = ObsidianVoid
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("save_api_key_button")
+                ) {
+                    Text("Save API Key")
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { onTestApiKey(apiKeyDraft) },
+                        enabled = !uiState.isTestingApiKey,
+                        border = BorderStroke(1.dp, GoldPrimary),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("test_api_key_button")
+                    ) {
+                        if (uiState.isTestingApiKey) {
+                            CircularProgressIndicator(
+                                color = GoldPrimary,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text("Testing...", color = GoldPrimary)
+                        } else {
+                            Text("Test Key", color = GoldPrimary)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            apiKeyDraft = ""
+                            onClearApiKey()
+                        },
+                        border = BorderStroke(1.dp, GoldAmber.copy(alpha = 0.7f)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("clear_api_key_button")
+                    ) {
+                        Text("Clear Key", color = GoldAmber)
+                    }
+                }
+                uiState.apiKeyTestResult?.let { testResult ->
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = testResult.message,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (testResult.success) StatusSuccessGreen else StatusErrorRed,
+                        modifier = Modifier.testTag("api_key_test_result_text")
+                    )
+                }
+            }
         }
 
         // Operator & Wake Word Card

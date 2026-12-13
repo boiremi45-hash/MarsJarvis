@@ -3,6 +3,7 @@ package com.example.ui.viewmodel
 import android.app.Application
 import android.graphics.Bitmap
 import androidx.lifecycle.AndroidViewModel
+import com.example.ai.ApiKeyTestResult
 import com.example.ai.ScreenSuggestionOption
 import com.example.ai.SuggestedReplyOption
 import com.example.ai.UniversalExecutionPlan
@@ -116,7 +117,12 @@ data class JarvisUiState(
     val storageScanResult: StorageScanResult? = null,
     // 4. Share Screen Like Gemini (Live Screen Assist)
     val isLiveScreenSharing: Boolean = false,
-    val liveScreenObservation: String = ""
+    val liveScreenObservation: String = "",
+    // 5. User Gemini API Key Settings
+    val savedGeminiApiKey: String = "",
+    val hasSavedGeminiApiKey: Boolean = false,
+    val isTestingApiKey: Boolean = false,
+    val apiKeyTestResult: ApiKeyTestResult? = null
 )
 
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
@@ -215,4 +221,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun resetAllMemory() = controller.resetAllMemory()
     fun importJson(rawJson: String) = controller.importJson(rawJson)
     suspend fun getExportJson(): String = controller.getExportJson()
+
+    fun saveUserGeminiApiKey(apiKey: String) = controller.saveUserGeminiApiKey(apiKey)
+    fun testUserGeminiApiKey(apiKey: String) = controller.testUserGeminiApiKey(apiKey)
+    fun clearUserGeminiApiKey() = controller.clearUserGeminiApiKey()
 }

@@ -39,3 +39,7 @@ val DangerCrimsonContainer = Color(0x2EFFB800)
 val TextPrimary = Color(0xFFFFFFFF)           // Crisp White
 val TextSecondary = Color(0xFFD6C79C)         // Warm Gold-tinted light grey
 val TextMuted = Color(0xFF8C8266)             // Muted warm grey
+
+val StatusSuccessGreen = OrbEmerald           // Green for valid/saved API key status
+val StatusWarningYellow = Color(0xFFFFEB3B)   // Yellow for built-in key status
+val StatusErrorRed = Color(0xFFFF5252)        // Red for exact Google API key errors

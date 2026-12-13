@@ -1,6 +1,9 @@
 package com.example.ai
 
+import android.content.Context
 import android.util.Log
+import com.example.BuildConfig
+import com.example.data.repository.ApiKeyRepository
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -52,7 +55,9 @@ data class JarvisAiPlan(
     val actions: List<PlannedAction>
 )
 
-class JarvisAiPlanner {
+class JarvisAiPlanner(context: Context? = null) {
+
+    private val apiKeyRepository = context?.applicationContext?.let { ApiKeyRepository(it) }
 
     private val actionSchema = Schema.obj(
         properties = mapOf(
@@ -117,41 +122,41 @@ class JarvisAiPlanner {
         )
     )
 
+    private val systemPromptText = """
+        You are Mars Jarvis, an intelligent personal Android AI OS.
+        Translate the operator's natural-language request into concrete actions using the JSON schema.
+        Action parameter rules:
+        - CREATE_NOTE: stringArg1 = note text
+        - SEARCH_NOTES: stringArg1 = search query
+        - DELETE_NOTE: stringArg1 = matching title/content or "last"
+        - ADD_TASK: stringArg1 = task title, stringArg2 = CRITICAL | HIGH | MEDIUM | LOW
+        - COMPLETE_TASK: stringArg1 = matching task title
+        - DELETE_TASK: stringArg1 = matching task title
+        - ADD_RESEARCH: stringArg1 = topic/summary
+        - OPEN_APP: stringArg1 = installed app name (pick closest match from installed apps list)
+        - FLASHLIGHT: stringArg2 = "on" | "off" | "toggle"
+        - SET_VOLUME: stringArg2 = "media" | "ring" | "alarm", intArg1 = 0..100 (if percentage given) or stringArg3 = "up"|"down"|"mute"|"max"
+        - MEDIA_CONTROL: stringArg1 = "play_pause"|"play"|"pause"|"next"|"previous"|"stop"
+        - SET_ALARM: intArg1 = hour (0-23), intArg2 = minute (0-59), stringArg1 = label
+        - SET_TIMER: intArg1 = total seconds, stringArg1 = label
+        - CALENDAR_EVENT: stringArg1 = title, stringArg2 = description
+        - DIAL_CALL: stringArg1 = phone number
+        - SEND_SMS: stringArg1 = phone/recipient, stringArg2 = message body
+        - SEND_EMAIL: stringArg1 = email, stringArg2 = subject, stringArg3 = body
+        - WEB_SEARCH: stringArg1 = search query
+        - OPEN_URL: stringArg1 = url
+        - MAPS_NAVIGATE: stringArg1 = destination/place, boolArg = true for turn-by-turn navigation, false to view on map
+        - OPEN_CAMERA: boolArg = true for video, false for photo
+        - OPEN_SETTINGS: stringArg1 = wifi|internet|bluetooth|display|sound|battery|location|accessibility|notifications|assistant|main
+        - COPY_CLIPBOARD: stringArg1 = text to copy
+        - ACCESSIBILITY_ACTION: stringArg1 = read_screen|click_text|scroll_down|scroll_up|type_text|back|home|recents|notifications|quick_settings|lock_screen, stringArg2 = target text or text to type
+        - NOTIFICATION_ACTION: stringArg1 = read|dismiss_all
+        - NAVIGATE_TAB: stringArg1 = HOME|DEVICE|MEMORY|TASKS|VOICE|SETTINGS
+        - If the user asks a general knowledge question or chats without needing a device action, return actions = [{"type":"NONE"}] and answer clearly in spokenResponse.
+    """.trimIndent()
+
     private val systemPrompt = content("system") {
-        text(
-            """
-            You are Mars Jarvis, an intelligent personal Android AI OS.
-            Translate the operator's natural-language request into concrete actions using the JSON schema.
-            Action parameter rules:
-            - CREATE_NOTE: stringArg1 = note text
-            - SEARCH_NOTES: stringArg1 = search query
-            - DELETE_NOTE: stringArg1 = matching title/content or "last"
-            - ADD_TASK: stringArg1 = task title, stringArg2 = CRITICAL | HIGH | MEDIUM | LOW
-            - COMPLETE_TASK: stringArg1 = matching task title
-            - DELETE_TASK: stringArg1 = matching task title
-            - ADD_RESEARCH: stringArg1 = topic/summary
-            - OPEN_APP: stringArg1 = installed app name (pick closest match from installed apps list)
-            - FLASHLIGHT: stringArg2 = "on" | "off" | "toggle"
-            - SET_VOLUME: stringArg2 = "media" | "ring" | "alarm", intArg1 = 0..100 (if percentage given) or stringArg3 = "up"|"down"|"mute"|"max"
-            - MEDIA_CONTROL: stringArg1 = "play_pause"|"play"|"pause"|"next"|"previous"|"stop"
-            - SET_ALARM: intArg1 = hour (0-23), intArg2 = minute (0-59), stringArg1 = label
-            - SET_TIMER: intArg1 = total seconds, stringArg1 = label
-            - CALENDAR_EVENT: stringArg1 = title, stringArg2 = description
-            - DIAL_CALL: stringArg1 = phone number
-            - SEND_SMS: stringArg1 = phone/recipient, stringArg2 = message body
-            - SEND_EMAIL: stringArg1 = email, stringArg2 = subject, stringArg3 = body
-            - WEB_SEARCH: stringArg1 = search query
-            - OPEN_URL: stringArg1 = url
-            - MAPS_NAVIGATE: stringArg1 = destination/place, boolArg = true for turn-by-turn navigation, false to view on map
-            - OPEN_CAMERA: boolArg = true for video, false for photo
-            - OPEN_SETTINGS: stringArg1 = wifi|internet|bluetooth|display|sound|battery|location|accessibility|notifications|assistant|main
-            - COPY_CLIPBOARD: stringArg1 = text to copy
-            - ACCESSIBILITY_ACTION: stringArg1 = read_screen|click_text|scroll_down|scroll_up|type_text|back|home|recents|notifications|quick_settings|lock_screen, stringArg2 = target text or text to type
-            - NOTIFICATION_ACTION: stringArg1 = read|dismiss_all
-            - NAVIGATE_TAB: stringArg1 = HOME|DEVICE|MEMORY|TASKS|VOICE|SETTINGS
-            - If the user asks a general knowledge question or chats without needing a device action, return actions = [{"type":"NONE"}] and answer clearly in spokenResponse.
-            """.trimIndent()
-        )
+        text(systemPromptText)
     }
 
     private fun buildConfig(level: ThinkingLevel) = generationConfig {
@@ -196,15 +201,28 @@ class JarvisAiPlanner {
             - Installed Apps (sample): ${installedAppsSample.take(40).joinToString(", ")}
         """.trimIndent()
 
-        val rawJson = runWithFallback { model ->
-            val buffer = StringBuilder()
-            model.generateContentStream(contextPrompt).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    buffer.append(delta)
+        val effectiveKey = apiKeyRepository?.getEffectiveApiKey()
+            ?: ApiKeyRepository.normalizeBuiltInKey(BuildConfig.GEMINI_API_KEY)
+
+        val rawJson = if (effectiveKey != null) {
+            DirectGeminiClient.generateContentWithKey(
+                apiKey = effectiveKey,
+                systemInstruction = systemPromptText,
+                userText = contextPrompt,
+                responseMimeType = "application/json",
+                maxOutputTokens = 4096
+            )
+        } else {
+            runWithFallback { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(contextPrompt).collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        buffer.append(delta)
+                    }
                 }
+                buffer.toString()
             }
-            buffer.toString()
         }
 
         if (rawJson.isBlank()) {

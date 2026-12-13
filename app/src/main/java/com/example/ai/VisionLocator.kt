@@ -3,6 +3,7 @@ package com.example.ai
 import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
+import com.example.data.repository.ApiKeyRepository
 import com.example.system.JarvisSystemBridge
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
@@ -63,6 +64,8 @@ data class SuggestedReplyOption(
 )
 
 class VisionLocator(private val context: Context) {
+
+    private val apiKeyRepository = ApiKeyRepository(context.applicationContext)
 
     private val locateSchema = Schema.obj(
         properties = mapOf(
@@ -144,27 +147,39 @@ class VisionLocator(private val context: Context) {
                 errorMessage = "Screen capture is unavailable. Please enable Screen Vision or Accessibility."
             )
 
+        val promptText = """
+            Look at this Android phone screenshot.
+            I need to perform action "$actionVerb" on target: "$targetDescription".
+            Locate the center of the matching button, icon, text field, search bar, heart/like icon, profile icon, play button, video thumbnail, or list item.
+            Return normalized coordinates xNorm (0..1000) and yNorm (0..1000).
+            If the target is not visible on screen, set found = false and xNorm = 0, yNorm = 0.
+            Use clear, professional English for labelSeen.
+        """.trimIndent()
+
         val prompt = content {
             image(bitmap)
-            text(
-                """
-                Look at this Android phone screenshot.
-                I need to perform action "$actionVerb" on target: "$targetDescription".
-                Locate the center of the matching button, icon, text field, search bar, heart/like icon, profile icon, play button, video thumbnail, or list item.
-                Return normalized coordinates xNorm (0..1000) and yNorm (0..1000).
-                If the target is not visible on screen, set found = false and xNorm = 0, yNorm = 0.
-                Use clear, professional English for labelSeen.
-                """.trimIndent()
-            )
+            text(promptText)
         }
 
         return try {
-            val rawJson = runWithFallback { model ->
-                val buffer = StringBuilder()
-                model.generateContentStream(prompt).collect { chunk ->
-                    chunk.text?.let { buffer.append(it) }
+            val savedOrBuiltInKey = apiKeyRepository.getEffectiveApiKey()
+            val rawJson = if (savedOrBuiltInKey != null) {
+                DirectGeminiClient.generateContentWithKey(
+                    apiKey = savedOrBuiltInKey,
+                    userText = promptText,
+                    imageBitmap = bitmap,
+                    responseMimeType = "application/json",
+                    responseSchemaJson = locateRestSchema,
+                    maxOutputTokens = 1024
+                )
+            } else {
+                runWithFallback { model ->
+                    val buffer = StringBuilder()
+                    model.generateContentStream(prompt).collect { chunk ->
+                        chunk.text?.let { buffer.append(it) }
+                    }
+                    buffer.toString()
                 }
-                buffer.toString()
             }
             if (rawJson.isBlank()) {
                 return VisionTargetResult(false, 0, 0, 0, 0, "", "Vision analysis returned an empty response.")
@@ -222,28 +237,40 @@ class VisionLocator(private val context: Context) {
             ScreenSuggestionOption(index + 1, node.label, node.centerX, node.centerY)
         }
 
-        val visionModel = Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = buildConfig(ThinkingLevel.MINIMAL, optionsSchema)
-        )
-        val prompt = content {
-            image(bitmap)
-            text(
-                """
-                Look at this Android phone screenshot.
-                List up to $maxItems prominent clickable buttons, tabs, or icons visible on screen (for example: Settings, Search, Profile, Like, Share, More).
-                Use clear, concise English labels and return normalized center coordinates (0..1000).
-                """.trimIndent()
-            )
-        }
+        val promptText = """
+            Look at this Android phone screenshot.
+            List up to $maxItems prominent clickable buttons, tabs, or icons visible on screen (for example: Settings, Search, Profile, Like, Share, More).
+            Use clear, concise English labels and return normalized center coordinates (0..1000).
+        """.trimIndent()
 
+        val savedOrBuiltInKey = apiKeyRepository.getEffectiveApiKey()
         val visionOptions = runCatching {
             withTimeout(15_000L) {
-                val buf = StringBuilder()
-                visionModel.generateContentStream(prompt).collect { chunk ->
-                    chunk.text?.let { buf.append(it) }
+                val rawJson = if (savedOrBuiltInKey != null) {
+                    DirectGeminiClient.generateContentWithKey(
+                        apiKey = savedOrBuiltInKey,
+                        userText = promptText,
+                        imageBitmap = bitmap,
+                        responseMimeType = "application/json",
+                        responseSchemaJson = optionsRestSchema,
+                        maxOutputTokens = 1024
+                    )
+                } else {
+                    val visionModel = Firebase.ai.generativeModel(
+                        modelName = "gemini-3.5-flash-lite",
+                        generationConfig = buildConfig(ThinkingLevel.MINIMAL, optionsSchema)
+                    )
+                    val prompt = content {
+                        image(bitmap)
+                        text(promptText)
+                    }
+                    val buf = StringBuilder()
+                    visionModel.generateContentStream(prompt).collect { chunk ->
+                        chunk.text?.let { buf.append(it) }
+                    }
+                    buf.toString()
                 }
-                val root = JSONObject(buf.toString())
+                val root = JSONObject(rawJson)
                 val arr = root.optJSONArray("options")
                 val dm = context.resources.displayMetrics
                 val screenW = dm.widthPixels.coerceAtLeast(bitmap.width)
@@ -275,10 +302,6 @@ class VisionLocator(private val context: Context) {
         senderName: String,
         messageText: String
     ): List<SuggestedReplyOption> {
-        val model = Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = buildConfig(ThinkingLevel.MINIMAL, repliesSchema)
-        )
         val prompt = """
             You are helping reply to a message in clear, professional English ONLY (strictly no slang and no Pidgin).
             App: $appLabel
@@ -290,13 +313,29 @@ class VisionLocator(private val context: Context) {
             3) formalReply: courteous and professional.
         """.trimIndent()
 
+        val savedOrBuiltInKey = apiKeyRepository.getEffectiveApiKey()
         val generated = runCatching {
             withTimeout(14_000L) {
-                val buf = StringBuilder()
-                model.generateContentStream(prompt).collect { chunk ->
-                    chunk.text?.let { buf.append(it) }
+                val rawJson = if (savedOrBuiltInKey != null) {
+                    DirectGeminiClient.generateContentWithKey(
+                        apiKey = savedOrBuiltInKey,
+                        userText = prompt,
+                        responseMimeType = "application/json",
+                        responseSchemaJson = repliesRestSchema,
+                        maxOutputTokens = 512
+                    )
+                } else {
+                    val model = Firebase.ai.generativeModel(
+                        modelName = "gemini-3.5-flash-lite",
+                        generationConfig = buildConfig(ThinkingLevel.MINIMAL, repliesSchema)
+                    )
+                    val buf = StringBuilder()
+                    model.generateContentStream(prompt).collect { chunk ->
+                        chunk.text?.let { buf.append(it) }
+                    }
+                    buf.toString()
                 }
-                val root = JSONObject(buf.toString())
+                val root = JSONObject(rawJson)
                 val shortText = root.optString("shortReply").trim()
                 val funnyText = root.optString("funnyReply").trim()
                 val formalText = root.optString("formalReply").trim()
@@ -322,33 +361,42 @@ class VisionLocator(private val context: Context) {
         screenLines: List<String>,
         previousSummary: String
     ): String {
-        val model = Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = generationConfig {
-                maxOutputTokens = 256
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
-            }
-        )
-        val prompt = content {
-            image(bitmap)
-            text(
-                """
-                You are Mars, a calm and intelligent screen assistant.
-                Active package: ${activePackage.ifBlank { "Android screen" }}
-                Visible labels: ${screenLines.take(10).joinToString(" | ").ifBlank { "none" }}
-                Previous spoken observation: ${previousSummary.ifBlank { "none" }}
-                Describe in ONE short sentence in clear, professional English (no slang, no Pidgin) what app and content the user is currently viewing, e.g., "I can see you are on YouTube searching for Davido." or "I can see your WhatsApp chat list is open."
-                If the screen is still identical to the previous observation, return exactly: SAME_SCREEN
-                """.trimIndent()
-            )
-        }
+        val promptText = """
+            You are Mars, a calm and intelligent screen assistant.
+            Active package: ${activePackage.ifBlank { "Android screen" }}
+            Visible labels: ${screenLines.take(10).joinToString(" | ").ifBlank { "none" }}
+            Previous spoken observation: ${previousSummary.ifBlank { "none" }}
+            Describe in ONE short sentence in clear, professional English (no slang, no Pidgin) what app and content the user is currently viewing, e.g., "I can see you are on YouTube searching for Davido." or "I can see your WhatsApp chat list is open."
+            If the screen is still identical to the previous observation, return exactly: SAME_SCREEN
+        """.trimIndent()
+        val savedOrBuiltInKey = apiKeyRepository.getEffectiveApiKey()
         return runCatching {
             withTimeout(12_000L) {
-                val buf = StringBuilder()
-                model.generateContentStream(prompt).collect { chunk ->
-                    chunk.text?.let { buf.append(it) }
+                if (savedOrBuiltInKey != null) {
+                    DirectGeminiClient.generateContentWithKey(
+                        apiKey = savedOrBuiltInKey,
+                        userText = promptText,
+                        imageBitmap = bitmap,
+                        maxOutputTokens = 256
+                    ).trim()
+                } else {
+                    val model = Firebase.ai.generativeModel(
+                        modelName = "gemini-3.5-flash-lite",
+                        generationConfig = generationConfig {
+                            maxOutputTokens = 256
+                            thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
+                        }
+                    )
+                    val prompt = content {
+                        image(bitmap)
+                        text(promptText)
+                    }
+                    val buf = StringBuilder()
+                    model.generateContentStream(prompt).collect { chunk ->
+                        chunk.text?.let { buf.append(it) }
+                    }
+                    buf.toString().trim()
                 }
-                buf.toString().trim()
             }
         }.getOrElse { "" }
     }
@@ -357,6 +405,28 @@ class VisionLocator(private val context: Context) {
         bitmap: Bitmap,
         question: String = "Identify the objects, readable text, and practical context clearly in professional English."
     ): String {
+        val promptText = """
+            You are Mars Jarvis Neural Lens.
+            Analyze this image concisely in clear, professional English only (no slang):
+            $question
+        """.trimIndent()
+        val savedOrBuiltInKey = apiKeyRepository.getEffectiveApiKey()
+        if (savedOrBuiltInKey != null) {
+            return try {
+                DirectGeminiClient.generateContentWithKey(
+                    apiKey = savedOrBuiltInKey,
+                    userText = promptText,
+                    imageBitmap = bitmap,
+                    maxOutputTokens = 1024
+                ).ifBlank { "Neural Lens could not extract details from this image." }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Neural Lens direct API scan failed", e)
+                "Neural Lens error: ${e.localizedMessage ?: "Unable to analyze image."}"
+            }
+        }
+
         val textModelPrimary = Firebase.ai.generativeModel(
             modelName = "gemini-4-hydrogen",
             generationConfig = generationConfig {
@@ -373,13 +443,7 @@ class VisionLocator(private val context: Context) {
         )
         val prompt = content {
             image(bitmap)
-            text(
-                """
-                You are Mars Jarvis Neural Lens.
-                Analyze this image concisely in clear, professional English only (no slang):
-                $question
-                """.trimIndent()
-            )
+            text(promptText)
         }
         return try {
             val out = try {
@@ -444,5 +508,69 @@ class VisionLocator(private val context: Context) {
                 TRANSIENT_PHRASES.any { it in msg }
         }
         return false
+    }
+
+    private val locateRestSchema: JSONObject by lazy {
+        JSONObject().apply {
+            put("type", "OBJECT")
+            put(
+                "properties",
+                JSONObject().apply {
+                    put("found", JSONObject().put("type", "BOOLEAN"))
+                    put("xNorm", JSONObject().put("type", "INTEGER"))
+                    put("yNorm", JSONObject().put("type", "INTEGER"))
+                    put("labelSeen", JSONObject().put("type", "STRING"))
+                }
+            )
+            put("required", org.json.JSONArray(listOf("found", "xNorm", "yNorm", "labelSeen")))
+        }
+    }
+
+    private val optionsRestSchema: JSONObject by lazy {
+        JSONObject().apply {
+            put("type", "OBJECT")
+            put(
+                "properties",
+                JSONObject().apply {
+                    put(
+                        "options",
+                        JSONObject().apply {
+                            put("type", "ARRAY")
+                            put(
+                                "items",
+                                JSONObject().apply {
+                                    put("type", "OBJECT")
+                                    put(
+                                        "properties",
+                                        JSONObject().apply {
+                                            put("label", JSONObject().put("type", "STRING"))
+                                            put("xNorm", JSONObject().put("type", "INTEGER"))
+                                            put("yNorm", JSONObject().put("type", "INTEGER"))
+                                        }
+                                    )
+                                    put("required", org.json.JSONArray(listOf("label", "xNorm", "yNorm")))
+                                }
+                            )
+                        }
+                    )
+                }
+            )
+            put("required", org.json.JSONArray(listOf("options")))
+        }
+    }
+
+    private val repliesRestSchema: JSONObject by lazy {
+        JSONObject().apply {
+            put("type", "OBJECT")
+            put(
+                "properties",
+                JSONObject().apply {
+                    put("shortReply", JSONObject().put("type", "STRING"))
+                    put("funnyReply", JSONObject().put("type", "STRING"))
+                    put("formalReply", JSONObject().put("type", "STRING"))
+                }
+            )
+            put("required", org.json.JSONArray(listOf("shortReply", "funnyReply", "formalReply")))
+        }
     }
 }

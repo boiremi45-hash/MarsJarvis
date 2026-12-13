@@ -782,7 +782,10 @@ private fun JarvisSectionContent(
                 onReloadMemory = viewModel::loadMemory,
                 onExportJson = onExportJson,
                 onImportJson = onImportJson,
-                onResetMemory = viewModel::resetAllMemory
+                onResetMemory = viewModel::resetAllMemory,
+                onSaveApiKey = viewModel::saveUserGeminiApiKey,
+                onTestApiKey = viewModel::testUserGeminiApiKey,
+                onClearApiKey = viewModel::clearUserGeminiApiKey
             )
         }
     }

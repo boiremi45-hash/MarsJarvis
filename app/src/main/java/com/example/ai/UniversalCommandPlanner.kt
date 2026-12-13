@@ -1,7 +1,9 @@
 package com.example.ai
 
+import android.content.Context
 import android.util.Log
 import com.example.data.model.ContextStepMemory
+import com.example.data.repository.ApiKeyRepository
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -113,7 +115,9 @@ data class UniversalExecutionPlan(
     val steps: List<UniversalPlanStep>
 )
 
-class UniversalCommandPlanner {
+class UniversalCommandPlanner(context: Context) {
+
+    private val apiKeyRepository = ApiKeyRepository(context.applicationContext)
 
     private val stepSchema = Schema.obj(
         properties = mapOf(
@@ -140,43 +144,43 @@ class UniversalCommandPlanner {
         )
     )
 
-    private val systemPrompt = content("system") {
-        text(
-            """
-            You are Mars Jarvis Universal Multi-Command Planner v2.
-            ALL summaries and step descriptions MUST be written in clear, professional English ONLY (no Pidgin, no slang).
-            Break ANY single or multi-step user command into a clean sequential checklist plan that works across ANY Android app (TikTok, WhatsApp, Instagram, YouTube, Facebook, Chrome, Settings, Gallery, Camera, Spotify, etc.).
+    private val systemPromptText = """
+        You are Mars Jarvis Universal Multi-Command Planner v2.
+        ALL summaries and step descriptions MUST be written in clear, professional English ONLY (no Pidgin, no slang).
+        Break ANY single or multi-step user command into a clean sequential checklist plan that works across ANY Android app (TikTok, WhatsApp, Instagram, YouTube, Facebook, Chrome, Settings, Gallery, Camera, Spotify, etc.).
 
-            Rules:
-            1. Use ONLY the UniversalVerb enum values.
-            2. Map natural language dynamically to the closest app, screen target, or system toggle:
-               - "open tiktok, go to profile, scroll, like first video, go home, lock phone" ->
-                 1: OPEN target="TikTok"
-                 2: GO_TO target="Profile"
-                 3: SCROLL_DOWN target="feed"
-                 4: LIKE target="first video heart"
-                 5: HOME target="home"
-                 6: LOCK target="phone"
-               - "open whatsapp, search John, send 'hello', go home" ->
-                 1: OPEN target="WhatsApp"
-                 2: SEARCH target="John"
-                 3: TAP target="John"
-                 4: SEND target="Send" value="hello" (isDangerous=true)
-                 5: HOME target="home"
-               - "turn on wifi, open youtube, search Davido, play first video, increase volume" ->
-                 1: TURN_ON target="wifi"
-                 2: OPEN target="YouTube"
-                 3: SEARCH target="Davido"
-                 4: PLAY target="first video"
-                 5: INCREASE target="volume"
-               - If user is currently inside an active app (Active App Package) and says "leave this app, do X on WhatsApp, and come back" (or "come back"): finish the steps in WhatsApp, then add a final OPEN step targeting the Active App Package name so Mars returns the user seamlessly!
-            3. Resolve pronouns like "it", "that", "first one", "him", "her" using the provided recent 5 Context Memory steps!
-            4. Mark isDangerous=true for SEND, POST, DELETE, FOLLOW, PAY, CALL, MESSAGE. Mark isDangerous=false for OPEN, GO_TO, TAP, CLICK, SCROLL_*, SWIPE, SEARCH, LIKE, PLAY, PAUSE, NEXT, PREVIOUS, BACK, HOME, SCREENSHOT, TURN_ON, TURN_OFF, INCREASE, DECREASE, CREATE_NOTE, ADD_TASK, SET_ALARM, SET_TIMER.
-            5. For TURN_ON / TURN_OFF: target should be flashlight, wifi, bluetooth, location, battery, sound, or display.
-            6. For SET_TIMER: put total seconds in value (e.g., "300" for 5 minutes) and label in target.
-            7. For SET_ALARM: put "HH:MM" (24h) in value and label in target.
-            """.trimIndent()
-        )
+        Rules:
+        1. Use ONLY the UniversalVerb enum values.
+        2. Map natural language dynamically to the closest app, screen target, or system toggle:
+           - "open tiktok, go to profile, scroll, like first video, go home, lock phone" ->
+             1: OPEN target="TikTok"
+             2: GO_TO target="Profile"
+             3: SCROLL_DOWN target="feed"
+             4: LIKE target="first video heart"
+             5: HOME target="home"
+             6: LOCK target="phone"
+           - "open whatsapp, search John, send 'hello', go home" ->
+             1: OPEN target="WhatsApp"
+             2: SEARCH target="John"
+             3: TAP target="John"
+             4: SEND target="Send" value="hello" (isDangerous=true)
+             5: HOME target="home"
+           - "turn on wifi, open youtube, search Davido, play first video, increase volume" ->
+             1: TURN_ON target="wifi"
+             2: OPEN target="YouTube"
+             3: SEARCH target="Davido"
+             4: PLAY target="first video"
+             5: INCREASE target="volume"
+           - If user is currently inside an active app (Active App Package) and says "leave this app, do X on WhatsApp, and come back" (or "come back"): finish the steps in WhatsApp, then add a final OPEN step targeting the Active App Package name so Mars returns the user seamlessly!
+        3. Resolve pronouns like "it", "that", "first one", "him", "her" using the provided recent 5 Context Memory steps!
+        4. Mark isDangerous=true for SEND, POST, DELETE, FOLLOW, PAY, CALL, MESSAGE. Mark isDangerous=false for OPEN, GO_TO, TAP, CLICK, SCROLL_*, SWIPE, SEARCH, LIKE, PLAY, PAUSE, NEXT, PREVIOUS, BACK, HOME, SCREENSHOT, TURN_ON, TURN_OFF, INCREASE, DECREASE, CREATE_NOTE, ADD_TASK, SET_ALARM, SET_TIMER.
+        5. For TURN_ON / TURN_OFF: target should be flashlight, wifi, bluetooth, location, battery, sound, or display.
+        6. For SET_TIMER: put total seconds in value (e.g., "300" for 5 minutes) and label in target.
+        7. For SET_ALARM: put "HH:MM" (24h) in value and label in target.
+    """.trimIndent()
+
+    private val systemPrompt = content("system") {
+        text(systemPromptText)
     }
 
     private fun buildConfig(level: ThinkingLevel) = generationConfig {
@@ -228,15 +232,27 @@ class UniversalCommandPlanner {
             $contextBlock
         """.trimIndent()
 
-        val rawJson = runWithFallback { model ->
-            val buffer = StringBuilder()
-            model.generateContentStream(promptText).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    buffer.append(delta)
+        val savedOrBuiltInKey = apiKeyRepository.getEffectiveApiKey()
+        val rawJson = if (savedOrBuiltInKey != null) {
+            DirectGeminiClient.generateContentWithKey(
+                apiKey = savedOrBuiltInKey,
+                systemInstruction = systemPromptText,
+                userText = promptText,
+                responseMimeType = "application/json",
+                responseSchemaJson = planRestSchema,
+                maxOutputTokens = 4096
+            )
+        } else {
+            runWithFallback { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(promptText).collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        buffer.append(delta)
+                    }
                 }
+                buffer.toString()
             }
-            buffer.toString()
         }
 
         if (rawJson.isBlank()) {
@@ -304,6 +320,52 @@ class UniversalCommandPlanner {
                 TRANSIENT_PHRASES.any { it in msg }
         }
         return false
+    }
+
+    private val planRestSchema: JSONObject by lazy {
+        JSONObject().apply {
+            put("type", "OBJECT")
+            put(
+                "properties",
+                JSONObject().apply {
+                    put("summary", JSONObject().put("type", "STRING"))
+                    put(
+                        "steps",
+                        JSONObject().apply {
+                            put("type", "ARRAY")
+                            put(
+                                "items",
+                                JSONObject().apply {
+                                    put("type", "OBJECT")
+                                    put(
+                                        "properties",
+                                        JSONObject().apply {
+                                            put("stepNumber", JSONObject().put("type", "INTEGER"))
+                                            put(
+                                                "verb",
+                                                JSONObject().apply {
+                                                    put("type", "STRING")
+                                                    put("enum", org.json.JSONArray(UniversalVerb.entries.map { it.name }))
+                                                }
+                                            )
+                                            put("target", JSONObject().put("type", "STRING"))
+                                            put("value", JSONObject().put("type", "STRING"))
+                                            put("description", JSONObject().put("type", "STRING"))
+                                            put("isDangerous", JSONObject().put("type", "BOOLEAN"))
+                                        }
+                                    )
+                                    put(
+                                        "required",
+                                        org.json.JSONArray(listOf("stepNumber", "verb", "target", "description", "isDangerous"))
+                                    )
+                                }
+                            )
+                        }
+                    )
+                }
+            )
+            put("required", org.json.JSONArray(listOf("summary", "steps")))
+        }
     }
 
     companion object {

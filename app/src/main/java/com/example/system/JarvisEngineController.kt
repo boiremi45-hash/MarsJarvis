@@ -12,6 +12,7 @@ import android.os.VibratorManager
 import android.provider.Settings
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.example.ai.DirectGeminiClient
 import com.example.ai.PlanStepStatus
 import com.example.ai.ScreenSuggestionOption
 import com.example.ai.SuggestedReplyOption
@@ -28,6 +29,7 @@ import com.example.data.model.JarvisTask
 import com.example.data.model.ResearchItem
 import com.example.data.model.TaskPriority
 import com.example.data.model.UniversalCommandRun
+import com.example.data.repository.ApiKeyRepository
 import com.example.data.repository.JarvisMemoryRepository
 import com.example.ui.viewmodel.AiRoutingState
 import com.example.ui.viewmodel.IncomingMessageAlert
@@ -60,10 +62,11 @@ class JarvisEngineController private constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val repository = JarvisMemoryRepository(appContext)
+    private val apiKeyRepository = ApiKeyRepository(appContext)
     private val deviceExecutor = DeviceControlExecutor(appContext)
     private val visionLocator = VisionLocator(appContext)
     private val storageScanner = StorageScanner(appContext)
-    private val universalPlanner = UniversalCommandPlanner()
+    private val universalPlanner = UniversalCommandPlanner(appContext)
     private val stepExecutor = UniversalStepExecutor(appContext, deviceExecutor, visionLocator)
 
     private var planExecutionJob: Job? = null
@@ -166,8 +169,62 @@ class JarvisEngineController private constructor(
                 _uiState.update { it.copy(lastVisionTarget = pt) }
             }
         }
+        scope.launch {
+            apiKeyRepository.savedApiKeyFlow.collect { savedKey ->
+                _uiState.update {
+                    it.copy(
+                        savedGeminiApiKey = savedKey.orEmpty(),
+                        hasSavedGeminiApiKey = !savedKey.isNullOrBlank()
+                    )
+                }
+            }
+        }
         loadMemory()
         refreshDeviceSystemStatus()
+    }
+
+    fun saveUserGeminiApiKey(rawKey: String) {
+        scope.launch {
+            apiKeyRepository.saveApiKey(rawKey)
+            _uiState.update {
+                it.copy(
+                    savedGeminiApiKey = rawKey.trim(),
+                    hasSavedGeminiApiKey = rawKey.trim().isNotBlank(),
+                    apiKeyTestResult = null
+                )
+            }
+        }
+    }
+
+    fun testUserGeminiApiKey(enteredKey: String) {
+        scope.launch {
+            _uiState.update {
+                it.copy(
+                    isTestingApiKey = true,
+                    apiKeyTestResult = null
+                )
+            }
+            val result = DirectGeminiClient.testApiKey(enteredKey)
+            _uiState.update {
+                it.copy(
+                    isTestingApiKey = false,
+                    apiKeyTestResult = result
+                )
+            }
+        }
+    }
+
+    fun clearUserGeminiApiKey() {
+        scope.launch {
+            apiKeyRepository.clearApiKey()
+            _uiState.update {
+                it.copy(
+                    savedGeminiApiKey = "",
+                    hasSavedGeminiApiKey = false,
+                    apiKeyTestResult = null
+                )
+            }
+        }
     }
 
     // --- Live Typewriting Caption Lifecycle ---
@@ -515,7 +572,7 @@ class JarvisEngineController private constructor(
                 val acc = JarvisSystemBridge.getAccessibilityService()
                 val typed = acc?.typeIntoField(reply.text, "message") == true ||
                     acc?.typeIntoFocusedField(reply.text) == true
-                if (typed && acc != null) {
+                if (typed) {
                     delay(350L)
                     acc.clickNodeByTarget("Send")
                 }
