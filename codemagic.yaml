@@ -14,12 +14,15 @@ workflows:
       - name: Set executable permission for gradlew
         script: |
           chmod +x gradlew
+      - name: Create .env from secure variable
+        script: |
+          echo "GEMINI_API_KEY=$GEMINI_API_KEY" > .env
+          echo ".env created"
       - name: Create debug keystore if missing
         script: |
           if [ ! -f debug.keystore ]; then
             keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey -keypass android -storepass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
-          ls -lh debug.keystore
       - name: Create dummy google-services.json if missing
         script: |
           if [ ! -f app/google-services.json ]; then
