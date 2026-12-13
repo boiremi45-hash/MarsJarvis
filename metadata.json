@@ -1,0 +1,6 @@
+{
+  "name": "Mars Jarvis",
+  "description": "Futuristic voice-activated personal AI operating system with Universal Multi-Command Engine v2, Vision + Accessibility automation, and local jarvis_data.json memory.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

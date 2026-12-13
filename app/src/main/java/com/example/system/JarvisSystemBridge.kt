@@ -1,0 +1,198 @@
+package com.example.system
+
+import android.app.Notification
+import android.app.PendingIntent
+import android.app.RemoteInput
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.os.Bundle
+import android.provider.Settings
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.lang.ref.WeakReference
+import java.util.concurrent.ConcurrentHashMap
+
+data class ActiveNotificationInfo(
+    val key: String,
+    val appPackage: String,
+    val appLabel: String,
+    val title: String,
+    val text: String,
+    val postTime: Long,
+    val isMessageLike: Boolean = false,
+    val canDirectReply: Boolean = false
+)
+
+data class NotificationReplyHandle(
+    val contentIntent: PendingIntent?,
+    val replyAction: Notification.Action?,
+    val remoteInputs: Array<RemoteInput>?
+)
+
+object JarvisSystemBridge {
+
+    private var accessibilityServiceRef: WeakReference<JarvisAccessibilityService>? = null
+    private var notificationServiceRef: WeakReference<JarvisNotificationListenerService>? = null
+    private var screenCaptureServiceRef: WeakReference<JarvisScreenCaptureService>? = null
+
+    private val notificationHandles = ConcurrentHashMap<String, NotificationReplyHandle>()
+
+    private val _accessibilityConnected = MutableStateFlow(false)
+    val accessibilityConnected: StateFlow<Boolean> = _accessibilityConnected.asStateFlow()
+
+    private val _notificationConnected = MutableStateFlow(false)
+    val notificationConnected: StateFlow<Boolean> = _notificationConnected.asStateFlow()
+
+    private val _screenCaptureReady = MutableStateFlow(false)
+    val screenCaptureReady: StateFlow<Boolean> = _screenCaptureReady.asStateFlow()
+
+    private val _activeScreenPackage = MutableStateFlow("")
+    val activeScreenPackage: StateFlow<String> = _activeScreenPackage.asStateFlow()
+
+    private val _lastScreenLines = MutableStateFlow<List<String>>(emptyList())
+    val lastScreenLines: StateFlow<List<String>> = _lastScreenLines.asStateFlow()
+
+    private val _activeNotifications = MutableStateFlow<List<ActiveNotificationInfo>>(emptyList())
+    val activeNotifications: StateFlow<List<ActiveNotificationInfo>> = _activeNotifications.asStateFlow()
+
+    private val _incomingMessageEvents = MutableSharedFlow<ActiveNotificationInfo>(extraBufferCapacity = 16)
+    val incomingMessageEvents: SharedFlow<ActiveNotificationInfo> = _incomingMessageEvents.asSharedFlow()
+
+    private val _flashlightOn = MutableStateFlow(false)
+    val flashlightOn: StateFlow<Boolean> = _flashlightOn.asStateFlow()
+
+    private val _latestScreenshot = MutableStateFlow<Bitmap?>(null)
+    val latestScreenshot: StateFlow<Bitmap?> = _latestScreenshot.asStateFlow()
+
+    private val _lastVisionTarget = MutableStateFlow<Pair<Int, Int>?>(null)
+    val lastVisionTarget: StateFlow<Pair<Int, Int>?> = _lastVisionTarget.asStateFlow()
+
+    private val _requestMediaProjectionFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    val requestMediaProjectionFlow: SharedFlow<Unit> = _requestMediaProjectionFlow.asSharedFlow()
+
+    private val _requestStoragePermissionFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    val requestStoragePermissionFlow: SharedFlow<Unit> = _requestStoragePermissionFlow.asSharedFlow()
+
+    fun requestMediaProjectionFromOverlay() {
+        _requestMediaProjectionFlow.tryEmit(Unit)
+    }
+
+    fun requestStoragePermissionFromOverlay() {
+        _requestStoragePermissionFlow.tryEmit(Unit)
+    }
+
+    fun attachAccessibilityService(service: JarvisAccessibilityService?) {
+        accessibilityServiceRef = service?.let { WeakReference(it) }
+        _accessibilityConnected.value = service != null
+    }
+
+    fun attachNotificationService(service: JarvisNotificationListenerService?) {
+        notificationServiceRef = service?.let { WeakReference(it) }
+        _notificationConnected.value = service != null
+    }
+
+    fun attachScreenCaptureService(service: JarvisScreenCaptureService?, ready: Boolean) {
+        screenCaptureServiceRef = service?.let { WeakReference(it) }
+        _screenCaptureReady.value = service != null && ready
+    }
+
+    fun getAccessibilityService(): JarvisAccessibilityService? = accessibilityServiceRef?.get()
+
+    fun getNotificationService(): JarvisNotificationListenerService? = notificationServiceRef?.get()
+
+    fun getScreenCaptureService(): JarvisScreenCaptureService? = screenCaptureServiceRef?.get()
+
+    fun updateScreenSnapshot(packageName: String, lines: List<String>) {
+        if (packageName.isNotBlank()) {
+            _activeScreenPackage.value = packageName
+        }
+        _lastScreenLines.value = lines
+    }
+
+    fun updateNotifications(items: List<ActiveNotificationInfo>) {
+        _activeNotifications.value = items
+    }
+
+    fun registerNotificationHandle(key: String, handle: NotificationReplyHandle) {
+        notificationHandles[key] = handle
+    }
+
+    fun emitIncomingMessage(info: ActiveNotificationInfo) {
+        _incomingMessageEvents.tryEmit(info)
+    }
+
+    fun sendDirectReply(context: Context, key: String, replyText: String): Boolean {
+        val handle = notificationHandles[key] ?: return false
+        val action = handle.replyAction ?: return false
+        val remoteInputs = handle.remoteInputs ?: return false
+        if (remoteInputs.isEmpty()) return false
+        return runCatching {
+            val intent = Intent()
+            val bundle = Bundle()
+            remoteInputs.forEach { input ->
+                bundle.putCharSequence(input.resultKey, replyText)
+            }
+            RemoteInput.addResultsToIntent(remoteInputs, intent, bundle)
+            action.actionIntent.send(context, 0, intent)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun openNotificationContent(key: String): Boolean {
+        val handle = notificationHandles[key] ?: return false
+        val pi = handle.contentIntent ?: return false
+        return runCatching {
+            pi.send()
+            true
+        }.getOrDefault(false)
+    }
+
+    fun setFlashlightState(on: Boolean) {
+        _flashlightOn.value = on
+    }
+
+    fun updateLatestScreenshot(bitmap: Bitmap?, targetPoint: Pair<Int, Int>? = null) {
+        _latestScreenshot.value = bitmap
+        if (targetPoint != null || bitmap == null) {
+            _lastVisionTarget.value = targetPoint
+        }
+    }
+
+    fun updateVisionTargetPoint(x: Int, y: Int) {
+        _lastVisionTarget.value = x to y
+    }
+
+    fun isAccessibilityEnabledInSettings(context: Context): Boolean {
+        if (accessibilityServiceRef?.get() != null) return true
+        val expectedComponent = ComponentName(context, JarvisAccessibilityService::class.java)
+        val enabledServices = runCatching {
+            Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            )
+        }.getOrNull().orEmpty()
+        return enabledServices.split(':')
+            .mapNotNull { ComponentName.unflattenFromString(it) }
+            .any { it == expectedComponent }
+    }
+
+    fun isNotificationAccessEnabledInSettings(context: Context): Boolean {
+        if (notificationServiceRef?.get() != null) return true
+        val expectedComponent = ComponentName(context, JarvisNotificationListenerService::class.java)
+        val enabledListeners = runCatching {
+            Settings.Secure.getString(
+                context.contentResolver,
+                "enabled_notification_listeners"
+            )
+        }.getOrNull().orEmpty()
+        return enabledListeners.split(':')
+            .mapNotNull { ComponentName.unflattenFromString(it) }
+            .any { it == expectedComponent }
+    }
+}

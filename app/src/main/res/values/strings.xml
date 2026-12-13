@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">Mars Jarvis</string>
+    <string name="jarvis_subtitle">GOLD CORE // FLOATING ORB &amp; UNIVERSAL ENGINE</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_device">Device</string>
+    <string name="nav_memory">Memory</string>
+    <string name="nav_tasks">Triggers</string>
+    <string name="nav_voice">Chat</string>
+    <string name="nav_settings">Settings</string>
+    <string name="accessibility_service_label">Mars Jarvis Automation Bridge</string>
+    <string name="accessibility_service_description">Allows Mars Jarvis to read active screen elements, tap labeled buttons or coordinates, swipe/scroll, type into fields, capture screen previews, and run global system navigation actions when commanded.</string>
+    <string name="notification_listener_label">Mars Jarvis Notification Relay</string>
+    <string name="screen_capture_channel_name">Mars Jarvis Vision Capture</string>
+    <string name="floating_orb_channel_name">Mars Jarvis Floating Orb</string>
+    <string name="cd_open_drawer">Open navigation drawer</string>
+    <string name="cd_jarvis_core">Mars Jarvis Arc Reactor Core</string>
+    <string name="cd_push_to_talk">Push to talk to Jarvis</string>
+    <string name="cd_toggle_mute">Toggle spoken responses</string>
+    <string name="cd_toggle_continuous">Toggle continuous wake-word listening</string>
+    <string name="cd_hud_banner">Mars Jarvis orbital HUD telemetry banner</string>
+    <string name="cd_live_screenshot">Live device screen preview seen by Jarvis Vision</string>
+</resources>

@@ -1,0 +1,218 @@
+package com.example.ui.viewmodel
+
+import android.app.Application
+import android.graphics.Bitmap
+import androidx.lifecycle.AndroidViewModel
+import com.example.ai.ScreenSuggestionOption
+import com.example.ai.SuggestedReplyOption
+import com.example.ai.UniversalExecutionPlan
+import com.example.ai.UniversalPlanStep
+import com.example.data.model.JarvisMemoryData
+import com.example.data.model.JarvisSettings
+import com.example.data.model.TaskPriority
+import com.example.data.repository.JarvisMemoryRepository
+import com.example.data.repository.MemoryStorageMeta
+import com.example.system.ActiveNotificationInfo
+import com.example.system.InstalledAppInfo
+import com.example.system.JarvisEngineController
+import com.example.system.StorageScanResult
+import com.example.voice.AppSection
+import com.example.voice.VoiceActivationState
+import kotlinx.coroutines.flow.StateFlow
+
+enum class MemoryTab(val label: String) {
+    NOTES("Notes"),
+    TASKS("Tasks"),
+    RESEARCH("Research"),
+    SETTINGS("Settings"),
+    CONVERSATIONS("Logs"),
+    RAW_JSON("JSON")
+}
+
+enum class TaskStatusFilter(val label: String) {
+    ALL("All"),
+    ACTIVE("Active"),
+    COMPLETED("Done")
+}
+
+sealed interface AiRoutingState {
+    data object Idle : AiRoutingState
+    data object Processing : AiRoutingState
+    data class Error(val message: String) : AiRoutingState
+}
+
+data class IncomingMessageAlert(
+    val key: String,
+    val appPackage: String,
+    val appLabel: String,
+    val senderName: String,
+    val messageText: String,
+    val canDirectReply: Boolean,
+    val postTime: Long
+)
+
+data class JarvisUiState(
+    val isLoading: Boolean = true,
+    val activeSection: AppSection = AppSection.HOME,
+    val memory: JarvisMemoryData = JarvisMemoryData(),
+    val rawJson: String = "",
+    val storageMeta: MemoryStorageMeta = MemoryStorageMeta(
+        fileName = JarvisMemoryRepository.FILE_NAME,
+        filePath = "",
+        sizeBytes = 0L,
+        exists = false,
+        lastUpdated = 0L
+    ),
+    val activeMemoryTab: MemoryTab = MemoryTab.NOTES,
+    val noteSearchQuery: String = "",
+    val taskPriorityFilter: TaskPriority? = null,
+    val taskStatusFilter: TaskStatusFilter = TaskStatusFilter.ALL,
+    val voiceActivationState: VoiceActivationState = VoiceActivationState.IDLE,
+    val partialTranscript: String = "",
+    val rmsLevel: Float = 0f,
+    val hasAudioPermission: Boolean = false,
+    val hasStoragePermission: Boolean = false,
+    val isSpeechServiceAvailable: Boolean = true,
+    val aiRoutingState: AiRoutingState = AiRoutingState.Idle,
+    val lastSpokenResponse: String = "Hello! I am Mars. How may I assist you today?",
+    val statusBannerMessage: String? = null,
+    val installedApps: List<InstalledAppInfo> = emptyList(),
+    val accessibilityEnabled: Boolean = false,
+    val notificationAccessEnabled: Boolean = false,
+    val overlayPermissionGranted: Boolean = false,
+    val floatingOrbActive: Boolean = false,
+    val floatingOrbMinimized: Boolean = false,
+    val floatingOrbAlertPulse: Boolean = false,
+    val screenCaptureReady: Boolean = false,
+    val activeNotifications: List<ActiveNotificationInfo> = emptyList(),
+    val activeScreenPackage: String = "",
+    val lastScreenLines: List<String> = emptyList(),
+    val flashlightOn: Boolean = false,
+    val mediaVolumeSummary: String = "50%",
+    val activePlan: UniversalExecutionPlan? = null,
+    val currentPlanStepIndex: Int = -1,
+    val isPlanRunning: Boolean = false,
+    val pendingConfirmationStep: UniversalPlanStep? = null,
+    val recoveryStep: UniversalPlanStep? = null,
+    val recoveryPromptMessage: String? = null,
+    val latestScreenshot: Bitmap? = null,
+    val lastVisionTarget: Pair<Int, Int>? = null,
+    val isNeuralLensScanning: Boolean = false,
+    val neuralLensResult: String? = null,
+    val neuralLensPreview: Bitmap? = null,
+    // Typewriter Caption below Orb
+    val liveActionCaption: String = "",
+    val liveCaptionIsDone: Boolean = false,
+    // 1. Smart Suggestions when user cannot find button
+    val screenSuggestions: List<ScreenSuggestionOption> = emptyList(),
+    val suggestionPrompt: String? = null,
+    // 2. Auto Task - Incoming Message Alert
+    val incomingMessageAlert: IncomingMessageAlert? = null,
+    val suggestedReplies: List<SuggestedReplyOption> = emptyList(),
+    val isGeneratingReplies: Boolean = false,
+    // 3. Real Green Laser Storage Scan
+    val isStorageScanning: Boolean = false,
+    val storageScanProgress: Int = 0,
+    val storageScanResult: StorageScanResult? = null,
+    // 4. Share Screen Like Gemini (Live Screen Assist)
+    val isLiveScreenSharing: Boolean = false,
+    val liveScreenObservation: String = ""
+)
+
+class JarvisViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val controller = JarvisEngineController.getInstance(application)
+    val uiState: StateFlow<JarvisUiState> = controller.uiState
+
+    fun loadMemory() = controller.loadMemory()
+    fun refreshDeviceSystemStatus() = controller.refreshDeviceSystemStatus()
+    fun setAudioPermissionGranted(granted: Boolean) = controller.setAudioPermissionGranted(granted)
+    fun navigateTo(section: AppSection) = controller.navigateTo(section)
+    fun selectMemoryTab(tab: MemoryTab) = controller.selectMemoryTab(tab)
+    fun updateNoteSearchQuery(query: String) = controller.updateNoteSearchQuery(query)
+    fun setTaskPriorityFilter(priority: TaskPriority?) = controller.setTaskPriorityFilter(priority)
+    fun setTaskStatusFilter(filter: TaskStatusFilter) = controller.setTaskStatusFilter(filter)
+    fun clearBanner() = controller.clearBanner()
+    fun clearAiError() = controller.clearAiError()
+
+    fun triggerPushToTalk() = controller.triggerPushToTalk()
+    fun stopPushToTalk() = controller.stopPushToTalk()
+    fun toggleContinuousListening() = controller.toggleContinuousListening()
+    fun toggleMute() = controller.toggleMute()
+    fun executeTextCommand(command: String) = controller.executeTextCommand(command)
+
+    fun runUniversalMultiCommand(
+        command: String,
+        source: String = "TEXT",
+        switchToTasksTab: Boolean = true
+    ) = controller.runUniversalMultiCommand(command, source, switchToTasksTab)
+
+    fun confirmPendingStep() = controller.confirmPendingStep()
+    fun skipPendingStep() = controller.skipPendingStep()
+    fun retryRecoveryStep() = controller.retryRecoveryStep()
+    fun skipRecoveryStep() = controller.skipRecoveryStep()
+    fun abortActivePlan() = controller.abortActivePlan()
+    fun captureScreenPreviewNow() = controller.captureScreenPreviewNow()
+
+    fun runNeuralLensScan(bitmap: Bitmap?, promptHint: String = "Identify all objects, labels, and actionable details in clear English.") =
+        controller.runNeuralLensScan(bitmap, promptHint)
+
+    fun clearNeuralLens() = controller.clearNeuralLens()
+
+    // 1. Smart Screen Suggestions
+    fun scanScreenSuggestionsNow() = controller.scanScreenSuggestionsNow()
+    fun selectScreenSuggestion(option: ScreenSuggestionOption) = controller.selectScreenSuggestion(option)
+    fun dismissScreenSuggestions() = controller.dismissScreenSuggestions()
+
+    // 2. Message Alert & Suggested Replies
+    fun suggestRepliesForAlert() = controller.suggestRepliesForAlert()
+    fun sendSuggestedReply(reply: SuggestedReplyOption) = controller.sendSuggestedReply(reply)
+    fun openAppForUserReply() = controller.openAppForUserReply()
+    fun dismissMessageAlert() = controller.dismissMessageAlert()
+
+    // 3. Storage Scan
+    fun startStorageScan() = controller.startStorageScan()
+    fun clearScannedStorageCache() = controller.clearScannedStorageCache()
+    fun leaveStorageAsIs() = controller.leaveStorageAsIs()
+
+    // 4. Share Screen Like Gemini
+    fun toggleLiveScreenSharing() = controller.toggleLiveScreenSharing()
+    fun stopLiveScreenSharing() = controller.stopLiveScreenSharing()
+
+    fun toggleFlashlight() = controller.toggleFlashlight()
+    fun setMediaVolumePercent(percent: Int) = controller.setMediaVolumePercent(percent)
+    fun sendMediaCommand(command: String) = controller.sendMediaCommand(command)
+    fun launchInstalledApp(appNameOrPackage: String) = controller.launchInstalledApp(appNameOrPackage)
+    fun openSettingsPanel(panel: String) = controller.openSettingsPanel(panel)
+    fun readNotificationsNow() = controller.readNotificationsNow()
+    fun dismissNotificationsNow() = controller.dismissNotificationsNow()
+    fun runAccessibilityQuickAction(action: String, argument: String? = null) =
+        controller.runAccessibilityQuickAction(action, argument)
+
+    fun createNote(title: String, content: String, tagsRaw: String) =
+        controller.createNote(title, content, tagsRaw)
+
+    fun editNote(noteId: String, title: String, content: String, tagsRaw: String) =
+        controller.editNote(noteId, title, content, tagsRaw)
+
+    fun deleteNote(noteId: String) = controller.deleteNote(noteId)
+    fun addResearch(topic: String, summary: String) = controller.addResearch(topic, summary)
+    fun deleteResearch(id: String) = controller.deleteResearch(id)
+    fun addTask(title: String, priority: TaskPriority, notes: String = "") =
+        controller.addTask(title, priority, notes)
+
+    fun toggleTaskComplete(taskId: String) = controller.toggleTaskComplete(taskId)
+    fun updateTaskPriority(taskId: String, priority: TaskPriority) =
+        controller.updateTaskPriority(taskId, priority)
+
+    fun deleteTask(taskId: String) = controller.deleteTask(taskId)
+    fun updateSettings(transform: (JarvisSettings) -> JarvisSettings) =
+        controller.updateSettings(transform)
+
+    fun markOverlayPermissionPrompted() = controller.markOverlayPermissionPrompted()
+    fun clearConversations() = controller.clearConversations()
+    fun clearUniversalHistory() = controller.clearUniversalHistory()
+    fun resetAllMemory() = controller.resetAllMemory()
+    fun importJson(rawJson: String) = controller.importJson(rawJson)
+    suspend fun getExportJson(): String = controller.getExportJson()
+}

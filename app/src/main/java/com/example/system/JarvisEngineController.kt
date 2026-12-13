@@ -1,0 +1,1723 @@
+package com.example.system
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.provider.Settings
+import android.util.Log
+import androidx.core.content.ContextCompat
+import com.example.ai.PlanStepStatus
+import com.example.ai.ScreenSuggestionOption
+import com.example.ai.SuggestedReplyOption
+import com.example.ai.UniversalCommandPlanner
+import com.example.ai.UniversalExecutionPlan
+import com.example.ai.UniversalPlanStep
+import com.example.ai.VisionLocator
+import com.example.data.model.ContextStepMemory
+import com.example.data.model.ConversationEntry
+import com.example.data.model.JarvisMemoryData
+import com.example.data.model.JarvisNote
+import com.example.data.model.JarvisSettings
+import com.example.data.model.JarvisTask
+import com.example.data.model.ResearchItem
+import com.example.data.model.TaskPriority
+import com.example.data.model.UniversalCommandRun
+import com.example.data.repository.JarvisMemoryRepository
+import com.example.ui.viewmodel.AiRoutingState
+import com.example.ui.viewmodel.IncomingMessageAlert
+import com.example.ui.viewmodel.JarvisUiState
+import com.example.ui.viewmodel.MemoryTab
+import com.example.ui.viewmodel.TaskStatusFilter
+import com.example.voice.AppSection
+import com.example.voice.JarvisCommandProcessor
+import com.example.voice.JarvisSpeechManager
+import com.example.voice.LocalDeviceAction
+import com.example.voice.VoiceActivationState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+private const val TAG = "JarvisEngineController"
+
+class JarvisEngineController private constructor(
+    private val appContext: Context
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private val repository = JarvisMemoryRepository(appContext)
+    private val deviceExecutor = DeviceControlExecutor(appContext)
+    private val visionLocator = VisionLocator(appContext)
+    private val storageScanner = StorageScanner(appContext)
+    private val universalPlanner = UniversalCommandPlanner()
+    private val stepExecutor = UniversalStepExecutor(appContext, deviceExecutor, visionLocator)
+
+    private var planExecutionJob: Job? = null
+    private var captionClearJob: Job? = null
+    private var storageScanJob: Job? = null
+    private var liveShareJob: Job? = null
+    private var pendingLiveShareAfterConsent = false
+    private var lastAutoScanEpochMs = 0L
+    private var lastExternalAppBeforeAction = ""
+
+    private val _uiState = MutableStateFlow(JarvisUiState())
+    val uiState: StateFlow<JarvisUiState> = _uiState.asStateFlow()
+
+    private val speechManager = JarvisSpeechManager(
+        context = appContext,
+        onTranscript = { transcript, isContinuous ->
+            handleTranscript(transcript, isContinuous)
+        },
+        onErrorMessage = { message ->
+            showBanner(message)
+            finishLiveCaption()
+        }
+    )
+
+    init {
+        scope.launch {
+            speechManager.activationState.collect { state ->
+                _uiState.update { it.copy(voiceActivationState = state) }
+                if (state == VoiceActivationState.LISTENING_COMMAND) {
+                    updateLiveCaption("Listening for your command...")
+                }
+            }
+        }
+        scope.launch {
+            speechManager.partialTranscript.collect { partial ->
+                _uiState.update { it.copy(partialTranscript = partial) }
+            }
+        }
+        scope.launch {
+            speechManager.rmsLevel.collect { rms ->
+                _uiState.update { it.copy(rmsLevel = rms) }
+            }
+        }
+        scope.launch {
+            JarvisSystemBridge.accessibilityConnected.collect {
+                refreshDeviceSystemStatus()
+            }
+        }
+        scope.launch {
+            JarvisSystemBridge.notificationConnected.collect {
+                refreshDeviceSystemStatus()
+            }
+        }
+        scope.launch {
+            JarvisSystemBridge.screenCaptureReady.collect { ready ->
+                _uiState.update { it.copy(screenCaptureReady = ready) }
+                if (ready && pendingLiveShareAfterConsent) {
+                    pendingLiveShareAfterConsent = false
+                    startLiveScreenSharingLoop()
+                } else if (!ready && _uiState.value.isLiveScreenSharing) {
+                    stopLiveScreenSharing(announce = false)
+                }
+            }
+        }
+        scope.launch {
+            JarvisSystemBridge.activeNotifications.collect { items ->
+                _uiState.update { it.copy(activeNotifications = items) }
+            }
+        }
+        scope.launch {
+            JarvisSystemBridge.incomingMessageEvents.collect { info ->
+                handleIncomingMessage(info)
+            }
+        }
+        scope.launch {
+            JarvisSystemBridge.lastScreenLines.collect { lines ->
+                _uiState.update { it.copy(lastScreenLines = lines) }
+            }
+        }
+        scope.launch {
+            JarvisSystemBridge.activeScreenPackage.collect { pkg ->
+                if (pkg.isNotBlank() && pkg != appContext.packageName) {
+                    lastExternalAppBeforeAction = pkg
+                }
+                _uiState.update { it.copy(activeScreenPackage = pkg) }
+            }
+        }
+        scope.launch {
+            JarvisSystemBridge.flashlightOn.collect { on ->
+                _uiState.update { it.copy(flashlightOn = on) }
+            }
+        }
+        scope.launch {
+            JarvisSystemBridge.latestScreenshot.collect { bmp ->
+                _uiState.update { it.copy(latestScreenshot = bmp) }
+            }
+        }
+        scope.launch {
+            JarvisSystemBridge.lastVisionTarget.collect { pt ->
+                _uiState.update { it.copy(lastVisionTarget = pt) }
+            }
+        }
+        loadMemory()
+        refreshDeviceSystemStatus()
+    }
+
+    // --- Live Typewriting Caption Lifecycle ---
+
+    private fun updateLiveCaption(text: String) {
+        captionClearJob?.cancel()
+        _uiState.update {
+            it.copy(
+                liveActionCaption = text,
+                liveCaptionIsDone = false
+            )
+        }
+    }
+
+    private fun finishLiveCaption() {
+        captionClearJob?.cancel()
+        _uiState.update {
+            it.copy(
+                liveActionCaption = "Done.",
+                liveCaptionIsDone = true
+            )
+        }
+        captionClearJob = scope.launch {
+            delay(2000L)
+            _uiState.update {
+                it.copy(
+                    liveActionCaption = "",
+                    liveCaptionIsDone = false
+                )
+            }
+        }
+    }
+
+    fun loadMemory() {
+        scope.launch {
+            val loaded = repository.loadMemory()
+            val raw = repository.getRawJson()
+            val meta = repository.getStorageMeta()
+            val hasMic = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            _uiState.update {
+                it.copy(
+                    isLoading = false,
+                    memory = loaded,
+                    rawJson = raw,
+                    storageMeta = meta,
+                    hasAudioPermission = hasMic,
+                    hasStoragePermission = storageScanner.hasStorageReadPermission(),
+                    isSpeechServiceAvailable = speechManager.isRecognitionAvailable
+                )
+            }
+            syncSpeechPreferences()
+            if (loaded.settings.autoStorageScan) {
+                maybeRunAutoStorageScan()
+            }
+        }
+    }
+
+    fun refreshDeviceSystemStatus() {
+        val apps = runCatching { deviceExecutor.getInstalledLauncherApps() }.getOrElse { emptyList() }
+        val accEnabled = JarvisSystemBridge.isAccessibilityEnabledInSettings(appContext)
+        val notifEnabled = JarvisSystemBridge.isNotificationAccessEnabledInSettings(appContext)
+        val overlayEnabled = Settings.canDrawOverlays(appContext)
+        val hasMic = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasStorage = storageScanner.hasStorageReadPermission()
+        val volSummary = deviceExecutor.getVolumeSummary()
+        _uiState.update {
+            it.copy(
+                installedApps = apps,
+                accessibilityEnabled = accEnabled,
+                notificationAccessEnabled = notifEnabled,
+                overlayPermissionGranted = overlayEnabled,
+                hasAudioPermission = hasMic,
+                hasStoragePermission = hasStorage,
+                screenCaptureReady = JarvisSystemBridge.screenCaptureReady.value,
+                mediaVolumeSummary = volSummary
+            )
+        }
+    }
+
+    fun setAudioPermissionGranted(granted: Boolean) {
+        _uiState.update { it.copy(hasAudioPermission = granted) }
+        syncSpeechPreferences()
+    }
+
+    fun setFloatingOrbState(active: Boolean, minimized: Boolean) {
+        _uiState.update {
+            it.copy(
+                floatingOrbActive = active,
+                floatingOrbMinimized = minimized
+            )
+        }
+    }
+
+    fun pauseFromMinimizedOrb() {
+        _uiState.update {
+            it.copy(
+                floatingOrbMinimized = true,
+                floatingOrbAlertPulse = false
+            )
+        }
+        speechManager.stopPushToTalk()
+        if (_uiState.value.memory.settings.continuousListening) {
+            speechManager.setContinuousListening(false, _uiState.value.hasAudioPermission)
+        }
+    }
+
+    fun activateFromFloatingOrb() {
+        refreshDeviceSystemStatus()
+        _uiState.update {
+            it.copy(
+                floatingOrbMinimized = false,
+                floatingOrbAlertPulse = false
+            )
+        }
+        if (!_uiState.value.hasAudioPermission) {
+            val msg = "Please grant Microphone permission inside Mars Jarvis to speak to the Floating Orb."
+            showBanner(msg)
+            speechManager.speak(msg)
+            return
+        }
+        val state = _uiState.value.voiceActivationState
+        if (state == VoiceActivationState.LISTENING_COMMAND) {
+            speechManager.stopPushToTalk()
+        } else {
+            speechManager.startPushToTalk(true)
+        }
+    }
+
+    private fun syncSpeechPreferences() {
+        val state = _uiState.value
+        val settings = state.memory.settings
+        speechManager.updateVoicePreferences(
+            muted = settings.voiceMuted,
+            speechRate = settings.speechRate,
+            speechPitch = settings.speechPitch,
+            hasPermission = state.hasAudioPermission
+        )
+    }
+
+    fun navigateTo(section: AppSection) {
+        if (section == AppSection.DEVICE || section == AppSection.TASKS || section == AppSection.HOME) {
+            refreshDeviceSystemStatus()
+        }
+        _uiState.update { it.copy(activeSection = section) }
+    }
+
+    fun selectMemoryTab(tab: MemoryTab) {
+        _uiState.update { it.copy(activeMemoryTab = tab) }
+    }
+
+    fun updateNoteSearchQuery(query: String) {
+        _uiState.update { it.copy(noteSearchQuery = query) }
+    }
+
+    fun setTaskPriorityFilter(priority: TaskPriority?) {
+        _uiState.update { it.copy(taskPriorityFilter = priority) }
+    }
+
+    fun setTaskStatusFilter(filter: TaskStatusFilter) {
+        _uiState.update { it.copy(taskStatusFilter = filter) }
+    }
+
+    fun clearBanner() {
+        _uiState.update { it.copy(statusBannerMessage = null) }
+    }
+
+    fun clearAiError() {
+        _uiState.update { it.copy(aiRoutingState = AiRoutingState.Idle) }
+    }
+
+    private fun showBanner(message: String) {
+        _uiState.update { it.copy(statusBannerMessage = message) }
+    }
+
+    // --- 1. Smart Suggestions When User Cannot Find Button ---
+
+    fun scanScreenSuggestionsNow() {
+        scope.launch {
+            updateLiveCaption("Scanning your screen for options...")
+            val options = visionLocator.extractScreenOptions(5)
+            if (options.isEmpty()) {
+                val msg = "I could not find any interactive buttons on the current screen. Ensure Accessibility or Screen Vision is enabled."
+                _uiState.update {
+                    it.copy(
+                        screenSuggestions = emptyList(),
+                        suggestionPrompt = null,
+                        lastSpokenResponse = msg
+                    )
+                }
+                speechManager.speak(msg)
+                finishLiveCaption()
+                return@launch
+            }
+            val listText = options.joinToString(", ") { "${it.number}. ${it.label}" }
+            val prompt = "I can see ${options.size} options. Which one did you mean? $listText"
+            _uiState.update {
+                it.copy(
+                    screenSuggestions = options,
+                    suggestionPrompt = "Did you mean one of these?",
+                    lastSpokenResponse = prompt
+                )
+            }
+            speechManager.speak(prompt)
+            finishLiveCaption()
+        }
+    }
+
+    fun selectScreenSuggestion(option: ScreenSuggestionOption) {
+        scope.launch {
+            updateLiveCaption("Opening ${option.label}...")
+            val accService = JarvisSystemBridge.getAccessibilityService()
+            val clicked = accService?.clickNodeByTarget(option.label) == true ||
+                (accService != null && option.xPx > 0 && option.yPx > 0 &&
+                    accService.tapAtCoordinates(option.xPx.toFloat(), option.yPx.toFloat()))
+
+            _uiState.update {
+                it.copy(
+                    screenSuggestions = emptyList(),
+                    suggestionPrompt = null,
+                    lastSpokenResponse = if (clicked) "Selected ${option.label}." else "Could not tap ${option.label}."
+                )
+            }
+            if (clicked) {
+                speechManager.speak("Selected ${option.label}.")
+                finishLiveCaption()
+                val idx = _uiState.value.currentPlanStepIndex
+                if (_uiState.value.recoveryStep != null && idx >= 0) {
+                    updatePlanStep(idx, PlanStepStatus.DONE, "Selected suggestion: ${option.label}")
+                    _uiState.update { it.copy(recoveryStep = null, recoveryPromptMessage = null, isPlanRunning = true) }
+                    planExecutionJob?.cancel()
+                    planExecutionJob = scope.launch {
+                        delay(450L)
+                        executePlanFromIndex(startIndex = idx + 1)
+                    }
+                }
+            } else {
+                speechManager.speak("I could not tap ${option.label}.")
+                finishLiveCaption()
+            }
+        }
+    }
+
+    fun dismissScreenSuggestions() {
+        _uiState.update {
+            it.copy(
+                screenSuggestions = emptyList(),
+                suggestionPrompt = null
+            )
+        }
+    }
+
+    // --- 2. Auto Task: Incoming Message Alert ---
+
+    private fun handleIncomingMessage(info: ActiveNotificationInfo) {
+        if (!_uiState.value.memory.settings.autoMessageAlert) return
+        val alert = IncomingMessageAlert(
+            key = info.key,
+            appPackage = info.appPackage,
+            appLabel = info.appLabel,
+            senderName = info.title,
+            messageText = info.text,
+            canDirectReply = info.canDirectReply,
+            postTime = info.postTime
+        )
+        updateLiveCaption("Reading your new message...")
+        vibrateGently()
+
+        // Expand/glow orb so user sees card & light pulse at edge
+        _uiState.update {
+            it.copy(
+                incomingMessageAlert = alert,
+                suggestedReplies = emptyList(),
+                isGeneratingReplies = false,
+                floatingOrbAlertPulse = true,
+                floatingOrbMinimized = false
+            )
+        }
+        val expandIntent = Intent(appContext, MarsFloatingService::class.java).apply {
+            action = MarsFloatingService.ACTION_EXPAND
+        }
+        if (Settings.canDrawOverlays(appContext) && _uiState.value.floatingOrbActive) {
+            runCatching { appContext.startService(expandIntent) }
+        }
+
+        val spoken = "You have a new message from ${info.title} on ${info.appLabel}. Would you like me to suggest a reply or will you type it yourself?"
+        _uiState.update { it.copy(lastSpokenResponse = spoken) }
+        speechManager.speak(spoken)
+        finishLiveCaption()
+    }
+
+    fun suggestRepliesForAlert() {
+        val alert = _uiState.value.incomingMessageAlert ?: return
+        scope.launch {
+            updateLiveCaption("Preparing reply suggestions...")
+            _uiState.update { it.copy(isGeneratingReplies = true) }
+            val replies = visionLocator.suggestMessageReplies(
+                appLabel = alert.appLabel,
+                senderName = alert.senderName,
+                messageText = alert.messageText
+            )
+            _uiState.update {
+                it.copy(
+                    isGeneratingReplies = false,
+                    suggestedReplies = replies
+                )
+            }
+            val summary = "Here are three reply options. " +
+                replies.joinToString(". ") { "${it.tone}: ${it.text}" } +
+                ". Please select one."
+            speechManager.speak(summary)
+            finishLiveCaption()
+        }
+    }
+
+    fun sendSuggestedReply(reply: SuggestedReplyOption) {
+        val alert = _uiState.value.incomingMessageAlert ?: return
+        scope.launch {
+            updateLiveCaption("Sending your reply...")
+            val sentDirect = JarvisSystemBridge.sendDirectReply(appContext, alert.key, reply.text)
+            if (sentDirect) {
+                _uiState.update {
+                    it.copy(
+                        incomingMessageAlert = null,
+                        suggestedReplies = emptyList(),
+                        floatingOrbAlertPulse = false,
+                        lastSpokenResponse = "Reply sent to ${alert.senderName}: ${reply.text}"
+                    )
+                }
+                speechManager.speak("Reply sent to ${alert.senderName}.")
+                finishLiveCaption()
+                return@launch
+            }
+
+            // Fallback: open notification app and type/send via Accessibility
+            val opened = JarvisSystemBridge.openNotificationContent(alert.key) ||
+                deviceExecutor.openAppByPackage(alert.appPackage)
+            if (opened) {
+                delay(900L)
+                val acc = JarvisSystemBridge.getAccessibilityService()
+                val typed = acc?.typeIntoField(reply.text, "message") == true ||
+                    acc?.typeIntoFocusedField(reply.text) == true
+                if (typed && acc != null) {
+                    delay(350L)
+                    acc.clickNodeByTarget("Send")
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    incomingMessageAlert = null,
+                    suggestedReplies = emptyList(),
+                    floatingOrbAlertPulse = false,
+                    lastSpokenResponse = "Prepared reply in ${alert.appLabel}."
+                )
+            }
+            speechManager.speak("I have entered your reply in ${alert.appLabel}.")
+            finishLiveCaption()
+        }
+    }
+
+    fun openAppForUserReply() {
+        val alert = _uiState.value.incomingMessageAlert ?: return
+        updateLiveCaption("Opening ${alert.appLabel}...")
+        JarvisSystemBridge.openNotificationContent(alert.key) ||
+            deviceExecutor.openAppByPackage(alert.appPackage)
+        _uiState.update {
+            it.copy(
+                incomingMessageAlert = null,
+                suggestedReplies = emptyList(),
+                floatingOrbAlertPulse = false,
+                floatingOrbMinimized = true
+            )
+        }
+        if (Settings.canDrawOverlays(appContext) && _uiState.value.floatingOrbActive) {
+            val minimizeIntent = Intent(appContext, MarsFloatingService::class.java).apply {
+                action = MarsFloatingService.ACTION_MINIMIZE
+            }
+            runCatching { appContext.startService(minimizeIntent) }
+        }
+        finishLiveCaption()
+    }
+
+    fun dismissMessageAlert() {
+        _uiState.update {
+            it.copy(
+                incomingMessageAlert = null,
+                suggestedReplies = emptyList(),
+                isGeneratingReplies = false,
+                floatingOrbAlertPulse = false
+            )
+        }
+    }
+
+    private fun vibrateGently() {
+        runCatching {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = appContext.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                appContext.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            } ?: return
+            if (!vibrator.hasVibrator()) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vibrator.vibrate(VibrationEffect.createOneShot(180L, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(180L)
+            }
+        }
+    }
+
+    // --- 3. Real Green Scan Animation — Phone Storage Scan ---
+
+    private fun maybeRunAutoStorageScan() {
+        val now = System.currentTimeMillis()
+        if (now - lastAutoScanEpochMs < 6 * 60 * 60 * 1000L) return
+        lastAutoScanEpochMs = now
+        startStorageScan()
+    }
+
+    fun startStorageScan() {
+        storageScanJob?.cancel()
+        val currentPkg = _uiState.value.activeScreenPackage
+        if (currentPkg.isNotBlank() && currentPkg != appContext.packageName) {
+            lastExternalAppBeforeAction = currentPkg
+        }
+
+        storageScanJob = scope.launch {
+            _uiState.update {
+                it.copy(
+                    isStorageScanning = true,
+                    storageScanProgress = 5,
+                    storageScanResult = null
+                )
+            }
+            updateLiveCaption("Scanning your storage... 5%...")
+            val result = storageScanner.scanStorage { pct, caption ->
+                _uiState.update { it.copy(storageScanProgress = pct) }
+                updateLiveCaption(caption)
+            }
+            _uiState.update {
+                it.copy(
+                    isStorageScanning = false,
+                    storageScanProgress = 100,
+                    storageScanResult = result,
+                    lastSpokenResponse = result.summarySpeech
+                )
+            }
+            speechManager.speak(result.summarySpeech)
+            finishLiveCaption()
+        }
+    }
+
+    fun clearScannedStorageCache() {
+        scope.launch {
+            updateLiveCaption("Clearing cached files...")
+            val freed = storageScanner.clearSafeCacheOnly()
+            val formatted = StorageScanner.formatSize(freed)
+            val msg = "I have cleared $formatted of cached data. Your personal photos and videos remain safe."
+            _uiState.update {
+                it.copy(
+                    storageScanResult = null,
+                    lastSpokenResponse = msg
+                )
+            }
+            speechManager.speak(msg)
+            finishLiveCaption()
+        }
+    }
+
+    fun leaveStorageAsIs() {
+        _uiState.update {
+            it.copy(
+                storageScanResult = null,
+                isStorageScanning = false
+            )
+        }
+        val returnPkg = lastExternalAppBeforeAction
+        if (returnPkg.isNotBlank() && returnPkg != appContext.packageName) {
+            deviceExecutor.openAppByPackage(returnPkg)
+        }
+        if (Settings.canDrawOverlays(appContext) && _uiState.value.floatingOrbActive) {
+            val minimizeIntent = Intent(appContext, MarsFloatingService::class.java).apply {
+                action = MarsFloatingService.ACTION_MINIMIZE
+            }
+            runCatching { appContext.startService(minimizeIntent) }
+        }
+        speechManager.speak("Storage left unchanged.")
+        finishLiveCaption()
+    }
+
+    // --- 4. Share Screen Like Gemini — Live Screen Assist ---
+
+    fun toggleLiveScreenSharing() {
+        if (_uiState.value.isLiveScreenSharing) {
+            stopLiveScreenSharing(announce = true)
+        } else {
+            startLiveScreenSharing()
+        }
+    }
+
+    fun startLiveScreenSharing() {
+        if (!JarvisSystemBridge.screenCaptureReady.value) {
+            pendingLiveShareAfterConsent = true
+            updateLiveCaption("Requesting screen share permission...")
+            speechManager.speak("Please approve screen sharing to allow me to see your screen.")
+            JarvisSystemBridge.requestMediaProjectionFromOverlay()
+            return
+        }
+        startLiveScreenSharingLoop()
+    }
+
+    private fun startLiveScreenSharingLoop() {
+        liveShareJob?.cancel()
+        _uiState.update {
+            it.copy(
+                isLiveScreenSharing = true,
+                liveScreenObservation = "Live screen assist active."
+            )
+        }
+        updateLiveCaption("Live screen sharing active...")
+        speechManager.speak("Screen sharing is active. I can see your screen now.")
+
+        liveShareJob = scope.launch {
+            var lastSpokenObservation = ""
+            while (true) {
+                delay(4500L)
+                val current = _uiState.value
+                if (!current.isLiveScreenSharing) break
+                if (current.isPlanRunning ||
+                    current.voiceActivationState == VoiceActivationState.LISTENING_COMMAND ||
+                    current.voiceActivationState == VoiceActivationState.SPEAKING
+                ) {
+                    continue
+                }
+                val bmp = visionLocator.captureCurrentScreen() ?: continue
+                updateLiveCaption("Analyzing your current screen...")
+                val obs = visionLocator.describeLiveScreen(
+                    bitmap = bmp,
+                    activePackage = current.activeScreenPackage,
+                    screenLines = current.lastScreenLines,
+                    previousSummary = lastSpokenObservation
+                )
+                if (obs.isNotBlank() && obs != "SAME_SCREEN" &&
+                    !obs.equals(lastSpokenObservation, ignoreCase = true)
+                ) {
+                    lastSpokenObservation = obs
+                    _uiState.update {
+                        it.copy(
+                            liveScreenObservation = obs,
+                            lastSpokenResponse = obs
+                        )
+                    }
+                    speechManager.speak(obs)
+                }
+                finishLiveCaption()
+            }
+        }
+    }
+
+    fun stopLiveScreenSharing(announce: Boolean = true) {
+        pendingLiveShareAfterConsent = false
+        liveShareJob?.cancel()
+        liveShareJob = null
+        JarvisSystemBridge.updateLatestScreenshot(null, null)
+        val stopIntent = Intent(appContext, JarvisScreenCaptureService::class.java).apply {
+            action = JarvisScreenCaptureService.ACTION_STOP
+        }
+        runCatching { appContext.startService(stopIntent) }
+        _uiState.update {
+            it.copy(
+                isLiveScreenSharing = false,
+                liveScreenObservation = "",
+                latestScreenshot = null
+            )
+        }
+        if (announce) {
+            speechManager.speak("Screen sharing stopped. I can no longer see your screen.")
+        }
+        finishLiveCaption()
+    }
+
+    // --- Voice Controls ---
+
+    fun triggerPushToTalk() {
+        refreshDeviceSystemStatus()
+        speechManager.startPushToTalk(_uiState.value.hasAudioPermission)
+    }
+
+    fun stopPushToTalk() {
+        speechManager.stopPushToTalk()
+    }
+
+    fun toggleContinuousListening() {
+        val current = _uiState.value.memory.settings.continuousListening
+        val next = !current
+        scope.launch {
+            val updated = repository.editMemory { mem ->
+                mem.copy(settings = mem.settings.copy(continuousListening = next))
+            }
+            refreshAfterMemoryChange(updated)
+            speechManager.setContinuousListening(next, _uiState.value.hasAudioPermission)
+            if (next && !_uiState.value.hasAudioPermission) {
+                val reverted = repository.editMemory { mem ->
+                    mem.copy(settings = mem.settings.copy(continuousListening = false))
+                }
+                refreshAfterMemoryChange(reverted)
+            }
+        }
+    }
+
+    fun toggleMute() {
+        val nextMuted = !_uiState.value.memory.settings.voiceMuted
+        scope.launch {
+            val updated = repository.editMemory { mem ->
+                mem.copy(settings = mem.settings.copy(voiceMuted = nextMuted))
+            }
+            refreshAfterMemoryChange(updated)
+            syncSpeechPreferences()
+            showBanner(if (nextMuted) "Spoken responses muted." else "Spoken responses active.")
+        }
+    }
+
+    fun executeTextCommand(command: String) {
+        if (command.isBlank()) return
+        processAndPersistCommand(command, source = "TEXT", requireWakeWord = false)
+    }
+
+    private fun handleTranscript(transcript: String, isContinuousMode: Boolean) {
+        processAndPersistCommand(
+            rawInput = transcript,
+            source = "VOICE",
+            requireWakeWord = isContinuousMode
+        )
+    }
+
+    private fun processAndPersistCommand(
+        rawInput: String,
+        source: String,
+        requireWakeWord: Boolean
+    ) {
+        val lowerTrimmed = rawInput.trim().lowercase()
+
+        // Interactive Smart Suggestions voice selection ("1", "option 2", "Settings", etc.)
+        val suggestions = _uiState.value.screenSuggestions
+        if (suggestions.isNotEmpty()) {
+            val matchedByNumber = parseSpokenOptionIndex(lowerTrimmed)
+                ?.let { idx -> suggestions.getOrNull(idx - 1) }
+            val matchedByLabel = suggestions.firstOrNull {
+                lowerTrimmed.contains(it.label.lowercase())
+            }
+            val hit = matchedByNumber ?: matchedByLabel
+            if (hit != null) {
+                selectScreenSuggestion(hit)
+                return
+            }
+        }
+
+        // Interactive Incoming Message Alert voice shortcuts
+        if (_uiState.value.incomingMessageAlert != null) {
+            when {
+                lowerTrimmed.contains("suggest") -> {
+                    suggestRepliesForAlert()
+                    return
+                }
+                lowerTrimmed.contains("type it") || lowerTrimmed.contains("myself") -> {
+                    openAppForUserReply()
+                    return
+                }
+                _uiState.value.suggestedReplies.isNotEmpty() -> {
+                    val replies = _uiState.value.suggestedReplies
+                    val picked = when {
+                        lowerTrimmed.contains("short") || lowerTrimmed == "1" -> replies.getOrNull(0)
+                        lowerTrimmed.contains("funny") || lowerTrimmed == "2" -> replies.getOrNull(1)
+                        lowerTrimmed.contains("formal") || lowerTrimmed == "3" -> replies.getOrNull(2)
+                        else -> null
+                    }
+                    if (picked != null) {
+                        sendSuggestedReply(picked)
+                        return
+                    }
+                }
+            }
+        }
+
+        // Interactive Storage Scan voice shortcuts
+        if (_uiState.value.storageScanResult != null) {
+            when {
+                lowerTrimmed.contains("clear") -> {
+                    clearScannedStorageCache()
+                    return
+                }
+                lowerTrimmed.contains("leave") || lowerTrimmed == "no" -> {
+                    leaveStorageAsIs()
+                    return
+                }
+            }
+        }
+
+        if (_uiState.value.recoveryStep != null) {
+            when {
+                lowerTrimmed.contains("try again") || lowerTrimmed == "retry" -> {
+                    retryRecoveryStep()
+                    return
+                }
+                lowerTrimmed.contains("skip") -> {
+                    skipRecoveryStep()
+                    return
+                }
+                lowerTrimmed.contains("cancel") || lowerTrimmed.contains("stop") || lowerTrimmed.contains("abort") -> {
+                    abortActivePlan()
+                    return
+                }
+            }
+        }
+        if (_uiState.value.pendingConfirmationStep != null) {
+            when {
+                lowerTrimmed in listOf("yes", "confirm", "proceed", "go ahead", "ok", "okay") -> {
+                    confirmPendingStep()
+                    return
+                }
+                lowerTrimmed.contains("skip") -> {
+                    skipPendingStep()
+                    return
+                }
+                lowerTrimmed.contains("cancel") || lowerTrimmed.contains("stop") -> {
+                    abortActivePlan()
+                    return
+                }
+            }
+        }
+
+        scope.launch {
+            val current = _uiState.value.memory
+            val fastResult = JarvisCommandProcessor.processCommand(
+                rawCommand = rawInput,
+                currentMemory = current,
+                requireWakeWord = requireWakeWord
+            )
+
+            if (fastResult.intentName == "WAKE_WORD_IGNORED") {
+                return@launch
+            }
+
+            when (fastResult.intentName) {
+                "SCAN_SCREEN_SUGGESTIONS" -> {
+                    scanScreenSuggestionsNow()
+                    return@launch
+                }
+                "SCAN_STORAGE" -> {
+                    startStorageScan()
+                    return@launch
+                }
+                "START_SCREEN_SHARE" -> {
+                    startLiveScreenSharing()
+                    return@launch
+                }
+                "STOP_SCREEN_SHARE" -> {
+                    stopLiveScreenSharing(announce = true)
+                    return@launch
+                }
+            }
+
+            if (fastResult.intentName != "NEEDS_AI_PLANNING") {
+                updateLiveCaption(fastResult.spokenResponse)
+                val outcomes = mutableListOf<DeviceActionOutcome>()
+                val deviceAct = fastResult.deviceAction
+                if (deviceAct != null) {
+                    outcomes.add(executeLocalDeviceAction(deviceAct))
+                }
+                val finalResponse = if (outcomes.isNotEmpty()) {
+                    outcomes.joinToString(" ") { it.message }
+                } else {
+                    fastResult.spokenResponse
+                }
+
+                persistCommandResult(
+                    rawInput = rawInput,
+                    source = source,
+                    intentName = fastResult.intentName,
+                    spokenResponse = finalResponse,
+                    updatedMemory = fastResult.updatedMemory,
+                    navigateTo = fastResult.navigateTo,
+                    noteSearchQuery = fastResult.noteSearchQuery
+                )
+                refreshDeviceSystemStatus()
+                finishLiveCaption()
+                return@launch
+            }
+
+            val cleanPrompt = JarvisCommandProcessor.stripWakeWord(
+                rawInput,
+                current.settings.wakeWord
+            ).ifBlank { rawInput.trim() }
+
+            runUniversalMultiCommand(cleanPrompt, source = source, switchToTasksTab = false)
+        }
+    }
+
+    private fun parseSpokenOptionIndex(input: String): Int? {
+        return when {
+            Regex("\\b(1|one|first)\\b").containsMatchIn(input) -> 1
+            Regex("\\b(2|two|second)\\b").containsMatchIn(input) -> 2
+            Regex("\\b(3|three|third)\\b").containsMatchIn(input) -> 3
+            Regex("\\b(4|four|fourth)\\b").containsMatchIn(input) -> 4
+            Regex("\\b(5|five|fifth)\\b").containsMatchIn(input) -> 5
+            else -> null
+        }
+    }
+
+    // --- Universal Multi-Command Engine v2 ---
+
+    fun runUniversalMultiCommand(
+        command: String,
+        source: String = "TEXT",
+        switchToTasksTab: Boolean = true
+    ) {
+        val clean = command.trim()
+        if (clean.isBlank()) return
+
+        planExecutionJob?.cancel()
+        planExecutionJob = scope.launch {
+            updateLiveCaption("Planning steps for \"$clean\"...")
+            _uiState.update {
+                it.copy(
+                    aiRoutingState = AiRoutingState.Processing,
+                    pendingConfirmationStep = null,
+                    recoveryStep = null,
+                    recoveryPromptMessage = null,
+                    screenSuggestions = emptyList(),
+                    suggestionPrompt = null,
+                    activeSection = if (switchToTasksTab) AppSection.TASKS else it.activeSection
+                )
+            }
+
+            try {
+                val state = _uiState.value
+                val plan = universalPlanner.createPlan(
+                    command = clean,
+                    installedApps = state.installedApps.map { it.label },
+                    recentContext = state.memory.contextSteps,
+                    activePackage = state.activeScreenPackage,
+                    screenLines = state.lastScreenLines
+                )
+
+                if (plan.steps.isEmpty()) {
+                    _uiState.update {
+                        it.copy(
+                            aiRoutingState = AiRoutingState.Idle,
+                            lastSpokenResponse = plan.summary
+                        )
+                    }
+                    speechManager.speak(plan.summary)
+                    finishLiveCaption()
+                    return@launch
+                }
+
+                _uiState.update {
+                    it.copy(
+                        aiRoutingState = AiRoutingState.Idle,
+                        activePlan = plan,
+                        currentPlanStepIndex = 0,
+                        isPlanRunning = true,
+                        lastSpokenResponse = plan.summary
+                    )
+                }
+
+                persistCommandResult(
+                    rawInput = clean,
+                    source = "$source+V2",
+                    intentName = "UNIVERSAL_PLAN_${plan.steps.size}_STEPS",
+                    spokenResponse = plan.summary,
+                    updatedMemory = _uiState.value.memory,
+                    navigateTo = null,
+                    noteSearchQuery = null
+                )
+
+                executePlanFromIndex(startIndex = 0)
+            } catch (e: TimeoutCancellationException) {
+                Log.e(TAG, "Universal planner timed out", e)
+                val msg = "The command planner timed out. Please try again."
+                _uiState.update {
+                    it.copy(
+                        aiRoutingState = AiRoutingState.Error(msg),
+                        isPlanRunning = false,
+                        lastSpokenResponse = msg
+                    )
+                }
+                showBanner(msg)
+                finishLiveCaption()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Universal planner failed", e)
+                val msg = e.localizedMessage ?: "The command planner encountered an error."
+                _uiState.update {
+                    it.copy(
+                        aiRoutingState = AiRoutingState.Error(msg),
+                        isPlanRunning = false,
+                        lastSpokenResponse = msg
+                    )
+                }
+                showBanner(msg)
+                finishLiveCaption()
+            }
+        }
+    }
+
+    private suspend fun executePlanFromIndex(startIndex: Int, bypassConfirmationForFirst: Boolean = false) {
+        val currentPlan = _uiState.value.activePlan ?: return
+        var idx = startIndex
+        var bypassConfirm = bypassConfirmationForFirst
+
+        while (idx < currentPlan.steps.size) {
+            val planSnapshot = _uiState.value.activePlan ?: return
+            val step = planSnapshot.steps[idx]
+            val autoConfirmSafe = _uiState.value.memory.settings.autoConfirmSafeActions
+
+            if (!bypassConfirm && (step.isDangerous || !autoConfirmSafe)) {
+                updatePlanStep(idx, PlanStepStatus.AWAITING_CONFIRMATION, "Waiting for confirmation")
+                val prompt = if (step.isDangerous) {
+                    "Security check: Do you want me to ${step.description}?"
+                } else {
+                    "Please confirm step ${step.stepNumber}: ${step.description}."
+                }
+                updateLiveCaption("Waiting for confirmation on step ${step.stepNumber}...")
+                _uiState.update {
+                    it.copy(
+                        currentPlanStepIndex = idx,
+                        isPlanRunning = false,
+                        pendingConfirmationStep = step,
+                        lastSpokenResponse = prompt
+                    )
+                }
+                speechManager.speak(prompt)
+                return
+            }
+            bypassConfirm = false
+
+            updatePlanStep(idx, PlanStepStatus.RUNNING, "Executing (${step.verb.name})...")
+            updateLiveCaption("Step ${step.stepNumber} of ${planSnapshot.steps.size} - ${step.description}...")
+            _uiState.update {
+                it.copy(
+                    currentPlanStepIndex = idx,
+                    isPlanRunning = true,
+                    pendingConfirmationStep = null,
+                    recoveryStep = null,
+                    recoveryPromptMessage = null,
+                    screenSuggestions = emptyList(),
+                    suggestionPrompt = null
+                )
+            }
+
+            val outcome = stepExecutor.executeStep(step)
+
+            val contextEntry = ContextStepMemory(
+                stepDescription = step.description,
+                verb = step.verb.name,
+                target = step.target,
+                value = step.value,
+                activePackage = _uiState.value.activeScreenPackage,
+                outcome = outcome.message
+            )
+            val updatedMem = repository.editMemory { mem ->
+                var nextMem = mem.copy(
+                    contextSteps = (mem.contextSteps + contextEntry).takeLast(5)
+                )
+                if (!outcome.createdNoteText.isNullOrBlank()) {
+                    val note = JarvisNote(
+                        title = outcome.createdNoteText.split(Regex("\\s+")).take(5).joinToString(" "),
+                        content = outcome.createdNoteText
+                    )
+                    nextMem = nextMem.copy(notes = listOf(note) + nextMem.notes)
+                }
+                if (!outcome.createdTaskTitle.isNullOrBlank()) {
+                    val task = JarvisTask(title = outcome.createdTaskTitle)
+                    nextMem = nextMem.copy(tasks = listOf(task) + nextMem.tasks)
+                }
+                nextMem
+            }
+            refreshAfterMemoryChange(updatedMem)
+
+            if (outcome.success) {
+                updatePlanStep(idx, PlanStepStatus.DONE, "${outcome.methodUsed}: ${outcome.message}")
+                idx++
+            } else {
+                val prompt = outcome.recoveryPrompt
+                    ?: "I could not locate ${step.target.ifBlank { step.verb.name }}. Would you like me to try again or skip?"
+                updatePlanStep(idx, PlanStepStatus.RECOVERY_NEEDED, outcome.message)
+                updateLiveCaption("Could not locate target. Choose an option...")
+                _uiState.update {
+                    it.copy(
+                        currentPlanStepIndex = idx,
+                        isPlanRunning = false,
+                        recoveryStep = step,
+                        recoveryPromptMessage = prompt,
+                        screenSuggestions = outcome.suggestions,
+                        suggestionPrompt = if (outcome.suggestions.isNotEmpty()) {
+                            "Did you mean one of these options?"
+                        } else {
+                            null
+                        },
+                        lastSpokenResponse = prompt
+                    )
+                }
+                speechManager.speak(prompt)
+                return
+            }
+        }
+
+        val finishedPlan = _uiState.value.activePlan ?: return
+        val completedCount = finishedPlan.steps.count { it.status == PlanStepStatus.DONE }
+        val runRecord = UniversalCommandRun(
+            command = finishedPlan.rawCommand,
+            stepDescriptions = finishedPlan.steps.map { it.description },
+            completedSteps = completedCount,
+            totalSteps = finishedPlan.steps.size,
+            status = if (completedCount == finishedPlan.steps.size) "COMPLETED" else "PARTIAL"
+        )
+        val savedMem = repository.editMemory { mem ->
+            mem.copy(
+                universalHistory = (listOf(runRecord) + mem.universalHistory).take(30)
+            )
+        }
+        refreshAfterMemoryChange(savedMem)
+
+        val doneMsg = "Completed $completedCount of ${finishedPlan.steps.size} steps for: ${finishedPlan.rawCommand}."
+        _uiState.update {
+            it.copy(
+                isPlanRunning = false,
+                currentPlanStepIndex = -1,
+                pendingConfirmationStep = null,
+                recoveryStep = null,
+                recoveryPromptMessage = null,
+                screenSuggestions = emptyList(),
+                suggestionPrompt = null,
+                lastSpokenResponse = doneMsg
+            )
+        }
+        speechManager.speak(doneMsg)
+        refreshDeviceSystemStatus()
+        finishLiveCaption()
+    }
+
+    fun confirmPendingStep() {
+        val idx = _uiState.value.currentPlanStepIndex
+        if (idx < 0) return
+        planExecutionJob?.cancel()
+        planExecutionJob = scope.launch {
+            _uiState.update { it.copy(pendingConfirmationStep = null, isPlanRunning = true) }
+            executePlanFromIndex(startIndex = idx, bypassConfirmationForFirst = true)
+        }
+    }
+
+    fun skipPendingStep() {
+        val idx = _uiState.value.currentPlanStepIndex
+        if (idx < 0) return
+        updatePlanStep(idx, PlanStepStatus.SKIPPED, "Skipped by user")
+        planExecutionJob?.cancel()
+        planExecutionJob = scope.launch {
+            _uiState.update { it.copy(pendingConfirmationStep = null, isPlanRunning = true) }
+            executePlanFromIndex(startIndex = idx + 1)
+        }
+    }
+
+    fun retryRecoveryStep() {
+        val idx = _uiState.value.currentPlanStepIndex
+        if (idx < 0) return
+        planExecutionJob?.cancel()
+        planExecutionJob = scope.launch {
+            _uiState.update {
+                it.copy(
+                    recoveryStep = null,
+                    recoveryPromptMessage = null,
+                    screenSuggestions = emptyList(),
+                    suggestionPrompt = null,
+                    isPlanRunning = true
+                )
+            }
+            executePlanFromIndex(startIndex = idx, bypassConfirmationForFirst = true)
+        }
+    }
+
+    fun skipRecoveryStep() {
+        val idx = _uiState.value.currentPlanStepIndex
+        if (idx < 0) return
+        updatePlanStep(idx, PlanStepStatus.SKIPPED, "Skipped after recovery prompt")
+        planExecutionJob?.cancel()
+        planExecutionJob = scope.launch {
+            _uiState.update {
+                it.copy(
+                    recoveryStep = null,
+                    recoveryPromptMessage = null,
+                    screenSuggestions = emptyList(),
+                    suggestionPrompt = null,
+                    isPlanRunning = true
+                )
+            }
+            executePlanFromIndex(startIndex = idx + 1)
+        }
+    }
+
+    fun abortActivePlan() {
+        planExecutionJob?.cancel()
+        val plan = _uiState.value.activePlan
+        if (plan != null) {
+            scope.launch {
+                val completed = plan.steps.count { it.status == PlanStepStatus.DONE }
+                val runRecord = UniversalCommandRun(
+                    command = plan.rawCommand,
+                    stepDescriptions = plan.steps.map { it.description },
+                    completedSteps = completed,
+                    totalSteps = plan.steps.size,
+                    status = "ABORTED"
+                )
+                val updated = repository.editMemory { mem ->
+                    mem.copy(universalHistory = (listOf(runRecord) + mem.universalHistory).take(30))
+                }
+                refreshAfterMemoryChange(updated)
+            }
+        }
+        _uiState.update {
+            it.copy(
+                isPlanRunning = false,
+                currentPlanStepIndex = -1,
+                pendingConfirmationStep = null,
+                recoveryStep = null,
+                recoveryPromptMessage = null,
+                screenSuggestions = emptyList(),
+                suggestionPrompt = null,
+                lastSpokenResponse = "Execution plan stopped."
+            )
+        }
+        finishLiveCaption()
+    }
+
+    fun captureScreenPreviewNow() {
+        scope.launch {
+            updateLiveCaption("Capturing live screen preview...")
+            val bmp = visionLocator.captureCurrentScreen()
+            if (bmp != null) {
+                showBanner("Captured live screen (${bmp.width}x${bmp.height}).")
+            } else {
+                showBanner("Enable Screen Vision or Accessibility Bridge to capture screenshots.")
+            }
+            finishLiveCaption()
+        }
+    }
+
+    // --- Neural Lens - Object Scan ---
+
+    fun runNeuralLensScan(bitmap: Bitmap?, promptHint: String = "Identify all objects, labels, and actionable details in clear English.") {
+        scope.launch {
+            updateLiveCaption("Analyzing image with Neural Lens...")
+            _uiState.update {
+                it.copy(
+                    isNeuralLensScanning = true,
+                    neuralLensPreview = bitmap,
+                    neuralLensResult = null
+                )
+            }
+            val targetBitmap = bitmap ?: visionLocator.captureCurrentScreen()
+            if (targetBitmap == null) {
+                val msg = "No camera photo or screen capture is available. Please take a photo or enable Screen Vision."
+                _uiState.update {
+                    it.copy(
+                        isNeuralLensScanning = false,
+                        neuralLensResult = msg
+                    )
+                }
+                finishLiveCaption()
+                return@launch
+            }
+            val analysis = visionLocator.analyzeNeuralLens(targetBitmap, promptHint)
+            _uiState.update {
+                it.copy(
+                    isNeuralLensScanning = false,
+                    neuralLensPreview = targetBitmap,
+                    neuralLensResult = analysis,
+                    lastSpokenResponse = analysis
+                )
+            }
+            speechManager.speak(analysis)
+            finishLiveCaption()
+        }
+    }
+
+    fun clearNeuralLens() {
+        _uiState.update {
+            it.copy(
+                isNeuralLensScanning = false,
+                neuralLensResult = null,
+                neuralLensPreview = null
+            )
+        }
+    }
+
+    private fun updatePlanStep(index: Int, status: PlanStepStatus, note: String) {
+        _uiState.update { state ->
+            val plan = state.activePlan ?: return@update state
+            val updatedSteps = plan.steps.mapIndexed { i, step ->
+                if (i == index) step.copy(status = status, statusNote = note) else step
+            }
+            state.copy(activePlan = plan.copy(steps = updatedSteps))
+        }
+    }
+
+    private suspend fun persistCommandResult(
+        rawInput: String,
+        source: String,
+        intentName: String,
+        spokenResponse: String,
+        updatedMemory: JarvisMemoryData,
+        navigateTo: AppSection?,
+        noteSearchQuery: String?
+    ) {
+        val entry = ConversationEntry(
+            command = rawInput.trim(),
+            response = spokenResponse,
+            intent = intentName,
+            source = source
+        )
+        val withHistory = updatedMemory.copy(
+            conversations = (listOf(entry) + updatedMemory.conversations).take(100)
+        )
+        val saved = repository.saveMemory(withHistory)
+        refreshAfterMemoryChange(saved)
+
+        _uiState.update { state ->
+            state.copy(
+                lastSpokenResponse = spokenResponse,
+                activeSection = navigateTo ?: state.activeSection,
+                noteSearchQuery = noteSearchQuery ?: state.noteSearchQuery,
+                activeMemoryTab = if (navigateTo == AppSection.MEMORY) MemoryTab.NOTES else state.activeMemoryTab
+            )
+        }
+        syncSpeechPreferences()
+        speechManager.speak(spokenResponse)
+    }
+
+    private fun executeLocalDeviceAction(action: LocalDeviceAction): DeviceActionOutcome {
+        return when (action.type) {
+            "FLASHLIGHT" -> deviceExecutor.setFlashlight(action.arg2)
+            "SET_VOLUME" -> deviceExecutor.adjustVolume(
+                streamName = action.arg2.ifBlank { "media" },
+                levelPercent = null,
+                direction = action.arg1
+            )
+            "OPEN_CAMERA" -> deviceExecutor.openCamera(action.boolArg)
+            "OPEN_SETTINGS" -> deviceExecutor.openSystemSettings(action.arg1)
+            "ACCESSIBILITY_ACTION" -> deviceExecutor.runAccessibilityAction(action.arg1, action.arg2)
+            "NOTIFICATION_ACTION" -> deviceExecutor.runNotificationAction(action.arg1)
+            else -> DeviceActionOutcome(false, "Unsupported local device action.")
+        }
+    }
+
+    // --- Direct Device Control Actions ---
+
+    fun toggleFlashlight() {
+        val out = deviceExecutor.setFlashlight("toggle")
+        showBanner(out.message)
+        refreshDeviceSystemStatus()
+    }
+
+    fun setMediaVolumePercent(percent: Int) {
+        val out = deviceExecutor.adjustVolume("media", levelPercent = percent, direction = null)
+        _uiState.update { it.copy(mediaVolumeSummary = deviceExecutor.getVolumeSummary()) }
+        showBanner(out.message)
+    }
+
+    fun sendMediaCommand(command: String) {
+        val out = deviceExecutor.controlMedia(command)
+        showBanner(out.message)
+    }
+
+    fun launchInstalledApp(appNameOrPackage: String) {
+        updateLiveCaption("Opening $appNameOrPackage...")
+        val out = deviceExecutor.openAppByName(appNameOrPackage)
+        showBanner(out.message)
+        finishLiveCaption()
+    }
+
+    fun openSettingsPanel(panel: String) {
+        val out = deviceExecutor.openSystemSettings(panel)
+        if (!out.success) showBanner(out.message)
+    }
+
+    fun readNotificationsNow() {
+        updateLiveCaption("Reading your notifications...")
+        val out = deviceExecutor.runNotificationAction("read")
+        _uiState.update { it.copy(lastSpokenResponse = out.message) }
+        showBanner(out.message)
+        speechManager.speak(out.message)
+        finishLiveCaption()
+    }
+
+    fun dismissNotificationsNow() {
+        val out = deviceExecutor.runNotificationAction("dismiss_all")
+        showBanner(out.message)
+    }
+
+    fun runAccessibilityQuickAction(action: String, argument: String? = null) {
+        val out = deviceExecutor.runAccessibilityAction(action, argument)
+        _uiState.update { it.copy(lastSpokenResponse = out.message) }
+        showBanner(out.message)
+    }
+
+    // --- Notes CRUD ---
+
+    fun createNote(title: String, content: String, tagsRaw: String) {
+        if (content.isBlank() && title.isBlank()) return
+        val finalContent = content.ifBlank { title }.trim()
+        val finalTitle = title.ifBlank {
+            finalContent.split(Regex("\\s+")).take(5).joinToString(" ")
+        }.trim()
+        val tags = tagsRaw.split(",")
+            .map { it.trim().removePrefix("#").lowercase() }
+            .filter { it.isNotBlank() }
+            .distinct()
+
+        scope.launch {
+            val note = JarvisNote(title = finalTitle, content = finalContent, tags = tags)
+            val updated = repository.editMemory { mem ->
+                mem.copy(notes = listOf(note) + mem.notes)
+            }
+            refreshAfterMemoryChange(updated)
+            val feedback = "I have saved your note: $finalTitle."
+            _uiState.update { it.copy(lastSpokenResponse = feedback) }
+            speechManager.speak(feedback)
+        }
+    }
+
+    fun editNote(noteId: String, title: String, content: String, tagsRaw: String) {
+        val finalContent = content.trim()
+        val finalTitle = title.trim().ifBlank {
+            finalContent.split(Regex("\\s+")).take(5).joinToString(" ")
+        }
+        val tags = tagsRaw.split(",")
+            .map { it.trim().removePrefix("#").lowercase() }
+            .filter { it.isNotBlank() }
+            .distinct()
+
+        scope.launch {
+            val updated = repository.editMemory { mem ->
+                mem.copy(
+                    notes = mem.notes.map { note ->
+                        if (note.id == noteId) {
+                            note.copy(
+                                title = finalTitle,
+                                content = finalContent,
+                                tags = tags,
+                                updatedAt = System.currentTimeMillis()
+                            )
+                        } else note
+                    }
+                )
+            }
+            refreshAfterMemoryChange(updated)
+            showBanner("Note updated in jarvis_data.json.")
+        }
+    }
+
+    fun deleteNote(noteId: String) {
+        scope.launch {
+            val updated = repository.editMemory { mem ->
+                mem.copy(notes = mem.notes.filterNot { it.id == noteId })
+            }
+            refreshAfterMemoryChange(updated)
+            showBanner("Note removed from jarvis_data.json.")
+        }
+    }
+
+    // --- Research CRUD ---
+
+    fun addResearch(topic: String, summary: String) {
+        if (topic.isBlank() && summary.isBlank()) return
+        scope.launch {
+            val item = ResearchItem(
+                topic = topic.ifBlank { "Orbital Note" }.trim(),
+                summary = summary.ifBlank { topic }.trim()
+            )
+            val updated = repository.editMemory { mem ->
+                mem.copy(research = listOf(item) + mem.research)
+            }
+            refreshAfterMemoryChange(updated)
+            showBanner("Research entry saved to jarvis_data.json.")
+        }
+    }
+
+    fun deleteResearch(id: String) {
+        scope.launch {
+            val updated = repository.editMemory { mem ->
+                mem.copy(research = mem.research.filterNot { it.id == id })
+            }
+            refreshAfterMemoryChange(updated)
+        }
+    }
+
+    // --- Tasks CRUD ---
+
+    fun addTask(title: String, priority: TaskPriority, notes: String = "") {
+        if (title.isBlank()) return
+        scope.launch {
+            val task = JarvisTask(
+                title = title.trim(),
+                priority = priority,
+                notes = notes.trim()
+            )
+            val updated = repository.editMemory { mem ->
+                mem.copy(tasks = listOf(task) + mem.tasks)
+            }
+            refreshAfterMemoryChange(updated)
+            val feedback = "Task added: ${task.title} with ${priority.label.lowercase()} priority."
+            _uiState.update { it.copy(lastSpokenResponse = feedback) }
+            speechManager.speak(feedback)
+        }
+    }
+
+    fun toggleTaskComplete(taskId: String) {
+        scope.launch {
+            val updated = repository.editMemory { mem ->
+                mem.copy(
+                    tasks = mem.tasks.map { task ->
+                        if (task.id == taskId) {
+                            val nextDone = !task.completed
+                            task.copy(
+                                completed = nextDone,
+                                completedAt = if (nextDone) System.currentTimeMillis() else null
+                            )
+                        } else task
+                    }
+                )
+            }
+            refreshAfterMemoryChange(updated)
+        }
+    }
+
+    fun updateTaskPriority(taskId: String, priority: TaskPriority) {
+        scope.launch {
+            val updated = repository.editMemory { mem ->
+                mem.copy(
+                    tasks = mem.tasks.map { task ->
+                        if (task.id == taskId) task.copy(priority = priority) else task
+                    }
+                )
+            }
+            refreshAfterMemoryChange(updated)
+        }
+    }
+
+    fun deleteTask(taskId: String) {
+        scope.launch {
+            val updated = repository.editMemory { mem ->
+                mem.copy(tasks = mem.tasks.filterNot { it.id == taskId })
+            }
+            refreshAfterMemoryChange(updated)
+            showBanner("Task deleted.")
+        }
+    }
+
+    // --- Settings & Memory Management ---
+
+    fun updateSettings(transform: (JarvisSettings) -> JarvisSettings) {
+        scope.launch {
+            val updated = repository.editMemory { mem ->
+                mem.copy(settings = transform(mem.settings))
+            }
+            refreshAfterMemoryChange(updated)
+            syncSpeechPreferences()
+        }
+    }
+
+    fun markOverlayPermissionPrompted() {
+        updateSettings { it.copy(hasPromptedOverlayPermission = true) }
+    }
+
+    fun clearConversations() {
+        scope.launch {
+            val updated = repository.editMemory { mem ->
+                mem.copy(conversations = emptyList())
+            }
+            refreshAfterMemoryChange(updated)
+            showBanner("Command history cleared.")
+        }
+    }
+
+    fun clearUniversalHistory() {
+        scope.launch {
+            val updated = repository.editMemory { mem ->
+                mem.copy(universalHistory = emptyList())
+            }
+            refreshAfterMemoryChange(updated)
+            showBanner("Universal multi-command history cleared.")
+        }
+    }
+
+    fun resetAllMemory() {
+        scope.launch {
+            speechManager.setContinuousListening(false, _uiState.value.hasAudioPermission)
+            val fresh = repository.deleteMemory()
+            refreshAfterMemoryChange(fresh)
+            syncSpeechPreferences()
+            showBanner("jarvis_data.json memory reset to clean state.")
+        }
+    }
+
+    fun importJson(rawJson: String) {
+        scope.launch {
+            repository.importMemoryJson(rawJson)
+                .onSuccess { imported ->
+                    refreshAfterMemoryChange(imported)
+                    syncSpeechPreferences()
+                    showBanner("Imported jarvis_data.json successfully.")
+                }
+                .onFailure {
+                    showBanner("Invalid jarvis_data.json file format.")
+                }
+        }
+    }
+
+    suspend fun getExportJson(): String {
+        return repository.getRawJson()
+    }
+
+    private suspend fun refreshAfterMemoryChange(memory: JarvisMemoryData) {
+        val raw = repository.getRawJson()
+        val meta = repository.getStorageMeta()
+        _uiState.update {
+            it.copy(
+                memory = memory,
+                rawJson = raw,
+                storageMeta = meta
+            )
+        }
+    }
+
+    companion object {
+        @Volatile
+        private var instance: JarvisEngineController? = null
+
+        fun getInstance(context: Context): JarvisEngineController {
+            return instance ?: synchronized(this) {
+                instance ?: JarvisEngineController(context.applicationContext).also { instance = it }
+            }
+        }
+    }
+}

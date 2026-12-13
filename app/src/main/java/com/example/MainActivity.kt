@@ -1,0 +1,789 @@
+package com.example
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.ai.configureAppCheck
+import com.example.system.JarvisScreenCaptureService
+import com.example.system.JarvisSystemBridge
+import com.example.system.MarsFloatingService
+import com.example.ui.components.GreenLaserScanOverlay
+import com.example.ui.components.HudBottomNavBar
+import com.example.ui.components.HudSidebarContent
+import com.example.ui.components.OrbitalCoreVisualizer
+import com.example.ui.components.TypewriterOrbCaption
+import com.example.ui.components.sectionDisplayLabel
+import com.example.ui.screens.DeviceScreen
+import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.MemoryScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.TasksScreen
+import com.example.ui.screens.VoiceConsoleScreen
+import com.example.ui.theme.DeepSpaceSurface
+import com.example.ui.theme.GoldAmber
+import com.example.ui.theme.GoldPrimary
+import com.example.ui.theme.MarsJarvisTheme
+import com.example.ui.theme.ObsidianVoid
+import com.example.ui.theme.TextMuted
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+import com.example.ui.viewmodel.JarvisUiState
+import com.example.ui.viewmodel.JarvisViewModel
+import com.example.voice.AppSection
+import com.example.voice.VoiceActivationState
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
+
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(AndroidColor.BLACK),
+            navigationBarStyle = SystemBarStyle.dark(AndroidColor.BLACK)
+        )
+        setContent {
+            MarsJarvisTheme {
+                MarsJarvisApp()
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MarsJarvisApp(
+    viewModel: JarvisViewModel = viewModel()
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+
+    var pendingVoiceAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var showFirstOpenOverlayDialog by remember { mutableStateOf(false) }
+
+    val startFloatingOrbIfPermitted: () -> Unit = {
+        if (Settings.canDrawOverlays(context)) {
+            val intent = Intent(context, MarsFloatingService::class.java)
+            ContextCompat.startForegroundService(context, intent)
+        }
+    }
+
+    val stopFloatingOrbService: () -> Unit = {
+        val stopIntent = Intent(context, MarsFloatingService::class.java).apply {
+            action = MarsFloatingService.ACTION_STOP
+        }
+        runCatching { context.startService(stopIntent) }
+    }
+
+    val overlayPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        viewModel.refreshDeviceSystemStatus()
+        if (Settings.canDrawOverlays(context)) {
+            viewModel.updateSettings { it.copy(floatingOrbEnabled = true, hasPromptedOverlayPermission = true) }
+            startFloatingOrbIfPermitted()
+            scope.launch {
+                snackbarHostState.showSnackbar("Smart Floating Green Orb activated over all apps.")
+            }
+        } else {
+            scope.launch {
+                snackbarHostState.showSnackbar("Overlay permission not granted. You can enable it anytime in Device or Voice Mode.")
+            }
+        }
+    }
+
+    val openOverlayPermissionSettings: () -> Unit = {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:${context.packageName}")
+        )
+        overlayPermissionLauncher.launch(intent)
+    }
+
+    val toggleFloatingOrb: () -> Unit = {
+        if (!Settings.canDrawOverlays(context)) {
+            openOverlayPermissionSettings()
+        } else if (uiState.floatingOrbActive) {
+            stopFloatingOrbService()
+            viewModel.updateSettings { it.copy(floatingOrbEnabled = false) }
+            scope.launch { snackbarHostState.showSnackbar("Floating Green Orb paused.") }
+        } else {
+            viewModel.updateSettings { it.copy(floatingOrbEnabled = true) }
+            startFloatingOrbIfPermitted()
+            scope.launch { snackbarHostState.showSnackbar("Floating Green Orb active on screen.") }
+        }
+    }
+
+    val neuralLensCameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicturePreview()
+    ) { bitmap ->
+        if (bitmap != null) {
+            viewModel.runNeuralLensScan(bitmap)
+        }
+    }
+
+    val storagePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        viewModel.refreshDeviceSystemStatus()
+        scope.launch {
+            snackbarHostState.showSnackbar(
+                if (granted) {
+                    "Storage permission granted for deep storage scans."
+                } else {
+                    "Storage permission declined. App cache scan remains available."
+                }
+            )
+        }
+    }
+
+    val requestStoragePermission: () -> Unit = {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_VIDEO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        storagePermissionLauncher.launch(perm)
+    }
+
+    LaunchedEffect(Unit) {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        viewModel.setAudioPermissionGranted(granted)
+    }
+
+    LaunchedEffect(uiState.isLoading, uiState.memory.settings.hasPromptedOverlayPermission, uiState.memory.settings.floatingOrbEnabled) {
+        if (uiState.isLoading) return@LaunchedEffect
+        val canDraw = Settings.canDrawOverlays(context)
+        if (canDraw) {
+            if (uiState.memory.settings.floatingOrbEnabled && !uiState.floatingOrbActive) {
+                startFloatingOrbIfPermitted()
+            }
+        } else if (!uiState.memory.settings.hasPromptedOverlayPermission) {
+            showFirstOpenOverlayDialog = true
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshDeviceSystemStatus()
+                if (Settings.canDrawOverlays(context) && uiState.memory.settings.floatingOrbEnabled && !uiState.floatingOrbActive) {
+                    startFloatingOrbIfPermitted()
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        viewModel.setAudioPermissionGranted(granted)
+        if (granted) {
+            pendingVoiceAction?.invoke()
+        }
+        pendingVoiceAction = null
+    }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val json = viewModel.getExportJson()
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { stream ->
+                        stream.write(json.toByteArray(Charsets.UTF_8))
+                    }
+                }.onSuccess {
+                    snackbarHostState.showSnackbar("Exported jarvis_data.json")
+                }.onFailure {
+                    snackbarHostState.showSnackbar("Export failed")
+                }
+            }
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val raw = runCatching {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                }.getOrNull()
+                if (!raw.isNullOrBlank()) {
+                    viewModel.importJson(raw)
+                } else {
+                    snackbarHostState.showSnackbar("Could not read selected file")
+                }
+            }
+        }
+    }
+
+    val screenCaptureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            val serviceIntent = Intent(context, JarvisScreenCaptureService::class.java).apply {
+                putExtra(JarvisScreenCaptureService.EXTRA_RESULT_CODE, result.resultCode)
+                putExtra(JarvisScreenCaptureService.EXTRA_RESULT_DATA, result.data)
+            }
+            ContextCompat.startForegroundService(context, serviceIntent)
+            viewModel.refreshDeviceSystemStatus()
+            scope.launch {
+                snackbarHostState.showSnackbar("Screen Vision active (MediaProjection).")
+            }
+        } else {
+            scope.launch {
+                snackbarHostState.showSnackbar("Screen Vision permission was not granted.")
+            }
+        }
+    }
+
+    val launchMediaProjectionConsent: () -> Unit = {
+        val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+        if (manager != null) {
+            screenCaptureLauncher.launch(manager.createScreenCaptureIntent())
+        }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        launchMediaProjectionConsent()
+    }
+
+    val requestScreenCapture: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            launchMediaProjectionConsent()
+        }
+    }
+
+    val stopScreenCapture: () -> Unit = {
+        viewModel.stopLiveScreenSharing()
+        scope.launch {
+            snackbarHostState.showSnackbar("Screen Vision stopped.")
+        }
+    }
+
+    // Listen to overlay-triggered permission requests (Share Screen / Storage Scan from floating orb)
+    LaunchedEffect(Unit) {
+        launch {
+            JarvisSystemBridge.requestMediaProjectionFlow.collect {
+                requestScreenCapture()
+            }
+        }
+        launch {
+            JarvisSystemBridge.requestStoragePermissionFlow.collect {
+                requestStoragePermission()
+            }
+        }
+    }
+
+    LaunchedEffect(uiState.statusBannerMessage) {
+        val msg = uiState.statusBannerMessage
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearBanner()
+        }
+    }
+
+    BackHandler(enabled = uiState.activeSection != AppSection.HOME) {
+        viewModel.navigateTo(AppSection.HOME)
+    }
+
+    val requestAudioThenRun: (() -> Unit) -> Unit = { action ->
+        if (uiState.hasAudioPermission) {
+            action()
+        } else {
+            pendingVoiceAction = action
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    val noteCount = uiState.memory.notes.size
+    val pendingTaskCount = uiState.memory.tasks.count { !it.completed }
+    val isListening = uiState.voiceActivationState == VoiceActivationState.LISTENING_COMMAND
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianVoid)
+    ) {
+        val isWideScreen = maxWidth >= 720.dp
+
+        if (isWideScreen) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.statusBars)
+            ) {
+                HudSidebarContent(
+                    activeSection = uiState.activeSection,
+                    onSelectSection = viewModel::navigateTo,
+                    noteCount = noteCount,
+                    pendingTaskCount = pendingTaskCount
+                )
+                Scaffold(
+                    containerColor = Color.Transparent,
+                    snackbarHost = { SnackbarHost(snackbarHostState) },
+                    modifier = Modifier.weight(1f)
+                ) { innerPadding ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding),
+                        contentAlignment = Alignment.TopCenter
+                    ) {
+                        Column(
+                            modifier = Modifier.widthIn(max = 900.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            if (uiState.activeSection != AppSection.HOME && uiState.liveActionCaption.isNotBlank()) {
+                                SecondaryOrbCaptionStrip(
+                                    uiState = uiState,
+                                    onOrbClick = { requestAudioThenRun { viewModel.triggerPushToTalk() } }
+                                )
+                            }
+                            JarvisSectionContent(
+                                uiState = uiState,
+                                viewModel = viewModel,
+                                onPushToTalk = { requestAudioThenRun { viewModel.triggerPushToTalk() } },
+                                onToggleContinuous = { requestAudioThenRun { viewModel.toggleContinuousListening() } },
+                                onRequestAudioPermission = {
+                                    audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                },
+                                onRequestStoragePermission = requestStoragePermission,
+                                onExportJson = { exportLauncher.launch("jarvis_data.json") },
+                                onImportJson = { importLauncher.launch(arrayOf("application/json", "*/*")) },
+                                onRequestScreenCapture = requestScreenCapture,
+                                onStopScreenCapture = stopScreenCapture,
+                                onToggleFloatingOrb = toggleFloatingOrb,
+                                onOpenNeuralLensCamera = { neuralLensCameraLauncher.launch(null) },
+                                onOpenDrawer = null
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            ModalNavigationDrawer(
+                drawerState = drawerState,
+                drawerContent = {
+                    ModalDrawerSheet(drawerContainerColor = ObsidianVoid) {
+                        HudSidebarContent(
+                            activeSection = uiState.activeSection,
+                            onSelectSection = { section ->
+                                viewModel.navigateTo(section)
+                                scope.launch { drawerState.close() }
+                            },
+                            noteCount = noteCount,
+                            pendingTaskCount = pendingTaskCount
+                        )
+                    }
+                }
+            ) {
+                Scaffold(
+                    containerColor = ObsidianVoid,
+                    snackbarHost = { SnackbarHost(snackbarHostState) },
+                    topBar = {
+                        if (uiState.activeSection != AppSection.HOME) {
+                            TopAppBar(
+                                title = {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            text = "MARS JARVIS",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = GoldPrimary
+                                        )
+                                        Text(
+                                            text = " // ${sectionDisplayLabel(uiState.activeSection).uppercase()}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = GoldAmber
+                                        )
+                                    }
+                                },
+                                navigationIcon = {
+                                    IconButton(
+                                        onClick = { scope.launch { drawerState.open() } },
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("open_drawer_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Menu,
+                                            contentDescription = stringResource(id = R.string.cd_open_drawer),
+                                            tint = GoldPrimary
+                                        )
+                                    }
+                                },
+                                actions = {
+                                    IconButton(
+                                        onClick = viewModel::toggleMute,
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("topbar_mute_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = if (uiState.memory.settings.voiceMuted) {
+                                                Icons.AutoMirrored.Filled.VolumeOff
+                                            } else {
+                                                Icons.AutoMirrored.Filled.VolumeUp
+                                            },
+                                            contentDescription = stringResource(id = R.string.cd_toggle_mute),
+                                            tint = if (uiState.memory.settings.voiceMuted) TextMuted else GoldPrimary
+                                        )
+                                    }
+                                },
+                                colors = TopAppBarDefaults.topAppBarColors(
+                                    containerColor = ObsidianVoid
+                                )
+                            )
+                        }
+                    },
+                    bottomBar = {
+                        HudBottomNavBar(
+                            activeSection = uiState.activeSection,
+                            onSelectSection = viewModel::navigateTo,
+                            onCenterMicClick = { requestAudioThenRun { viewModel.triggerPushToTalk() } },
+                            isListening = isListening
+                        )
+                    }
+                ) { innerPadding ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .let { mod ->
+                                if (uiState.activeSection == AppSection.HOME) {
+                                    mod.windowInsetsPadding(WindowInsets.statusBars).padding(bottom = innerPadding.calculateBottomPadding())
+                                } else {
+                                    mod.padding(innerPadding)
+                                }
+                            },
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        if (uiState.activeSection != AppSection.HOME && uiState.liveActionCaption.isNotBlank()) {
+                            SecondaryOrbCaptionStrip(
+                                uiState = uiState,
+                                onOrbClick = { requestAudioThenRun { viewModel.triggerPushToTalk() } }
+                            )
+                        }
+                        JarvisSectionContent(
+                            uiState = uiState,
+                            viewModel = viewModel,
+                            onPushToTalk = { requestAudioThenRun { viewModel.triggerPushToTalk() } },
+                            onToggleContinuous = { requestAudioThenRun { viewModel.toggleContinuousListening() } },
+                            onRequestAudioPermission = {
+                                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            },
+                            onRequestStoragePermission = requestStoragePermission,
+                            onExportJson = { exportLauncher.launch("jarvis_data.json") },
+                            onImportJson = { importLauncher.launch(arrayOf("application/json", "*/*")) },
+                            onRequestScreenCapture = requestScreenCapture,
+                            onStopScreenCapture = stopScreenCapture,
+                            onToggleFloatingOrb = toggleFloatingOrb,
+                            onOpenNeuralLensCamera = { neuralLensCameraLauncher.launch(null) },
+                            onOpenDrawer = { scope.launch { drawerState.open() } }
+                        )
+                    }
+                }
+            }
+        }
+
+        // Full-Screen Holographic Green Laser Storage Scan Animation
+        GreenLaserScanOverlay(
+            isScanning = uiState.isStorageScanning,
+            progress = uiState.storageScanProgress,
+            captionText = uiState.liveActionCaption
+        )
+    }
+
+    if (showFirstOpenOverlayDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showFirstOpenOverlayDialog = false
+                viewModel.markOverlayPermissionPrompted()
+            },
+            containerColor = DeepSpaceSurface,
+            titleContentColor = GoldPrimary,
+            title = {
+                Text("Enable Smart Floating Green Orb?", style = MaterialTheme.typography.titleLarge)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Mars Jarvis uses Display Over Other Apps to float a draggable Neon Green Orb on top of WhatsApp, YouTube, Chrome, and Settings.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = "Tap the orb anywhere to speak (turns Gold while active), or drag to a screen edge, double-tap, or tap '-' to minimize it into a compact 40dp dot.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showFirstOpenOverlayDialog = false
+                        viewModel.markOverlayPermissionPrompted()
+                        openOverlayPermissionSettings()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = GoldPrimary,
+                        contentColor = ObsidianVoid
+                    ),
+                    modifier = Modifier.testTag("grant_overlay_first_open_button")
+                ) {
+                    Text("Allow Overlay")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showFirstOpenOverlayDialog = false
+                        viewModel.markOverlayPermissionPrompted()
+                    }
+                ) {
+                    Text("Later", color = GoldAmber)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun SecondaryOrbCaptionStrip(
+    uiState: JarvisUiState,
+    onOrbClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp, bottom = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        OrbitalCoreVisualizer(
+            activationState = uiState.voiceActivationState,
+            rmsLevel = uiState.rmsLevel,
+            size = 56.dp,
+            isWorking = uiState.isPlanRunning || uiState.isStorageScanning || uiState.isLiveScreenSharing,
+            onClick = onOrbClick
+        )
+        TypewriterOrbCaption(caption = uiState.liveActionCaption)
+    }
+}
+
+@Composable
+private fun JarvisSectionContent(
+    uiState: JarvisUiState,
+    viewModel: JarvisViewModel,
+    onPushToTalk: () -> Unit,
+    onToggleContinuous: () -> Unit,
+    onRequestAudioPermission: () -> Unit,
+    onRequestStoragePermission: () -> Unit,
+    onExportJson: () -> Unit,
+    onImportJson: () -> Unit,
+    onRequestScreenCapture: () -> Unit,
+    onStopScreenCapture: () -> Unit,
+    onToggleFloatingOrb: () -> Unit,
+    onOpenNeuralLensCamera: () -> Unit,
+    onOpenDrawer: (() -> Unit)?,
+    modifier: Modifier = Modifier
+) {
+    Crossfade(
+        targetState = uiState.activeSection,
+        label = "section_crossfade",
+        modifier = modifier.fillMaxSize()
+    ) { section ->
+        when (section) {
+            AppSection.HOME -> HomeScreen(
+                uiState = uiState,
+                onExecuteCommand = viewModel::executeTextCommand,
+                onPushToTalk = onPushToTalk,
+                onToggleMute = viewModel::toggleMute,
+                onNavigate = viewModel::navigateTo,
+                onToggleFloatingOrb = onToggleFloatingOrb,
+                onOpenNeuralLensCamera = onOpenNeuralLensCamera,
+                onScanLiveScreenWithNeuralLens = { viewModel.runNeuralLensScan(null) },
+                onClearNeuralLens = viewModel::clearNeuralLens,
+                onScanPhoneStorage = viewModel::startStorageScan,
+                onClearScannedStorageCache = viewModel::clearScannedStorageCache,
+                onLeaveStorageAsIs = viewModel::leaveStorageAsIs,
+                onToggleLiveScreenSharing = viewModel::toggleLiveScreenSharing,
+                onStopLiveScreenSharing = viewModel::stopLiveScreenSharing,
+                onSelectScreenSuggestion = viewModel::selectScreenSuggestion,
+                onDismissSuggestions = viewModel::dismissScreenSuggestions,
+                onSuggestMessageReply = viewModel::suggestRepliesForAlert,
+                onPickSuggestedReply = viewModel::sendSuggestedReply,
+                onUserWillTypeReply = viewModel::openAppForUserReply,
+                onDismissMessageAlert = viewModel::dismissMessageAlert,
+                onOpenDrawer = onOpenDrawer
+            )
+
+            AppSection.DEVICE -> DeviceScreen(
+                uiState = uiState,
+                onRefreshStatus = viewModel::refreshDeviceSystemStatus,
+                onToggleFlashlight = viewModel::toggleFlashlight,
+                onSetMediaVolumePercent = viewModel::setMediaVolumePercent,
+                onSendMediaCommand = viewModel::sendMediaCommand,
+                onLaunchApp = viewModel::launchInstalledApp,
+                onOpenSettingsPanel = viewModel::openSettingsPanel,
+                onReadNotifications = viewModel::readNotificationsNow,
+                onDismissNotifications = viewModel::dismissNotificationsNow,
+                onRunAccessibilityAction = { action -> viewModel.runAccessibilityQuickAction(action) },
+                onExecuteCommand = viewModel::executeTextCommand,
+                onRequestScreenCapture = onRequestScreenCapture,
+                onStopScreenCapture = onStopScreenCapture,
+                onToggleFloatingOrb = onToggleFloatingOrb,
+                onRequestStoragePermission = onRequestStoragePermission
+            )
+
+            AppSection.MEMORY -> MemoryScreen(
+                uiState = uiState,
+                onSelectTab = viewModel::selectMemoryTab,
+                onSearchQueryChange = viewModel::updateNoteSearchQuery,
+                onCreateNote = viewModel::createNote,
+                onEditNote = viewModel::editNote,
+                onDeleteNote = viewModel::deleteNote,
+                onAddResearch = viewModel::addResearch,
+                onDeleteResearch = viewModel::deleteResearch
+            )
+
+            AppSection.TASKS -> TasksScreen(
+                uiState = uiState,
+                onPriorityFilterChange = viewModel::setTaskPriorityFilter,
+                onStatusFilterChange = viewModel::setTaskStatusFilter,
+                onAddTask = viewModel::addTask,
+                onToggleComplete = viewModel::toggleTaskComplete,
+                onChangePriority = viewModel::updateTaskPriority,
+                onDeleteTask = viewModel::deleteTask,
+                onRunMultiCommand = { cmd -> viewModel.runUniversalMultiCommand(cmd, source = "TASKS_UI", switchToTasksTab = false) },
+                onPushToTalk = onPushToTalk,
+                onConfirmPendingStep = viewModel::confirmPendingStep,
+                onSkipPendingStep = viewModel::skipPendingStep,
+                onRetryRecoveryStep = viewModel::retryRecoveryStep,
+                onSkipRecoveryStep = viewModel::skipRecoveryStep,
+                onAbortPlan = viewModel::abortActivePlan,
+                onCaptureScreenPreview = viewModel::captureScreenPreviewNow,
+                onRequestScreenCapture = onRequestScreenCapture,
+                onStopScreenCapture = onStopScreenCapture,
+                onOpenAccessibilitySettings = { viewModel.openSettingsPanel("accessibility") },
+                onClearUniversalHistory = viewModel::clearUniversalHistory
+            )
+
+            AppSection.VOICE -> VoiceConsoleScreen(
+                uiState = uiState,
+                onPushToTalk = onPushToTalk,
+                onStopPushToTalk = viewModel::stopPushToTalk,
+                onToggleContinuous = onToggleContinuous,
+                onToggleMute = viewModel::toggleMute,
+                onExecuteCommand = viewModel::executeTextCommand,
+                onClearHistory = viewModel::clearConversations,
+                onRequestAudioPermission = onRequestAudioPermission
+            )
+
+            AppSection.SETTINGS -> SettingsScreen(
+                uiState = uiState,
+                onUpdateSettings = viewModel::updateSettings,
+                onToggleContinuous = onToggleContinuous,
+                onToggleMute = viewModel::toggleMute,
+                onToggleFloatingOrb = onToggleFloatingOrb,
+                onReloadMemory = viewModel::loadMemory,
+                onExportJson = onExportJson,
+                onImportJson = onImportJson,
+                onResetMemory = viewModel::resetAllMemory
+            )
+        }
+    }
+}
