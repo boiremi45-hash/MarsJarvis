@@ -167,5 +167,9 @@ class JarvisCommandProcessorTest {
             "AIzaTestKey123",
             com.example.data.repository.ApiKeyRepository.normalizeBuiltInKey("  AIzaTestKey123  ")
         )
+        assertEquals(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
+            "${com.example.ai.GEMINI_BASE_URL}/${com.example.ai.PRIMARY_REST_MODEL}:generateContent"
+        )
     }
 }

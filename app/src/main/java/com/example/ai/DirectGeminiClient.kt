@@ -17,9 +17,9 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
 private const val TAG = "DirectGeminiClient"
-private const val GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
-private const val PRIMARY_REST_MODEL = "gemini-2.5-flash"
-private const val FALLBACK_REST_MODEL = "gemini-2.0-flash"
+internal const val GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+internal const val PRIMARY_REST_MODEL = "gemini-3.5-flash-lite"
+internal const val FALLBACK_REST_MODEL = "gemini-4-hydrogen"
 
 data class ApiKeyTestResult(
     val success: Boolean,
