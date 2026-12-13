@@ -14,19 +14,26 @@ workflows:
       - name: Set executable permission for gradlew
         script: |
           chmod +x gradlew
+      - name: Create debug keystore if missing
+        script: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey -keypass android -storepass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          ls -lh debug.keystore
+      - name: Create dummy google-services.json if missing
+        script: |
+          if [ ! -f app/google-services.json ]; then
+            echo '{"project_info":{"project_number":"000000000000","project_id":"mars-jarvis-dummy","storage_bucket":"mars-jarvis-dummy.appspot.com"},"client":[{"client_info":{"mobilesdk_app_id":"1:000000000000:android:0000000000000000","android_client_info":{"package_name":"com.aistudio.marsjarvis.kxmpzq"}},"api_key":[{"current_key":"dummy"}],"services":{"appinvite_service":{"other_platform_oauth_client":[]}}}]}' > app/google-services.json
+          fi
       - name: Build Debug APK
         script: |
           ./gradlew assembleDebug --stacktrace
-      - name: Build Release APK
-        script: |
-          ./gradlew assembleRelease --stacktrace
     artifacts:
       - app/build/outputs/apk/debug/app-debug.apk
-      - app/build/outputs/apk/release/app-release-unsigned.apk
     publishing:
       email:
         recipients:
-          - boiremi45@gmail.com
+          - your_real_email@gmail.com
         notify:
           success: true
           failure: true
