@@ -12,6 +12,7 @@
     <string name="notification_listener_label">Mars Jarvis Notification Relay</string>
     <string name="screen_capture_channel_name">Mars Jarvis Vision Capture</string>
     <string name="floating_orb_channel_name">Mars Jarvis Floating Orb</string>
+    <string name="wake_service_channel_name">Mars Jarvis Wake Listener</string>
     <string name="cd_open_drawer">Open navigation drawer</string>
     <string name="cd_jarvis_core">Mars Jarvis Arc Reactor Core</string>
     <string name="cd_push_to_talk">Push to talk to Jarvis</string>

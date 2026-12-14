@@ -135,7 +135,15 @@ fun HomeScreen(
 
     val memory = uiState.memory
     val pendingTasks = memory.tasks.filterNot { it.completed }
-    val isListening = uiState.voiceActivationState == VoiceActivationState.LISTENING_COMMAND
+    val isListening = uiState.voiceActivationState == VoiceActivationState.LISTENING_COMMAND ||
+        uiState.isConversationModeActive
+    val effectiveOrbState = if (uiState.isConversationModeActive && uiState.voiceActivationState == VoiceActivationState.IDLE) {
+        VoiceActivationState.LISTENING_COMMAND
+    } else if (uiState.isWakeServiceRunning && uiState.voiceActivationState == VoiceActivationState.IDLE) {
+        VoiceActivationState.STANDBY_WAKE_WORD
+    } else {
+        uiState.voiceActivationState
+    }
     val isWorking = isListening ||
         uiState.isPlanRunning ||
         uiState.isStorageScanning ||
@@ -274,7 +282,7 @@ fun HomeScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 OrbitalCoreVisualizer(
-                    activationState = uiState.voiceActivationState,
+                    activationState = effectiveOrbState,
                     rmsLevel = uiState.rmsLevel,
                     size = 212.dp,
                     isWorking = isWorking,
@@ -285,7 +293,7 @@ fun HomeScreen(
                 TypewriterOrbCaption(caption = uiState.liveActionCaption)
 
                 VoiceStatusPill(
-                    state = uiState.voiceActivationState,
+                    state = effectiveOrbState,
                     wakeWord = memory.settings.wakeWord
                 )
 

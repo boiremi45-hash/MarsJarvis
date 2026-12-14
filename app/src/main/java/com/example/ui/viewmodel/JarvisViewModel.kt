@@ -11,6 +11,8 @@ import com.example.ai.UniversalPlanStep
 import com.example.data.model.JarvisMemoryData
 import com.example.data.model.JarvisSettings
 import com.example.data.model.TaskPriority
+import com.example.data.repository.AiProviderPreference
+import com.example.data.repository.ApiKeyRepository
 import com.example.data.repository.JarvisMemoryRepository
 import com.example.data.repository.MemoryStorageMeta
 import com.example.system.ActiveNotificationInfo
@@ -118,11 +120,21 @@ data class JarvisUiState(
     // 4. Share Screen Like Gemini (Live Screen Assist)
     val isLiveScreenSharing: Boolean = false,
     val liveScreenObservation: String = "",
-    // 5. User Gemini API Key Settings
+    // 5. User Gemini & OpenRouter API Key Settings + Provider Routing
     val savedGeminiApiKey: String = "",
     val hasSavedGeminiApiKey: Boolean = false,
     val isTestingApiKey: Boolean = false,
-    val apiKeyTestResult: ApiKeyTestResult? = null
+    val apiKeyTestResult: ApiKeyTestResult? = null,
+    val savedOpenRouterApiKey: String = "",
+    val hasSavedOpenRouterApiKey: Boolean = false,
+    val preferredAiProvider: AiProviderPreference = AiProviderPreference.AUTO,
+    val openRouterModel: String = ApiKeyRepository.DEFAULT_OPENROUTER_MODEL,
+    val isTestingOpenRouterKey: Boolean = false,
+    val openRouterTestResult: ApiKeyTestResult? = null,
+    val currentProviderLabel: String = "Using Gemini",
+    // 6. Always-On Wake Word Service & 2-Min Conversation Loop
+    val isWakeServiceRunning: Boolean = false,
+    val isConversationModeActive: Boolean = false
 )
 
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
@@ -144,6 +156,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun triggerPushToTalk() = controller.triggerPushToTalk()
     fun stopPushToTalk() = controller.stopPushToTalk()
     fun toggleContinuousListening() = controller.toggleContinuousListening()
+    fun syncWakeServiceWithCurrentSettings() = controller.syncWakeServiceWithCurrentSettings()
     fun toggleMute() = controller.toggleMute()
     fun executeTextCommand(command: String) = controller.executeTextCommand(command)
 
@@ -225,4 +238,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun saveUserGeminiApiKey(apiKey: String) = controller.saveUserGeminiApiKey(apiKey)
     fun testUserGeminiApiKey(apiKey: String) = controller.testUserGeminiApiKey(apiKey)
     fun clearUserGeminiApiKey() = controller.clearUserGeminiApiKey()
+
+    fun saveUserOpenRouterApiKey(apiKey: String) = controller.saveUserOpenRouterApiKey(apiKey)
+    fun testUserOpenRouterApiKey(apiKey: String, model: String) =
+        controller.testUserOpenRouterApiKey(apiKey, model)
+
+    fun clearUserOpenRouterApiKey() = controller.clearUserOpenRouterApiKey()
+    fun savePreferredAiProvider(provider: AiProviderPreference) =
+        controller.savePreferredAiProvider(provider)
+
+    fun saveOpenRouterModel(model: String) = controller.saveOpenRouterModel(model)
 }

@@ -12,7 +12,7 @@ import android.os.VibratorManager
 import android.provider.Settings
 import android.util.Log
 import androidx.core.content.ContextCompat
-import com.example.ai.DirectGeminiClient
+import com.example.ai.AiManager
 import com.example.ai.PlanStepStatus
 import com.example.ai.ScreenSuggestionOption
 import com.example.ai.SuggestedReplyOption
@@ -29,6 +29,7 @@ import com.example.data.model.JarvisTask
 import com.example.data.model.ResearchItem
 import com.example.data.model.TaskPriority
 import com.example.data.model.UniversalCommandRun
+import com.example.data.repository.AiProviderPreference
 import com.example.data.repository.ApiKeyRepository
 import com.example.data.repository.JarvisMemoryRepository
 import com.example.ui.viewmodel.AiRoutingState
@@ -62,7 +63,8 @@ class JarvisEngineController private constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val repository = JarvisMemoryRepository(appContext)
-    private val apiKeyRepository = ApiKeyRepository(appContext)
+    private val aiManager = AiManager.getInstance(appContext)
+    private val apiKeyRepository = aiManager.apiKeyRepository
     private val deviceExecutor = DeviceControlExecutor(appContext)
     private val visionLocator = VisionLocator(appContext)
     private val storageScanner = StorageScanner(appContext)
@@ -170,13 +172,32 @@ class JarvisEngineController private constructor(
             }
         }
         scope.launch {
-            apiKeyRepository.savedApiKeyFlow.collect { savedKey ->
+            apiKeyRepository.credentialsFlow.collect { creds ->
                 _uiState.update {
                     it.copy(
-                        savedGeminiApiKey = savedKey.orEmpty(),
-                        hasSavedGeminiApiKey = !savedKey.isNullOrBlank()
+                        savedGeminiApiKey = creds.userGeminiKey.orEmpty(),
+                        hasSavedGeminiApiKey = creds.hasUserGeminiKey,
+                        savedOpenRouterApiKey = creds.userOpenRouterKey.orEmpty(),
+                        hasSavedOpenRouterApiKey = creds.hasOpenRouterKey,
+                        preferredAiProvider = creds.preferredProvider,
+                        openRouterModel = creds.openRouterModel
                     )
                 }
+            }
+        }
+        scope.launch {
+            aiManager.activeProviderStatus.collect { status ->
+                _uiState.update { it.copy(currentProviderLabel = status) }
+            }
+        }
+        scope.launch {
+            JarvisSystemBridge.wakeServiceRunning.collect { running ->
+                _uiState.update { it.copy(isWakeServiceRunning = running) }
+            }
+        }
+        scope.launch {
+            JarvisSystemBridge.conversationModeActive.collect { active ->
+                _uiState.update { it.copy(isConversationModeActive = active) }
             }
         }
         loadMemory()
@@ -204,7 +225,7 @@ class JarvisEngineController private constructor(
                     apiKeyTestResult = null
                 )
             }
-            val result = DirectGeminiClient.testApiKey(enteredKey)
+            val result = aiManager.testGeminiKey(enteredKey)
             _uiState.update {
                 it.copy(
                     isTestingApiKey = false,
@@ -224,6 +245,66 @@ class JarvisEngineController private constructor(
                     apiKeyTestResult = null
                 )
             }
+        }
+    }
+
+    fun saveUserOpenRouterApiKey(rawKey: String) {
+        scope.launch {
+            apiKeyRepository.saveOpenRouterKey(rawKey)
+            _uiState.update {
+                it.copy(
+                    savedOpenRouterApiKey = rawKey.trim(),
+                    hasSavedOpenRouterApiKey = rawKey.trim().isNotBlank(),
+                    openRouterTestResult = null
+                )
+            }
+        }
+    }
+
+    fun testUserOpenRouterApiKey(enteredKey: String, model: String) {
+        scope.launch {
+            _uiState.update {
+                it.copy(
+                    isTestingOpenRouterKey = true,
+                    openRouterTestResult = null
+                )
+            }
+            val cleanModel = ApiKeyRepository.sanitizeFreeOpenRouterModel(model)
+            val result = aiManager.testOpenRouterKey(enteredKey, cleanModel)
+            _uiState.update {
+                it.copy(
+                    isTestingOpenRouterKey = false,
+                    openRouterTestResult = result
+                )
+            }
+        }
+    }
+
+    fun clearUserOpenRouterApiKey() {
+        scope.launch {
+            apiKeyRepository.clearOpenRouterKey()
+            _uiState.update {
+                it.copy(
+                    savedOpenRouterApiKey = "",
+                    hasSavedOpenRouterApiKey = false,
+                    openRouterTestResult = null
+                )
+            }
+        }
+    }
+
+    fun savePreferredAiProvider(provider: AiProviderPreference) {
+        scope.launch {
+            apiKeyRepository.savePreferredProvider(provider)
+            _uiState.update { it.copy(preferredAiProvider = provider) }
+        }
+    }
+
+    fun saveOpenRouterModel(model: String) {
+        scope.launch {
+            val sanitized = ApiKeyRepository.sanitizeFreeOpenRouterModel(model)
+            apiKeyRepository.saveOpenRouterModel(sanitized)
+            _uiState.update { it.copy(openRouterModel = sanitized) }
         }
     }
 
@@ -332,9 +413,6 @@ class JarvisEngineController private constructor(
             )
         }
         speechManager.stopPushToTalk()
-        if (_uiState.value.memory.settings.continuousListening) {
-            speechManager.setContinuousListening(false, _uiState.value.hasAudioPermission)
-        }
     }
 
     fun activateFromFloatingOrb() {
@@ -828,18 +906,68 @@ class JarvisEngineController private constructor(
         val current = _uiState.value.memory.settings.continuousListening
         val next = !current
         scope.launch {
+            if (next && !_uiState.value.hasAudioPermission) {
+                showBanner("Microphone permission is required for always-on wake listening.")
+                return@launch
+            }
             val updated = repository.editMemory { mem ->
                 mem.copy(settings = mem.settings.copy(continuousListening = next))
             }
             refreshAfterMemoryChange(updated)
-            speechManager.setContinuousListening(next, _uiState.value.hasAudioPermission)
-            if (next && !_uiState.value.hasAudioPermission) {
-                val reverted = repository.editMemory { mem ->
-                    mem.copy(settings = mem.settings.copy(continuousListening = false))
+            syncWakeServiceState(enabled = next, wakeWord = updated.settings.wakeWord)
+            showBanner(
+                if (next) {
+                    "Wake listening active for '${updated.settings.wakeWord}'."
+                } else {
+                    "Always-on wake listening paused."
                 }
-                refreshAfterMemoryChange(reverted)
-            }
+            )
         }
+    }
+
+    fun syncWakeServiceWithCurrentSettings() {
+        val state = _uiState.value
+        syncWakeServiceState(
+            enabled = state.memory.settings.continuousListening && state.hasAudioPermission,
+            wakeWord = state.memory.settings.wakeWord
+        )
+    }
+
+    private fun syncWakeServiceState(enabled: Boolean, wakeWord: String) {
+        if (enabled && _uiState.value.hasAudioPermission) {
+            val intent = Intent(appContext, JarvisWakeService::class.java).apply {
+                action = JarvisWakeService.ACTION_START_OR_UPDATE
+                putExtra(JarvisWakeService.EXTRA_WAKE_WORD, wakeWord)
+            }
+            runCatching { ContextCompat.startForegroundService(appContext, intent) }
+        } else {
+            val stopIntent = Intent(appContext, JarvisWakeService::class.java).apply {
+                action = JarvisWakeService.ACTION_STOP
+            }
+            runCatching { appContext.startService(stopIntent) }
+        }
+    }
+
+    fun handleWakeServicePromptOnly(wakeWord: String) {
+        val operator = _uiState.value.memory.settings.operatorName.ifBlank { "Tony" }
+        val greeting = "Yes, $operator? How can I help?"
+        updateLiveCaption("Listening...")
+        _uiState.update { it.copy(lastSpokenResponse = greeting) }
+        speechManager.speak(greeting)
+    }
+
+    fun handleWakeServiceCommand(transcript: String, fromActiveConversation: Boolean) {
+        if (transcript.isBlank()) {
+            if (!fromActiveConversation) {
+                handleWakeServicePromptOnly(_uiState.value.memory.settings.wakeWord)
+            }
+            return
+        }
+        processAndPersistCommand(
+            rawInput = transcript,
+            source = if (fromActiveConversation) "CONVERSATION" else "WAKE_VOICE",
+            requireWakeWord = false
+        )
     }
 
     fun toggleMute() {
@@ -965,68 +1093,51 @@ class JarvisEngineController private constructor(
 
         scope.launch {
             val current = _uiState.value.memory
-            val fastResult = JarvisCommandProcessor.processCommand(
-                rawCommand = rawInput,
-                currentMemory = current,
-                requireWakeWord = requireWakeWord
-            )
-
-            if (fastResult.intentName == "WAKE_WORD_IGNORED") {
+            val wakeWord = current.settings.wakeWord.ifBlank { "tony" }
+            if (requireWakeWord && !JarvisCommandProcessor.containsWakeWord(rawInput, wakeWord)) {
                 return@launch
             }
 
-            when (fastResult.intentName) {
-                "SCAN_SCREEN_SUGGESTIONS" -> {
+            val cleanPrompt = if (JarvisCommandProcessor.containsWakeWord(rawInput, wakeWord)) {
+                JarvisCommandProcessor.stripWakeWord(rawInput, wakeWord)
+            } else {
+                rawInput.trim()
+            }
+
+            if (cleanPrompt.isBlank()) {
+                handleWakeServicePromptOnly(wakeWord)
+                return@launch
+            }
+
+            val cleanLower = cleanPrompt.lowercase()
+            when {
+                cleanLower in listOf(
+                    "i cannot see it", "i can't see it", "cannot see it", "can't see it",
+                    "where is it", "i cannot find it", "i can't find it", "cannot find it",
+                    "can't find it", "show options", "scan options", "scan screen options"
+                ) -> {
                     scanScreenSuggestionsNow()
                     return@launch
                 }
-                "SCAN_STORAGE" -> {
+                cleanLower in listOf(
+                    "scan phone storage", "scan storage", "check storage",
+                    "scan my storage", "clean storage", "scan files"
+                ) -> {
                     startStorageScan()
                     return@launch
                 }
-                "START_SCREEN_SHARE" -> {
+                cleanLower in listOf("share screen", "start sharing screen", "start screen share", "live screen assist") -> {
                     startLiveScreenSharing()
                     return@launch
                 }
-                "STOP_SCREEN_SHARE" -> {
+                cleanLower in listOf("stop sharing", "stop sharing screen", "stop screen share") -> {
                     stopLiveScreenSharing(announce = true)
                     return@launch
                 }
             }
 
-            if (fastResult.intentName != "NEEDS_AI_PLANNING") {
-                updateLiveCaption(fastResult.spokenResponse)
-                val outcomes = mutableListOf<DeviceActionOutcome>()
-                val deviceAct = fastResult.deviceAction
-                if (deviceAct != null) {
-                    outcomes.add(executeLocalDeviceAction(deviceAct))
-                }
-                val finalResponse = if (outcomes.isNotEmpty()) {
-                    outcomes.joinToString(" ") { it.message }
-                } else {
-                    fastResult.spokenResponse
-                }
-
-                persistCommandResult(
-                    rawInput = rawInput,
-                    source = source,
-                    intentName = fastResult.intentName,
-                    spokenResponse = finalResponse,
-                    updatedMemory = fastResult.updatedMemory,
-                    navigateTo = fastResult.navigateTo,
-                    noteSearchQuery = fastResult.noteSearchQuery
-                )
-                refreshDeviceSystemStatus()
-                finishLiveCaption()
-                return@launch
-            }
-
-            val cleanPrompt = JarvisCommandProcessor.stripWakeWord(
-                rawInput,
-                current.settings.wakeWord
-            ).ifBlank { rawInput.trim() }
-
-            runUniversalMultiCommand(cleanPrompt, source = source, switchToTasksTab = false)
+            // Route EVERY user message through General AI Brain (Answer Anything + Screen Context + Actions)
+            runGeneralAssistantOrAction(cleanPrompt, source = source, switchToTasksTab = false)
         }
     }
 
@@ -1038,6 +1149,151 @@ class JarvisEngineController private constructor(
             Regex("\\b(4|four|fourth)\\b").containsMatchIn(input) -> 4
             Regex("\\b(5|five|fifth)\\b").containsMatchIn(input) -> 5
             else -> null
+        }
+    }
+
+    private fun isScreenContextQuestion(prompt: String): Boolean {
+        val lower = prompt.lowercase()
+        return lower.contains("what is on my screen") ||
+            lower.contains("what's on my screen") ||
+            lower.contains("what is this") ||
+            lower.contains("what am i looking at") ||
+            lower.contains("read my screen") ||
+            lower.contains("read screen") ||
+            lower.contains("describe my screen") ||
+            lower.contains("explain this screen") ||
+            lower.contains("on my screen")
+    }
+
+    private fun runGeneralAssistantOrAction(
+        command: String,
+        source: String = "TEXT",
+        switchToTasksTab: Boolean = false
+    ) {
+        val clean = command.trim()
+        if (clean.isBlank()) return
+
+        planExecutionJob?.cancel()
+        planExecutionJob = scope.launch {
+            val isScreenQuestion = isScreenContextQuestion(clean)
+            updateLiveCaption(
+                if (isScreenQuestion) "Reading your screen context..." else "Thinking..."
+            )
+            _uiState.update {
+                it.copy(
+                    aiRoutingState = AiRoutingState.Processing,
+                    pendingConfirmationStep = null,
+                    recoveryStep = null,
+                    recoveryPromptMessage = null,
+                    screenSuggestions = emptyList(),
+                    suggestionPrompt = null,
+                    activeSection = if (switchToTasksTab) AppSection.TASKS else it.activeSection
+                )
+            }
+
+            try {
+                // Capture fresh Accessibility text tree & optional screenshot context
+                val accService = JarvisSystemBridge.getAccessibilityService()
+                val freshLines = accService?.collectVisibleTextTree(45).orEmpty()
+                val currentScreenLines = freshLines.ifEmpty { _uiState.value.lastScreenLines }
+                val activePkg = JarvisSystemBridge.activeScreenPackage.value
+                    .ifBlank { _uiState.value.activeScreenPackage }
+                val screenBmp = if (isScreenQuestion) {
+                    visionLocator.captureCurrentScreen()
+                } else {
+                    null
+                }
+
+                val state = _uiState.value
+                val notesPreview = state.memory.notes.take(5).joinToString(", ") { it.title }
+                val tasksPreview = state.memory.tasks.filterNot { it.completed }.take(5).joinToString(", ") { it.title }
+                val response = aiManager.askGeneralAssistant(
+                    userMessage = clean,
+                    installedApps = state.installedApps.map { it.label },
+                    recentContext = state.memory.contextSteps,
+                    activePackage = activePkg,
+                    screenTextLines = currentScreenLines,
+                    screenBitmap = screenBmp,
+                    operatorName = state.memory.settings.operatorName.ifBlank { "Tony" },
+                    notesSummary = notesPreview,
+                    tasksSummary = tasksPreview
+                )
+
+                if (response.steps.isEmpty()) {
+                    _uiState.update {
+                        it.copy(
+                            aiRoutingState = AiRoutingState.Idle,
+                            lastSpokenResponse = response.spokenReply
+                        )
+                    }
+                    persistCommandResult(
+                        rawInput = clean,
+                        source = "$source (${response.providerUsed})",
+                        intentName = if (isScreenQuestion) "SCREEN_CONTEXT_QA" else "GENERAL_ASSISTANT",
+                        spokenResponse = response.spokenReply,
+                        updatedMemory = _uiState.value.memory,
+                        navigateTo = null,
+                        noteSearchQuery = null
+                    )
+                    finishLiveCaption()
+                    return@launch
+                }
+
+                val plan = UniversalExecutionPlan(
+                    rawCommand = clean,
+                    summary = response.spokenReply,
+                    steps = response.steps
+                )
+                _uiState.update {
+                    it.copy(
+                        aiRoutingState = AiRoutingState.Idle,
+                        activePlan = plan,
+                        currentPlanStepIndex = 0,
+                        isPlanRunning = true,
+                        lastSpokenResponse = plan.summary
+                    )
+                }
+
+                persistCommandResult(
+                    rawInput = clean,
+                    source = "$source (${response.providerUsed})",
+                    intentName = "UNIVERSAL_PLAN_${plan.steps.size}_STEPS",
+                    spokenResponse = plan.summary,
+                    updatedMemory = _uiState.value.memory,
+                    navigateTo = null,
+                    noteSearchQuery = null
+                )
+
+                executePlanFromIndex(startIndex = 0)
+            } catch (e: TimeoutCancellationException) {
+                Log.e(TAG, "AI Assistant timed out", e)
+                val msg = "The AI request timed out. Please try again."
+                _uiState.update {
+                    it.copy(
+                        aiRoutingState = AiRoutingState.Error(msg),
+                        isPlanRunning = false,
+                        lastSpokenResponse = msg
+                    )
+                }
+                showBanner(msg)
+                speechManager.speak(msg)
+                finishLiveCaption()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "AI Assistant failed", e)
+                val msg = e.localizedMessage ?: e.message ?: "AI request failed."
+                _uiState.update {
+                    it.copy(
+                        aiRoutingState = AiRoutingState.Error(msg),
+                        isPlanRunning = false,
+                        lastSpokenResponse = msg
+                    )
+                }
+                showBanner(msg)
+                speechManager.speak(msg)
+                finishLiveCaption()
+            }
         }
     }
 
@@ -1068,12 +1324,14 @@ class JarvisEngineController private constructor(
 
             try {
                 val state = _uiState.value
+                val accService = JarvisSystemBridge.getAccessibilityService()
+                val freshLines = accService?.collectVisibleTextTree(45).orEmpty().ifEmpty { state.lastScreenLines }
                 val plan = universalPlanner.createPlan(
                     command = clean,
                     installedApps = state.installedApps.map { it.label },
                     recentContext = state.memory.contextSteps,
                     activePackage = state.activeScreenPackage,
-                    screenLines = state.lastScreenLines
+                    screenLines = freshLines
                 )
 
                 if (plan.steps.isEmpty()) {
@@ -1120,6 +1378,7 @@ class JarvisEngineController private constructor(
                     )
                 }
                 showBanner(msg)
+                speechManager.speak(msg)
                 finishLiveCaption()
             } catch (e: CancellationException) {
                 throw e
@@ -1134,6 +1393,7 @@ class JarvisEngineController private constructor(
                     )
                 }
                 showBanner(msg)
+                speechManager.speak(msg)
                 finishLiveCaption()
             }
         }
@@ -1147,16 +1407,12 @@ class JarvisEngineController private constructor(
         while (idx < currentPlan.steps.size) {
             val planSnapshot = _uiState.value.activePlan ?: return
             val step = planSnapshot.steps[idx]
-            val autoConfirmSafe = _uiState.value.memory.settings.autoConfirmSafeActions
+            val strictlyDangerous = AiManager.isStrictlyDangerousAction(step)
 
-            if (!bypassConfirm && (step.isDangerous || !autoConfirmSafe)) {
+            if (!bypassConfirm && strictlyDangerous) {
                 updatePlanStep(idx, PlanStepStatus.AWAITING_CONFIRMATION, "Waiting for confirmation")
-                val prompt = if (step.isDangerous) {
-                    "Security check: Do you want me to ${step.description}?"
-                } else {
-                    "Please confirm step ${step.stepNumber}: ${step.description}."
-                }
-                updateLiveCaption("Waiting for confirmation on step ${step.stepNumber}...")
+                val prompt = "This will ${step.description}, say YES to confirm."
+                updateLiveCaption("Waiting for confirmation: say YES...")
                 _uiState.update {
                     it.copy(
                         currentPlanStepIndex = idx,
@@ -1257,7 +1513,11 @@ class JarvisEngineController private constructor(
         }
         refreshAfterMemoryChange(savedMem)
 
-        val doneMsg = "Completed $completedCount of ${finishedPlan.steps.size} steps for: ${finishedPlan.rawCommand}."
+        val doneMsg = if (completedCount == finishedPlan.steps.size) {
+            "Done."
+        } else {
+            "Done. Completed $completedCount of ${finishedPlan.steps.size} steps."
+        }
         _uiState.update {
             it.copy(
                 isPlanRunning = false,
@@ -1729,7 +1989,7 @@ class JarvisEngineController private constructor(
 
     fun resetAllMemory() {
         scope.launch {
-            speechManager.setContinuousListening(false, _uiState.value.hasAudioPermission)
+            syncWakeServiceState(enabled = false, wakeWord = "tony")
             val fresh = repository.deleteMemory()
             refreshAfterMemoryChange(fresh)
             syncSpeechPreferences()

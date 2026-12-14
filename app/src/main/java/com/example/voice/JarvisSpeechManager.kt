@@ -10,6 +10,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import com.example.system.JarvisSystemBridge
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -64,12 +65,14 @@ class JarvisSpeechManager(
                 textToSpeech?.setPitch(currentSpeechPitch)
                 textToSpeech?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
+                        JarvisSystemBridge.setTtsSpeaking(true)
                         mainHandler.post {
                             _activationState.value = VoiceActivationState.SPEAKING
                         }
                     }
 
                     override fun onDone(utteranceId: String?) {
+                        JarvisSystemBridge.setTtsSpeaking(false)
                         mainHandler.post {
                             handleTtsComplete()
                         }
@@ -77,6 +80,7 @@ class JarvisSpeechManager(
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
+                        JarvisSystemBridge.setTtsSpeaking(false)
                         mainHandler.post {
                             handleTtsComplete()
                         }
@@ -88,6 +92,7 @@ class JarvisSpeechManager(
     }
 
     private fun handleTtsComplete() {
+        JarvisSystemBridge.setTtsSpeaking(false)
         if (continuousEnabled && hasAudioPermission) {
             scheduleRestartListening(delayMs = 350L)
         } else {
@@ -154,7 +159,9 @@ class JarvisSpeechManager(
                 return@post
             }
             textToSpeech?.stop()
+            JarvisSystemBridge.setTtsSpeaking(false)
             isPushToTalkActive = true
+            JarvisSystemBridge.setManualListeningActive(true)
             startListeningInternal(isContinuous = false)
         }
     }
@@ -162,6 +169,7 @@ class JarvisSpeechManager(
     fun stopPushToTalk() {
         mainHandler.post {
             isPushToTalkActive = false
+            JarvisSystemBridge.setManualListeningActive(false)
             stopListeningInternal()
             if (continuousEnabled && hasAudioPermission) {
                 scheduleRestartListening(300L)
@@ -174,6 +182,7 @@ class JarvisSpeechManager(
     fun speak(text: String) {
         if (text.isBlank()) return
         if (isMuted || !ttsReady) {
+            JarvisSystemBridge.setTtsSpeaking(false)
             return
         }
         mainHandler.post {
@@ -181,6 +190,7 @@ class JarvisSpeechManager(
                 stopListeningInternal()
             }
             val utteranceId = UUID.randomUUID().toString()
+            JarvisSystemBridge.setTtsSpeaking(true)
             _activationState.value = VoiceActivationState.SPEAKING
             textToSpeech?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         }
@@ -219,6 +229,7 @@ class JarvisSpeechManager(
                 _partialTranscript.value = ""
                 val wasPushToTalk = isPushToTalkActive
                 isPushToTalkActive = false
+                JarvisSystemBridge.setManualListeningActive(false)
 
                 if (wasPushToTalk && error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
                     onErrorMessage("Speech capture interrupted (code $error). You can type commands below.")
@@ -239,6 +250,7 @@ class JarvisSpeechManager(
                 val transcript = matches?.firstOrNull()?.trim().orEmpty()
                 val wasContinuous = !isPushToTalkActive && continuousEnabled
                 isPushToTalkActive = false
+                JarvisSystemBridge.setManualListeningActive(false)
 
                 if (transcript.isNotBlank()) {
                     onTranscript(transcript, wasContinuous)

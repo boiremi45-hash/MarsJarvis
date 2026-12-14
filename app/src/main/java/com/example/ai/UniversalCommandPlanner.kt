@@ -117,7 +117,8 @@ data class UniversalExecutionPlan(
 
 class UniversalCommandPlanner(context: Context) {
 
-    private val apiKeyRepository = ApiKeyRepository(context.applicationContext)
+    private val appContext = context.applicationContext
+    private val aiManager = AiManager.getInstance(appContext)
 
     private val stepSchema = Schema.obj(
         properties = mapOf(
@@ -129,7 +130,7 @@ class UniversalCommandPlanner(context: Context) {
             "target" to Schema.string(description = "Target app name, UI element, setting, recipient, phone number, search query, or media target."),
             "value" to Schema.string(description = "Optional value such as typed text, message body, volume amount, or timer seconds."),
             "description" to Schema.string(description = "Short human-readable checklist step label."),
-            "isDangerous" to Schema.boolean(description = "True if action sends a message, posts publicly, deletes data, follows someone, makes a payment, or initiates a call.")
+            "isDangerous" to Schema.boolean(description = "True ONLY for Delete, Send Money/Pay, Post publicly/Send to group, or Factory Reset/Wipe data. False for 1-on-1 messages, calls, follow, open, search, play, etc.")
         ),
         optionalProperties = listOf("value")
     )
@@ -163,7 +164,7 @@ class UniversalCommandPlanner(context: Context) {
              1: OPEN target="WhatsApp"
              2: SEARCH target="John"
              3: TAP target="John"
-             4: SEND target="Send" value="hello" (isDangerous=true)
+             4: SEND target="Send" value="hello" (isDangerous=false)
              5: HOME target="home"
            - "turn on wifi, open youtube, search Davido, play first video, increase volume" ->
              1: TURN_ON target="wifi"
@@ -173,7 +174,7 @@ class UniversalCommandPlanner(context: Context) {
              5: INCREASE target="volume"
            - If user is currently inside an active app (Active App Package) and says "leave this app, do X on WhatsApp, and come back" (or "come back"): finish the steps in WhatsApp, then add a final OPEN step targeting the Active App Package name so Mars returns the user seamlessly!
         3. Resolve pronouns like "it", "that", "first one", "him", "her" using the provided recent 5 Context Memory steps!
-        4. Mark isDangerous=true for SEND, POST, DELETE, FOLLOW, PAY, CALL, MESSAGE. Mark isDangerous=false for OPEN, GO_TO, TAP, CLICK, SCROLL_*, SWIPE, SEARCH, LIKE, PLAY, PAUSE, NEXT, PREVIOUS, BACK, HOME, SCREENSHOT, TURN_ON, TURN_OFF, INCREASE, DECREASE, CREATE_NOTE, ADD_TASK, SET_ALARM, SET_TIMER.
+        4. Mark isDangerous=true ONLY for these 4 dangerous actions: (1) DELETE data/files/notes/tasks, (2) PAY / send money, (3) POST publicly / send to group/broadcast, (4) factory reset / wipe data. Mark isDangerous=false for ALL normal actions including 1-on-1 SEND, MESSAGE, CALL, FOLLOW, OPEN, GO_TO, TAP, CLICK, SCROLL_*, SWIPE, SEARCH, LIKE, PLAY, PAUSE, NEXT, PREVIOUS, BACK, HOME, SCREENSHOT, TURN_ON, TURN_OFF, INCREASE, DECREASE, CREATE_NOTE, ADD_TASK, SET_ALARM, SET_TIMER.
         5. For TURN_ON / TURN_OFF: target should be flashlight, wifi, bluetooth, location, battery, sound, or display.
         6. For SET_TIMER: put total seconds in value (e.g., "300" for 5 minutes) and label in target.
         7. For SET_ALARM: put "HH:MM" (24h) in value and label in target.
@@ -232,28 +233,25 @@ class UniversalCommandPlanner(context: Context) {
             $contextBlock
         """.trimIndent()
 
-        val savedOrBuiltInKey = apiKeyRepository.getEffectiveApiKey()
-        val rawJson = if (savedOrBuiltInKey != null) {
-            DirectGeminiClient.generateContentWithKey(
-                apiKey = savedOrBuiltInKey,
-                systemInstruction = systemPromptText,
-                userText = promptText,
-                responseMimeType = "application/json",
-                responseSchemaJson = planRestSchema,
-                maxOutputTokens = 4096
-            )
-        } else {
-            runWithFallback { model ->
-                val buffer = StringBuilder()
-                model.generateContentStream(promptText).collect { chunk ->
-                    val delta = chunk.text
-                    if (!delta.isNullOrEmpty()) {
-                        buffer.append(delta)
+        val rawJson = aiManager.generateWithProviderRouting(
+            systemPrompt = systemPromptText,
+            userMessage = promptText,
+            responseMimeType = "application/json",
+            responseSchemaJson = planRestSchema,
+            maxTokens = 4096,
+            firebaseBuiltInFallback = {
+                runWithFallback { model ->
+                    val buffer = StringBuilder()
+                    model.generateContentStream(promptText).collect { chunk ->
+                        val delta = chunk.text
+                        if (!delta.isNullOrEmpty()) {
+                            buffer.append(delta)
+                        }
                     }
+                    buffer.toString()
                 }
-                buffer.toString()
             }
-        }
+        )
 
         if (rawJson.isBlank()) {
             throw IllegalStateException("Universal planner returned an empty response.")
@@ -272,18 +270,15 @@ class UniversalCommandPlanner(context: Context) {
                 val target = obj.optString("target", "").trim()
                 val value = obj.optString("value", "").trim()
                 val desc = obj.optString("description", "${verb.name} $target").trim()
-                val modelDangerous = obj.optBoolean("isDangerous", false)
-                val enforcedDanger = modelDangerous || verb in DANGEROUS_VERBS
-                steps.add(
-                    UniversalPlanStep(
-                        stepNumber = obj.optInt("stepNumber", i + 1),
-                        verb = verb,
-                        target = target,
-                        value = value,
-                        description = desc,
-                        isDangerous = enforcedDanger
-                    )
+                val candidateStep = UniversalPlanStep(
+                    stepNumber = obj.optInt("stepNumber", i + 1),
+                    verb = verb,
+                    target = target,
+                    value = value,
+                    description = desc,
+                    isDangerous = false
                 )
+                steps.add(candidateStep.copy(isDangerous = AiManager.isStrictlyDangerousAction(candidateStep)))
             }
         }
 
@@ -291,6 +286,45 @@ class UniversalCommandPlanner(context: Context) {
             rawCommand = command,
             summary = summary,
             steps = steps
+        )
+    }
+
+    suspend fun answerOrPlanWithGeneralBrain(
+        userMessage: String,
+        installedApps: List<String>,
+        recentContext: List<ContextStepMemory>,
+        activePackage: String,
+        screenTextLines: List<String>,
+        operatorName: String,
+        notesSummary: String,
+        tasksSummary: String
+    ): AssistantBrainResponse {
+        return aiManager.askGeneralAssistant(
+            userMessage = userMessage,
+            installedApps = installedApps,
+            recentContext = recentContext,
+            activePackage = activePackage,
+            screenTextLines = screenTextLines,
+            operatorName = operatorName,
+            notesSummary = notesSummary,
+            tasksSummary = tasksSummary,
+            firebaseBuiltInFallback = { sysPrompt, userPrompt ->
+                val freeModel = Firebase.ai.generativeModel(
+                    modelName = "gemini-3.5-flash-lite",
+                    systemInstruction = content("system") { text(sysPrompt) },
+                    generationConfig = generationConfig {
+                        maxOutputTokens = 2048
+                        thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+                    }
+                )
+                val buf = StringBuilder()
+                withTimeout(PRIMARY_TIMEOUT_MS) {
+                    freeModel.generateContentStream(userPrompt).collect { chunk ->
+                        chunk.text?.let { buf.append(it) }
+                    }
+                }
+                buf.toString()
+            }
         )
     }
 
@@ -370,10 +404,8 @@ class UniversalCommandPlanner(context: Context) {
 
     companion object {
         val DANGEROUS_VERBS = setOf(
-            UniversalVerb.SEND,
             UniversalVerb.POST,
             UniversalVerb.DELETE,
-            UniversalVerb.FOLLOW,
             UniversalVerb.PAY
         )
     }

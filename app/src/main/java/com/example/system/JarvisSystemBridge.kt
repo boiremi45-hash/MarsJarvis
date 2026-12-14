@@ -79,6 +79,31 @@ object JarvisSystemBridge {
     private val _requestStoragePermissionFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     val requestStoragePermissionFlow: SharedFlow<Unit> = _requestStoragePermissionFlow.asSharedFlow()
 
+    private val _wakeServiceRunning = MutableStateFlow(false)
+    val wakeServiceRunning: StateFlow<Boolean> = _wakeServiceRunning.asStateFlow()
+
+    private val _conversationModeActive = MutableStateFlow(false)
+    val conversationModeActive: StateFlow<Boolean> = _conversationModeActive.asStateFlow()
+
+    private val _ttsSpeaking = MutableStateFlow(false)
+    val ttsSpeaking: StateFlow<Boolean> = _ttsSpeaking.asStateFlow()
+
+    private val _manualListeningActive = MutableStateFlow(false)
+    val manualListeningActive: StateFlow<Boolean> = _manualListeningActive.asStateFlow()
+
+    fun setWakeServiceState(running: Boolean, conversationActive: Boolean) {
+        _wakeServiceRunning.value = running
+        _conversationModeActive.value = conversationActive
+    }
+
+    fun setTtsSpeaking(speaking: Boolean) {
+        _ttsSpeaking.value = speaking
+    }
+
+    fun setManualListeningActive(active: Boolean) {
+        _manualListeningActive.value = active
+    }
+
     fun requestMediaProjectionFromOverlay() {
         _requestMediaProjectionFlow.tryEmit(Unit)
     }

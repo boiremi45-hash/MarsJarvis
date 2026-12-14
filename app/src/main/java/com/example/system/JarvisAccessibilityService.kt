@@ -45,6 +45,15 @@ class JarvisAccessibilityService : AccessibilityService() {
         return lines
     }
 
+    fun collectVisibleTextTree(maxItems: Int = 45): List<String> {
+        val root = rootInActiveWindow ?: return emptyList()
+        val lines = mutableListOf<String>()
+        collectVisibleText(root, lines, maxItems = maxItems)
+        val pkg = root.packageName?.toString().orEmpty()
+        JarvisSystemBridge.updateScreenSnapshot(pkg, lines)
+        return lines
+    }
+
     /**
      * Hybrid Step A: Find node by text, contentDescription, resource-id, or semantic synonyms.
      */

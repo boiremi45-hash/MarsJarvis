@@ -57,7 +57,7 @@ data class JarvisAiPlan(
 
 class JarvisAiPlanner(context: Context? = null) {
 
-    private val apiKeyRepository = context?.applicationContext?.let { ApiKeyRepository(it) }
+    private val aiManager = context?.applicationContext?.let { AiManager.getInstance(it) }
 
     private val actionSchema = Schema.obj(
         properties = mapOf(
@@ -201,27 +201,46 @@ class JarvisAiPlanner(context: Context? = null) {
             - Installed Apps (sample): ${installedAppsSample.take(40).joinToString(", ")}
         """.trimIndent()
 
-        val effectiveKey = apiKeyRepository?.getEffectiveApiKey()
-            ?: ApiKeyRepository.normalizeBuiltInKey(BuildConfig.GEMINI_API_KEY)
-
-        val rawJson = if (effectiveKey != null) {
-            DirectGeminiClient.generateContentWithKey(
-                apiKey = effectiveKey,
-                systemInstruction = systemPromptText,
-                userText = contextPrompt,
+        val rawJson = if (aiManager != null) {
+            aiManager.generateWithProviderRouting(
+                systemPrompt = systemPromptText,
+                userMessage = contextPrompt,
                 responseMimeType = "application/json",
-                maxOutputTokens = 4096
-            )
-        } else {
-            runWithFallback { model ->
-                val buffer = StringBuilder()
-                model.generateContentStream(contextPrompt).collect { chunk ->
-                    val delta = chunk.text
-                    if (!delta.isNullOrEmpty()) {
-                        buffer.append(delta)
+                maxTokens = 4096,
+                firebaseBuiltInFallback = {
+                    runWithFallback { model ->
+                        val buffer = StringBuilder()
+                        model.generateContentStream(contextPrompt).collect { chunk ->
+                            val delta = chunk.text
+                            if (!delta.isNullOrEmpty()) {
+                                buffer.append(delta)
+                            }
+                        }
+                        buffer.toString()
                     }
                 }
-                buffer.toString()
+            )
+        } else {
+            val key = ApiKeyRepository.normalizeBuiltInKey(BuildConfig.GEMINI_API_KEY)
+            if (key != null) {
+                DirectGeminiClient.generateContentWithKey(
+                    apiKey = key,
+                    systemInstruction = systemPromptText,
+                    userText = contextPrompt,
+                    responseMimeType = "application/json",
+                    maxOutputTokens = 4096
+                )
+            } else {
+                runWithFallback { model ->
+                    val buffer = StringBuilder()
+                    model.generateContentStream(contextPrompt).collect { chunk ->
+                        val delta = chunk.text
+                        if (!delta.isNullOrEmpty()) {
+                            buffer.append(delta)
+                        }
+                    }
+                    buffer.toString()
+                }
             }
         }
 

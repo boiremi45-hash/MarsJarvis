@@ -231,6 +231,17 @@ fun MarsJarvisApp(
         viewModel.setAudioPermissionGranted(granted)
     }
 
+    LaunchedEffect(
+        uiState.isLoading,
+        uiState.memory.settings.continuousListening,
+        uiState.memory.settings.wakeWord,
+        uiState.hasAudioPermission
+    ) {
+        if (!uiState.isLoading) {
+            viewModel.syncWakeServiceWithCurrentSettings()
+        }
+    }
+
     LaunchedEffect(uiState.isLoading, uiState.memory.settings.hasPromptedOverlayPermission, uiState.memory.settings.floatingOrbEnabled) {
         if (uiState.isLoading) return@LaunchedEffect
         val canDraw = Settings.canDrawOverlays(context)
@@ -247,6 +258,7 @@ fun MarsJarvisApp(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.refreshDeviceSystemStatus()
+                viewModel.syncWakeServiceWithCurrentSettings()
                 if (Settings.canDrawOverlays(context) && uiState.memory.settings.floatingOrbEnabled && !uiState.floatingOrbActive) {
                     startFloatingOrbIfPermitted()
                 }
@@ -391,7 +403,8 @@ fun MarsJarvisApp(
 
     val noteCount = uiState.memory.notes.size
     val pendingTaskCount = uiState.memory.tasks.count { !it.completed }
-    val isListening = uiState.voiceActivationState == VoiceActivationState.LISTENING_COMMAND
+    val isListening = uiState.voiceActivationState == VoiceActivationState.LISTENING_COMMAND ||
+        uiState.isConversationModeActive
 
     BoxWithConstraints(
         modifier = Modifier
@@ -646,6 +659,11 @@ private fun SecondaryOrbCaptionStrip(
     uiState: JarvisUiState,
     onOrbClick: () -> Unit
 ) {
+    val effectiveState = if (uiState.isConversationModeActive && uiState.voiceActivationState == VoiceActivationState.IDLE) {
+        VoiceActivationState.LISTENING_COMMAND
+    } else {
+        uiState.voiceActivationState
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -654,10 +672,10 @@ private fun SecondaryOrbCaptionStrip(
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         OrbitalCoreVisualizer(
-            activationState = uiState.voiceActivationState,
+            activationState = effectiveState,
             rmsLevel = uiState.rmsLevel,
             size = 56.dp,
-            isWorking = uiState.isPlanRunning || uiState.isStorageScanning || uiState.isLiveScreenSharing,
+            isWorking = uiState.isPlanRunning || uiState.isStorageScanning || uiState.isLiveScreenSharing || uiState.isConversationModeActive,
             onClick = onOrbClick
         )
         TypewriterOrbCaption(caption = uiState.liveActionCaption)
@@ -785,7 +803,12 @@ private fun JarvisSectionContent(
                 onResetMemory = viewModel::resetAllMemory,
                 onSaveApiKey = viewModel::saveUserGeminiApiKey,
                 onTestApiKey = viewModel::testUserGeminiApiKey,
-                onClearApiKey = viewModel::clearUserGeminiApiKey
+                onClearApiKey = viewModel::clearUserGeminiApiKey,
+                onSaveOpenRouterApiKey = viewModel::saveUserOpenRouterApiKey,
+                onTestOpenRouterApiKey = viewModel::testUserOpenRouterApiKey,
+                onClearOpenRouterApiKey = viewModel::clearUserOpenRouterApiKey,
+                onSelectPreferredProvider = viewModel::savePreferredAiProvider,
+                onSaveOpenRouterModel = viewModel::saveOpenRouterModel
             )
         }
     }

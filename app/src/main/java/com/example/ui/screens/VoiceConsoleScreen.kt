@@ -76,7 +76,15 @@ fun VoiceConsoleScreen(
     var commandText by rememberSaveable { mutableStateOf("") }
     val timeFormatter = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     val settings = uiState.memory.settings
-    val isListening = uiState.voiceActivationState == VoiceActivationState.LISTENING_COMMAND
+    val isListening = uiState.voiceActivationState == VoiceActivationState.LISTENING_COMMAND ||
+        uiState.isConversationModeActive
+    val effectiveOrbState = if (uiState.isConversationModeActive && uiState.voiceActivationState == VoiceActivationState.IDLE) {
+        VoiceActivationState.LISTENING_COMMAND
+    } else if (uiState.isWakeServiceRunning && uiState.voiceActivationState == VoiceActivationState.IDLE) {
+        VoiceActivationState.STANDBY_WAKE_WORD
+    } else {
+        uiState.voiceActivationState
+    }
 
     LazyColumn(
         modifier = modifier
@@ -99,16 +107,21 @@ fun VoiceConsoleScreen(
                     )
 
                     OrbitalCoreVisualizer(
-                        activationState = uiState.voiceActivationState,
+                        activationState = effectiveOrbState,
                         rmsLevel = uiState.rmsLevel,
                         size = 180.dp,
+                        isWorking = isListening || uiState.isPlanRunning,
                         onClick = {
-                            if (isListening) onStopPushToTalk() else onPushToTalk()
+                            if (uiState.voiceActivationState == VoiceActivationState.LISTENING_COMMAND) {
+                                onStopPushToTalk()
+                            } else {
+                                onPushToTalk()
+                            }
                         }
                     )
 
                     VoiceStatusPill(
-                        state = uiState.voiceActivationState,
+                        state = effectiveOrbState,
                         wakeWord = settings.wakeWord
                     )
 
@@ -120,7 +133,7 @@ fun VoiceConsoleScreen(
                                 modifier = Modifier.fillMaxWidth()
                             )
                             Text(
-                                text = "Gemini AI analyzing command...",
+                                text = "${uiState.currentProviderLabel} thinking...",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = ArcCyan
                             )

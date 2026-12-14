@@ -55,8 +55,8 @@ data class ResearchItem(
 
 @JsonClass(generateAdapter = true)
 data class JarvisSettings(
-    val operatorName: String = "Commander",
-    val wakeWord: String = "jarvis",
+    val operatorName: String = "Tony",
+    val wakeWord: String = "tony",
     val continuousListening: Boolean = false,
     val voiceMuted: Boolean = false,
     val speechRate: Float = 1.05f,

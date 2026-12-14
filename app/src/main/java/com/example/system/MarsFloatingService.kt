@@ -456,6 +456,7 @@ class MarsFloatingService : Service() {
     private fun isGoldWorking(state: JarvisUiState): Boolean {
         return state.isPlanRunning ||
             state.isStorageScanning ||
+            state.isConversationModeActive ||
             state.aiRoutingState != AiRoutingState.Idle ||
             state.voiceActivationState == VoiceActivationState.LISTENING_COMMAND ||
             state.voiceActivationState == VoiceActivationState.SPEAKING

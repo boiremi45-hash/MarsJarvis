@@ -1,0 +1,362 @@
+package com.example.ai
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.util.Log
+import com.example.data.model.ContextStepMemory
+import com.example.data.repository.AiProviderPreference
+import com.example.data.repository.ApiKeyRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+
+private const val TAG = "AiManager"
+
+data class AssistantBrainResponse(
+    val spokenReply: String,
+    val steps: List<UniversalPlanStep> = emptyList(),
+    val providerUsed: String = "Gemini"
+)
+
+class AiManager private constructor(context: Context) {
+
+    private val appContext = context.applicationContext
+    val apiKeyRepository = ApiKeyRepository(appContext)
+
+    private val _activeProviderStatus = MutableStateFlow("Using Gemini")
+    val activeProviderStatus: StateFlow<String> = _activeProviderStatus.asStateFlow()
+
+    suspend fun testGeminiKey(key: String): ApiKeyTestResult {
+        return DirectGeminiClient.testApiKey(key)
+    }
+
+    suspend fun testOpenRouterKey(key: String, model: String): ApiKeyTestResult {
+        return OpenRouterClient.testOpenRouterKey(key, model)
+    }
+
+    suspend fun generateWithProviderRouting(
+        systemPrompt: String?,
+        userMessage: String,
+        imageBitmap: Bitmap? = null,
+        responseMimeType: String? = null,
+        responseSchemaJson: JSONObject? = null,
+        maxTokens: Int = 2048,
+        firebaseBuiltInFallback: (suspend () -> String)? = null
+    ): String {
+        val creds = apiKeyRepository.getCredentialsSnapshot()
+        return when (creds.preferredProvider) {
+            AiProviderPreference.GEMINI -> {
+                callGeminiOnly(
+                    geminiKey = creds.effectiveGeminiKey,
+                    systemPrompt = systemPrompt,
+                    userMessage = userMessage,
+                    imageBitmap = imageBitmap,
+                    responseMimeType = responseMimeType,
+                    responseSchemaJson = responseSchemaJson,
+                    maxTokens = maxTokens,
+                    firebaseBuiltInFallback = firebaseBuiltInFallback
+                )
+            }
+
+            AiProviderPreference.OPENROUTER -> {
+                val orKey = creds.userOpenRouterKey
+                    ?: throw IllegalStateException("OpenRouter API key is not set. Add your OpenRouter key in System Settings.")
+                val result = OpenRouterClient.generateCompletion(
+                    apiKey = orKey,
+                    model = creds.openRouterModel,
+                    systemPrompt = systemPrompt,
+                    userMessage = userMessage,
+                    imageBitmap = imageBitmap,
+                    maxTokens = maxTokens
+                )
+                _activeProviderStatus.value = "Using OpenRouter"
+                result
+            }
+
+            AiProviderPreference.AUTO -> {
+                try {
+                    callGeminiOnly(
+                        geminiKey = creds.effectiveGeminiKey,
+                        systemPrompt = systemPrompt,
+                        userMessage = userMessage,
+                        imageBitmap = imageBitmap,
+                        responseMimeType = responseMimeType,
+                        responseSchemaJson = responseSchemaJson,
+                        maxTokens = maxTokens,
+                        firebaseBuiltInFallback = firebaseBuiltInFallback
+                    )
+                } catch (geminiErr: Exception) {
+                    if (geminiErr is CancellationException) throw geminiErr
+                    val orKey = creds.userOpenRouterKey
+                    if (orKey.isNullOrBlank()) {
+                        throw IllegalStateException(
+                            geminiErr.localizedMessage ?: geminiErr.message ?: "Gemini request failed."
+                        )
+                    }
+                    Log.w(TAG, "Gemini failed (${geminiErr.message}); auto-falling back to OpenRouter (${creds.openRouterModel})")
+                    try {
+                        val orReply = OpenRouterClient.generateCompletion(
+                            apiKey = orKey,
+                            model = creds.openRouterModel,
+                            systemPrompt = systemPrompt,
+                            userMessage = userMessage,
+                            imageBitmap = imageBitmap,
+                            maxTokens = maxTokens
+                        )
+                        _activeProviderStatus.value = "Using OpenRouter (Fallback)"
+                        orReply
+                    } catch (openRouterErr: Exception) {
+                        if (openRouterErr is CancellationException) throw openRouterErr
+                        throw IllegalStateException(
+                            openRouterErr.localizedMessage
+                                ?: openRouterErr.message
+                                ?: geminiErr.localizedMessage
+                                ?: "AI request failed on both Gemini and OpenRouter."
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun callGeminiOnly(
+        geminiKey: String?,
+        systemPrompt: String?,
+        userMessage: String,
+        imageBitmap: Bitmap?,
+        responseMimeType: String?,
+        responseSchemaJson: JSONObject?,
+        maxTokens: Int,
+        firebaseBuiltInFallback: (suspend () -> String)?
+    ): String {
+        if (!geminiKey.isNullOrBlank()) {
+            val out = DirectGeminiClient.generateContentWithKey(
+                apiKey = geminiKey,
+                systemInstruction = systemPrompt,
+                userText = userMessage,
+                imageBitmap = imageBitmap,
+                responseMimeType = responseMimeType,
+                responseSchemaJson = responseSchemaJson,
+                maxOutputTokens = maxTokens
+            )
+            _activeProviderStatus.value = "Using Gemini"
+            return out
+        }
+        if (firebaseBuiltInFallback != null) {
+            val out = firebaseBuiltInFallback()
+            _activeProviderStatus.value = "Using Gemini"
+            return out
+        }
+        throw IllegalStateException("No Gemini API key configured. Add your Gemini or OpenRouter key in System Settings.")
+    }
+
+    suspend fun askGeneralAssistant(
+        userMessage: String,
+        installedApps: List<String>,
+        recentContext: List<ContextStepMemory>,
+        activePackage: String,
+        screenTextLines: List<String>,
+        screenBitmap: Bitmap? = null,
+        operatorName: String = "Tony",
+        notesSummary: String = "",
+        tasksSummary: String = "",
+        firebaseBuiltInFallback: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null
+    ): AssistantBrainResponse {
+        val systemPrompt = """
+            You are Mars Jarvis, a helpful AI assistant for $operatorName. Answer ANY question, explain anything, chat naturally. If the user asks to do a phone action, return a JSON action + also a spoken reply. If it's just a question, just answer normally.
+
+            Always use clear, polite, professional English (no slang, no Pidgin).
+            If returning JSON for a phone action, output ONLY a JSON object with this structure:
+            {
+              "spokenReply": "Short natural spoken response (or 'Done.' when executing immediate action)",
+              "actions": [
+                {
+                  "stepNumber": 1,
+                  "verb": "ONE OF: ${UniversalVerb.entries.joinToString(", ") { it.name }}",
+                  "target": "App name, button/element label, contact/recipient, setting (wifi/bluetooth/flashlight/location/sound/display), note text, task title, or search query",
+                  "value": "Optional typed text, message body, timer seconds, alarm HH:MM, or URL",
+                  "description": "Concise step description",
+                  "isDangerous": false
+                }
+              ]
+            }
+            Safety classification:
+            - Mark isDangerous=true ONLY for these 4 dangerous actions: (1) deleting data/files/notes/tasks (DELETE), (2) sending money or paying (PAY), (3) posting publicly or sending to a group/broadcast (POST or group SEND), (4) factory reset / wipe data.
+            - Set isDangerous=false for ALL normal actions: sending 1-on-1 WhatsApp/SMS/Telegram messages (SEND), making calls (CALL), opening apps (OPEN), searching (SEARCH/WEB_SEARCH), playing media (PLAY/PAUSE/NEXT), setting alarms/timers, creating notes/tasks, scrolling/tapping/liking/following, navigating Maps, turning WiFi/Bluetooth/flashlight on or off.
+            If the user is asking a general question, asking about what is on their screen, chatting, or asking for an explanation, just answer normally in plain text (or JSON with "actions": []).
+        """.trimIndent()
+
+        val contextBlock = if (recentContext.isEmpty()) {
+            "None"
+        } else {
+            recentContext.takeLast(5).joinToString("\n") {
+                "- [${it.verb}] target='${it.target}' value='${it.value}' -> ${it.outcome}"
+            }
+        }
+
+        val screenContextBlock = if (screenTextLines.isEmpty()) {
+            "No visible text elements captured."
+        } else {
+            screenTextLines.take(35).joinToString(" | ")
+        }
+
+        val enrichedUserMessage = """
+            User Message: $userMessage
+
+            Context:
+            - Active App Package: ${activePackage.ifBlank { "Mars Jarvis" }}
+            - Screen Context (Visible Accessibility Text): $screenContextBlock
+            - Installed Apps Sample: ${installedApps.take(40).joinToString(", ")}
+            - Notes/Tasks Context: ${listOf(notesSummary, tasksSummary).filter { it.isNotBlank() }.joinToString(" ; ").ifBlank { "none" }}
+            - Recent 5 Steps:
+            $contextBlock
+        """.trimIndent()
+
+        val rawResponse = generateWithProviderRouting(
+            systemPrompt = systemPrompt,
+            userMessage = enrichedUserMessage,
+            imageBitmap = screenBitmap,
+            maxTokens = 2048,
+            firebaseBuiltInFallback = firebaseBuiltInFallback?.let { fb ->
+                { fb(systemPrompt, enrichedUserMessage) }
+            }
+        )
+
+        return parseAssistantResponse(rawResponse, _activeProviderStatus.value)
+    }
+
+    fun parseAssistantResponse(rawText: String, providerUsed: String): AssistantBrainResponse {
+        val cleaned = rawText.trim()
+        if (cleaned.isBlank()) {
+            return AssistantBrainResponse(
+                spokenReply = "I am ready to help, Tony.",
+                steps = emptyList(),
+                providerUsed = providerUsed
+            )
+        }
+
+        val jsonCandidate = extractJsonObjectString(cleaned)
+        if (jsonCandidate != null) {
+            val parsed = runCatching {
+                val root = JSONObject(jsonCandidate)
+                val reply = root.optString("spokenReply")
+                    .ifBlank { root.optString("spokenResponse") }
+                    .ifBlank { root.optString("summary") }
+                    .trim()
+                val arr = root.optJSONArray("actions") ?: root.optJSONArray("steps")
+                val steps = parseStepsArray(arr)
+                val finalReply = if (reply.isNotBlank()) {
+                    reply
+                } else if (steps.isNotEmpty()) {
+                    "Done."
+                } else {
+                    cleaned
+                }
+                AssistantBrainResponse(
+                    spokenReply = finalReply,
+                    steps = steps,
+                    providerUsed = providerUsed
+                )
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+
+        // Plain conversational answer
+        return AssistantBrainResponse(
+            spokenReply = cleaned
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim(),
+            steps = emptyList(),
+            providerUsed = providerUsed
+        )
+    }
+
+    private fun parseStepsArray(arr: JSONArray?): List<UniversalPlanStep> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val steps = mutableListOf<UniversalPlanStep>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val verbStr = obj.optString("verb", "").trim().uppercase()
+            if (verbStr.isBlank() || verbStr == "NONE") continue
+            val verb = runCatching { UniversalVerb.valueOf(verbStr) }.getOrNull() ?: continue
+            val target = obj.optString("target", "").trim()
+            val value = obj.optString("value", "").trim()
+            val desc = obj.optString("description", "${verb.name} $target").trim()
+            val step = UniversalPlanStep(
+                stepNumber = obj.optInt("stepNumber", steps.size + 1),
+                verb = verb,
+                target = target,
+                value = value,
+                description = desc,
+                isDangerous = false
+            )
+            steps.add(step.copy(isDangerous = isStrictlyDangerousAction(step)))
+        }
+        return steps
+    }
+
+    private fun extractJsonObjectString(text: String): String? {
+        val unfenced = text
+            .replace(Regex("```json\\s*", RegexOption.IGNORE_CASE), "")
+            .replace("```", "")
+            .trim()
+        if (unfenced.startsWith("{") && unfenced.endsWith("}")) {
+            return unfenced
+        }
+        val firstBrace = unfenced.indexOf('{')
+        val lastBrace = unfenced.lastIndexOf('}')
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+            return unfenced.substring(firstBrace, lastBrace + 1)
+        }
+        return null
+    }
+
+    companion object {
+        @Volatile
+        private var INSTANCE: AiManager? = null
+
+        fun getInstance(context: Context): AiManager {
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: AiManager(context.applicationContext).also { INSTANCE = it }
+            }
+        }
+
+        /**
+         * Confirmation is ONLY required for these 4 dangerous actions:
+         * 1. Delete something
+         * 2. Send Money / Pay
+         * 3. Post publicly / Send to group
+         * 4. Factory Reset / Wipe data
+         */
+        fun isStrictlyDangerousAction(step: UniversalPlanStep): Boolean {
+            val combined = "${step.target} ${step.value} ${step.description}".lowercase()
+            if (step.verb == UniversalVerb.DELETE || step.verb == UniversalVerb.PAY || step.verb == UniversalVerb.POST) {
+                return true
+            }
+            if (combined.contains("factory reset") ||
+                combined.contains("wipe data") ||
+                combined.contains("erase all") ||
+                combined.contains("reset phone") ||
+                combined.contains("reset memory") ||
+                combined.contains("send money") ||
+                combined.contains("transfer money")
+            ) {
+                return true
+            }
+            if (step.verb == UniversalVerb.SEND &&
+                (combined.contains("to group") ||
+                    combined.contains("group chat") ||
+                    combined.contains("everyone") ||
+                    combined.contains("broadcast") ||
+                    combined.contains("publicly"))
+            ) {
+                return true
+            }
+            return false
+        }
+    }
+}

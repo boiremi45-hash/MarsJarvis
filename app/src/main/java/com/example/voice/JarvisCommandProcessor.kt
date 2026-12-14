@@ -38,12 +38,12 @@ object JarvisCommandProcessor {
 
     fun containsWakeWord(transcript: String, wakeWord: String): Boolean {
         val clean = transcript.trim().lowercase()
-        val wake = wakeWord.trim().lowercase().ifBlank { "jarvis" }
+        val wake = wakeWord.trim().lowercase().ifBlank { "tony" }
         return Regex("\\b${Regex.escape(wake)}\\b").containsMatchIn(clean)
     }
 
     fun stripWakeWord(transcript: String, wakeWord: String): String {
-        val wake = wakeWord.trim().ifBlank { "jarvis" }
+        val wake = wakeWord.trim().ifBlank { "tony" }
         val pattern = Regex("(?i).*?\\b${Regex.escape(wake)}\\b[,:\\s]*")
         return pattern.replaceFirst(transcript.trim(), "").trim()
     }
@@ -53,7 +53,7 @@ object JarvisCommandProcessor {
         currentMemory: JarvisMemoryData,
         requireWakeWord: Boolean = false
     ): CommandExecutionResult {
-        val wakeWord = currentMemory.settings.wakeWord.ifBlank { "jarvis" }
+        val wakeWord = currentMemory.settings.wakeWord.ifBlank { "tony" }
         val trimmed = rawCommand.trim()
         val commandBody = if (containsWakeWord(trimmed, wakeWord)) {
             stripWakeWord(trimmed, wakeWord)

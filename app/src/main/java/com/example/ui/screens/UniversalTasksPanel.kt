@@ -220,9 +220,9 @@ fun UniversalTasksPanel(
                         color = SignalEmerald
                     )
                     Text(
-                        text = if (uiState.memory.settings.autoConfirmSafeActions) "AUTO SAFE: ON" else "CONFIRM ALL",
+                        text = "4-DANGER GATE ONLY",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (uiState.memory.settings.autoConfirmSafeActions) SignalEmerald else AlertAmber
+                        color = SignalEmerald
                     )
                 }
                 Spacer(modifier = Modifier.height(8.dp))
@@ -324,7 +324,7 @@ fun UniversalTasksPanel(
                     }
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Step ${confirmStep.stepNumber}: ${confirmStep.description}",
+                        text = "This will ${confirmStep.description}. Say YES to confirm.",
                         style = MaterialTheme.typography.bodyLarge,
                         color = TextPrimary
                     )

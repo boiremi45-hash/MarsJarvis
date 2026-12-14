@@ -65,7 +65,7 @@ data class SuggestedReplyOption(
 
 class VisionLocator(private val context: Context) {
 
-    private val apiKeyRepository = ApiKeyRepository(context.applicationContext)
+    private val aiManager = AiManager.getInstance(context.applicationContext)
 
     private val locateSchema = Schema.obj(
         properties = mapOf(
@@ -162,25 +162,23 @@ class VisionLocator(private val context: Context) {
         }
 
         return try {
-            val savedOrBuiltInKey = apiKeyRepository.getEffectiveApiKey()
-            val rawJson = if (savedOrBuiltInKey != null) {
-                DirectGeminiClient.generateContentWithKey(
-                    apiKey = savedOrBuiltInKey,
-                    userText = promptText,
-                    imageBitmap = bitmap,
-                    responseMimeType = "application/json",
-                    responseSchemaJson = locateRestSchema,
-                    maxOutputTokens = 1024
-                )
-            } else {
-                runWithFallback { model ->
-                    val buffer = StringBuilder()
-                    model.generateContentStream(prompt).collect { chunk ->
-                        chunk.text?.let { buffer.append(it) }
+            val rawJson = aiManager.generateWithProviderRouting(
+                systemPrompt = null,
+                userMessage = promptText,
+                imageBitmap = bitmap,
+                responseMimeType = "application/json",
+                responseSchemaJson = locateRestSchema,
+                maxTokens = 1024,
+                firebaseBuiltInFallback = {
+                    runWithFallback { model ->
+                        val buffer = StringBuilder()
+                        model.generateContentStream(prompt).collect { chunk ->
+                            chunk.text?.let { buffer.append(it) }
+                        }
+                        buffer.toString()
                     }
-                    buffer.toString()
                 }
-            }
+            )
             if (rawJson.isBlank()) {
                 return VisionTargetResult(false, 0, 0, 0, 0, "", "Vision analysis returned an empty response.")
             }
@@ -243,33 +241,31 @@ class VisionLocator(private val context: Context) {
             Use clear, concise English labels and return normalized center coordinates (0..1000).
         """.trimIndent()
 
-        val savedOrBuiltInKey = apiKeyRepository.getEffectiveApiKey()
         val visionOptions = runCatching {
             withTimeout(15_000L) {
-                val rawJson = if (savedOrBuiltInKey != null) {
-                    DirectGeminiClient.generateContentWithKey(
-                        apiKey = savedOrBuiltInKey,
-                        userText = promptText,
-                        imageBitmap = bitmap,
-                        responseMimeType = "application/json",
-                        responseSchemaJson = optionsRestSchema,
-                        maxOutputTokens = 1024
-                    )
-                } else {
-                    val visionModel = Firebase.ai.generativeModel(
-                        modelName = "gemini-3.5-flash-lite",
-                        generationConfig = buildConfig(ThinkingLevel.MINIMAL, optionsSchema)
-                    )
-                    val prompt = content {
-                        image(bitmap)
-                        text(promptText)
+                val rawJson = aiManager.generateWithProviderRouting(
+                    systemPrompt = null,
+                    userMessage = promptText,
+                    imageBitmap = bitmap,
+                    responseMimeType = "application/json",
+                    responseSchemaJson = optionsRestSchema,
+                    maxTokens = 1024,
+                    firebaseBuiltInFallback = {
+                        val visionModel = Firebase.ai.generativeModel(
+                            modelName = "gemini-3.5-flash-lite",
+                            generationConfig = buildConfig(ThinkingLevel.MINIMAL, optionsSchema)
+                        )
+                        val prompt = content {
+                            image(bitmap)
+                            text(promptText)
+                        }
+                        val buf = StringBuilder()
+                        visionModel.generateContentStream(prompt).collect { chunk ->
+                            chunk.text?.let { buf.append(it) }
+                        }
+                        buf.toString()
                     }
-                    val buf = StringBuilder()
-                    visionModel.generateContentStream(prompt).collect { chunk ->
-                        chunk.text?.let { buf.append(it) }
-                    }
-                    buf.toString()
-                }
+                )
                 val root = JSONObject(rawJson)
                 val arr = root.optJSONArray("options")
                 val dm = context.resources.displayMetrics
@@ -313,28 +309,26 @@ class VisionLocator(private val context: Context) {
             3) formalReply: courteous and professional.
         """.trimIndent()
 
-        val savedOrBuiltInKey = apiKeyRepository.getEffectiveApiKey()
         val generated = runCatching {
             withTimeout(14_000L) {
-                val rawJson = if (savedOrBuiltInKey != null) {
-                    DirectGeminiClient.generateContentWithKey(
-                        apiKey = savedOrBuiltInKey,
-                        userText = prompt,
-                        responseMimeType = "application/json",
-                        responseSchemaJson = repliesRestSchema,
-                        maxOutputTokens = 512
-                    )
-                } else {
-                    val model = Firebase.ai.generativeModel(
-                        modelName = "gemini-3.5-flash-lite",
-                        generationConfig = buildConfig(ThinkingLevel.MINIMAL, repliesSchema)
-                    )
-                    val buf = StringBuilder()
-                    model.generateContentStream(prompt).collect { chunk ->
-                        chunk.text?.let { buf.append(it) }
+                val rawJson = aiManager.generateWithProviderRouting(
+                    systemPrompt = null,
+                    userMessage = prompt,
+                    responseMimeType = "application/json",
+                    responseSchemaJson = repliesRestSchema,
+                    maxTokens = 512,
+                    firebaseBuiltInFallback = {
+                        val model = Firebase.ai.generativeModel(
+                            modelName = "gemini-3.5-flash-lite",
+                            generationConfig = buildConfig(ThinkingLevel.MINIMAL, repliesSchema)
+                        )
+                        val buf = StringBuilder()
+                        model.generateContentStream(prompt).collect { chunk ->
+                            chunk.text?.let { buf.append(it) }
+                        }
+                        buf.toString()
                     }
-                    buf.toString()
-                }
+                )
                 val root = JSONObject(rawJson)
                 val shortText = root.optString("shortReply").trim()
                 val funnyText = root.optString("funnyReply").trim()
@@ -369,34 +363,32 @@ class VisionLocator(private val context: Context) {
             Describe in ONE short sentence in clear, professional English (no slang, no Pidgin) what app and content the user is currently viewing, e.g., "I can see you are on YouTube searching for Davido." or "I can see your WhatsApp chat list is open."
             If the screen is still identical to the previous observation, return exactly: SAME_SCREEN
         """.trimIndent()
-        val savedOrBuiltInKey = apiKeyRepository.getEffectiveApiKey()
         return runCatching {
             withTimeout(12_000L) {
-                if (savedOrBuiltInKey != null) {
-                    DirectGeminiClient.generateContentWithKey(
-                        apiKey = savedOrBuiltInKey,
-                        userText = promptText,
-                        imageBitmap = bitmap,
-                        maxOutputTokens = 256
-                    ).trim()
-                } else {
-                    val model = Firebase.ai.generativeModel(
-                        modelName = "gemini-3.5-flash-lite",
-                        generationConfig = generationConfig {
-                            maxOutputTokens = 256
-                            thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
+                aiManager.generateWithProviderRouting(
+                    systemPrompt = null,
+                    userMessage = promptText,
+                    imageBitmap = bitmap,
+                    maxTokens = 256,
+                    firebaseBuiltInFallback = {
+                        val model = Firebase.ai.generativeModel(
+                            modelName = "gemini-3.5-flash-lite",
+                            generationConfig = generationConfig {
+                                maxOutputTokens = 256
+                                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
+                            }
+                        )
+                        val prompt = content {
+                            image(bitmap)
+                            text(promptText)
                         }
-                    )
-                    val prompt = content {
-                        image(bitmap)
-                        text(promptText)
+                        val buf = StringBuilder()
+                        model.generateContentStream(prompt).collect { chunk ->
+                            chunk.text?.let { buf.append(it) }
+                        }
+                        buf.toString().trim()
                     }
-                    val buf = StringBuilder()
-                    model.generateContentStream(prompt).collect { chunk ->
-                        chunk.text?.let { buf.append(it) }
-                    }
-                    buf.toString().trim()
-                }
+                ).trim()
             }
         }.getOrElse { "" }
     }
@@ -410,69 +402,60 @@ class VisionLocator(private val context: Context) {
             Analyze this image concisely in clear, professional English only (no slang):
             $question
         """.trimIndent()
-        val savedOrBuiltInKey = apiKeyRepository.getEffectiveApiKey()
-        if (savedOrBuiltInKey != null) {
-            return try {
-                DirectGeminiClient.generateContentWithKey(
-                    apiKey = savedOrBuiltInKey,
-                    userText = promptText,
-                    imageBitmap = bitmap,
-                    maxOutputTokens = 1024
-                ).ifBlank { "Neural Lens could not extract details from this image." }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Neural Lens direct API scan failed", e)
-                "Neural Lens error: ${e.localizedMessage ?: "Unable to analyze image."}"
-            }
-        }
-
-        val textModelPrimary = Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
-            generationConfig = generationConfig {
-                maxOutputTokens = 1024
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
-            }
-        )
-        val textModelFallback = Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = generationConfig {
-                maxOutputTokens = 1024
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
-            }
-        )
-        val prompt = content {
-            image(bitmap)
-            text(promptText)
-        }
         return try {
-            val out = try {
-                withTimeout(PRIMARY_TIMEOUT_MS) {
-                    val buf = StringBuilder()
-                    textModelPrimary.generateContentStream(prompt).collect { chunk ->
-                        chunk.text?.let { buf.append(it) }
+            val out = aiManager.generateWithProviderRouting(
+                systemPrompt = null,
+                userMessage = promptText,
+                imageBitmap = bitmap,
+                maxTokens = 1024,
+                firebaseBuiltInFallback = {
+                    val textModelPrimary = Firebase.ai.generativeModel(
+                        modelName = "gemini-4-hydrogen",
+                        generationConfig = generationConfig {
+                            maxOutputTokens = 1024
+                            thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+                        }
+                    )
+                    val textModelFallback = Firebase.ai.generativeModel(
+                        modelName = "gemini-3.5-flash-lite",
+                        generationConfig = generationConfig {
+                            maxOutputTokens = 1024
+                            thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
+                        }
+                    )
+                    val prompt = content {
+                        image(bitmap)
+                        text(promptText)
                     }
-                    buf.toString()
-                }
-            } catch (e: TimeoutCancellationException) {
-                currentCoroutineContext().ensureActive()
-                withTimeout(FALLBACK_TIMEOUT_MS) {
-                    val buf = StringBuilder()
-                    textModelFallback.generateContentStream(prompt).collect { chunk ->
-                        chunk.text?.let { buf.append(it) }
+                    try {
+                        withTimeout(PRIMARY_TIMEOUT_MS) {
+                            val buf = StringBuilder()
+                            textModelPrimary.generateContentStream(prompt).collect { chunk ->
+                                chunk.text?.let { buf.append(it) }
+                            }
+                            buf.toString()
+                        }
+                    } catch (e: TimeoutCancellationException) {
+                        currentCoroutineContext().ensureActive()
+                        withTimeout(FALLBACK_TIMEOUT_MS) {
+                            val buf = StringBuilder()
+                            textModelFallback.generateContentStream(prompt).collect { chunk ->
+                                chunk.text?.let { buf.append(it) }
+                            }
+                            buf.toString()
+                        }
+                    } catch (e: Exception) {
+                        if (!isTransientAiFailure(e)) throw e
+                        withTimeout(FALLBACK_TIMEOUT_MS) {
+                            val buf = StringBuilder()
+                            textModelFallback.generateContentStream(prompt).collect { chunk ->
+                                chunk.text?.let { buf.append(it) }
+                            }
+                            buf.toString()
+                        }
                     }
-                    buf.toString()
                 }
-            } catch (e: Exception) {
-                if (!isTransientAiFailure(e)) throw e
-                withTimeout(FALLBACK_TIMEOUT_MS) {
-                    val buf = StringBuilder()
-                    textModelFallback.generateContentStream(prompt).collect { chunk ->
-                        chunk.text?.let { buf.append(it) }
-                    }
-                    buf.toString()
-                }
-            }
+            )
             out.ifBlank { "Neural Lens could not extract details from this image." }
         } catch (e: CancellationException) {
             throw e

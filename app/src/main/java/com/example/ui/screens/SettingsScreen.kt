@@ -4,6 +4,8 @@ import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -22,9 +24,14 @@ import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -49,14 +56,18 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.data.model.JarvisSettings
+import com.example.data.repository.AiProviderPreference
+import com.example.data.repository.ApiKeyRepository
 import com.example.ui.components.HudGlassCard
 import com.example.ui.theme.ArcCyan
 import com.example.ui.theme.DangerCrimson
 import com.example.ui.theme.DeepSpaceSurface
 import com.example.ui.theme.GoldAmber
+import com.example.ui.theme.GoldContainer
 import com.example.ui.theme.GoldPrimary
 import com.example.ui.theme.HudBorderCyan
 import com.example.ui.theme.HudBorderMuted
+import com.example.ui.theme.HudGlassPanel
 import com.example.ui.theme.MarsEmber
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.SignalEmerald
@@ -70,6 +81,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     uiState: JarvisUiState,
@@ -84,12 +96,20 @@ fun SettingsScreen(
     onSaveApiKey: (String) -> Unit = {},
     onTestApiKey: (String) -> Unit = {},
     onClearApiKey: () -> Unit = {},
+    onSaveOpenRouterApiKey: (String) -> Unit = {},
+    onTestOpenRouterApiKey: (String, String) -> Unit = { _, _ -> },
+    onClearOpenRouterApiKey: () -> Unit = {},
+    onSelectPreferredProvider: (AiProviderPreference) -> Unit = {},
+    onSaveOpenRouterModel: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val settings = uiState.memory.settings
     var apiKeyDraft by remember(uiState.savedGeminiApiKey) { mutableStateOf(uiState.savedGeminiApiKey) }
     var showApiKey by remember { mutableStateOf(false) }
+    var openRouterKeyDraft by remember(uiState.savedOpenRouterApiKey) { mutableStateOf(uiState.savedOpenRouterApiKey) }
+    var showOpenRouterKey by remember { mutableStateOf(false) }
+    var openRouterModelDraft by remember(uiState.openRouterModel) { mutableStateOf(uiState.openRouterModel) }
     var operatorDraft by remember(settings.operatorName) { mutableStateOf(settings.operatorName) }
     var wakeWordDraft by remember(settings.wakeWord) { mutableStateOf(settings.wakeWord) }
     var showResetDialog by remember { mutableStateOf(false) }
@@ -115,7 +135,7 @@ fun SettingsScreen(
             )
         }
 
-        // AI API KEY Section (Top of Settings)
+        // AI API KEY Section (Top of Settings) - Gemini + OpenRouter + Auto-Fallback
         item {
             HudGlassCard(borderColor = HudBorderCyan) {
                 Row(
@@ -137,14 +157,31 @@ fun SettingsScreen(
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = if (uiState.hasSavedGeminiApiKey) {
-                        "Status: API Key Saved \u2713"
+                        "Gemini: Saved \u2713"
                     } else {
-                        "Status: No API Key - Using built-in key"
+                        "Gemini: Not Set (Using built-in key)"
                     },
                     style = MaterialTheme.typography.labelMedium,
                     color = if (uiState.hasSavedGeminiApiKey) StatusSuccessGreen else StatusWarningYellow,
                     modifier = Modifier.testTag("api_key_status_text")
                 )
+                Text(
+                    text = if (uiState.hasSavedOpenRouterApiKey) {
+                        "OpenRouter: Saved \u2713"
+                    } else {
+                        "OpenRouter: Not Set"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (uiState.hasSavedOpenRouterApiKey) StatusSuccessGreen else StatusWarningYellow,
+                    modifier = Modifier.testTag("openrouter_key_status_text")
+                )
+                Text(
+                    text = "Current: ${uiState.currentProviderLabel}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = GoldPrimary,
+                    modifier = Modifier.testTag("current_provider_status_text")
+                )
+
                 Spacer(modifier = Modifier.height(10.dp))
                 OutlinedTextField(
                     value = apiKeyDraft,
@@ -178,7 +215,7 @@ fun SettingsScreen(
                         .fillMaxWidth()
                         .testTag("gemini_api_key_input")
                 )
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
                 Button(
                     onClick = {
                         onSaveApiKey(apiKeyDraft)
@@ -241,6 +278,199 @@ fun SettingsScreen(
                         modifier = Modifier.testTag("api_key_test_result_text")
                     )
                 }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                HorizontalDivider(color = HudBorderMuted)
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // OpenRouter API Key (Fallback / Primary)
+                OutlinedTextField(
+                    value = openRouterKeyDraft,
+                    onValueChange = { openRouterKeyDraft = it },
+                    label = { Text("OpenRouter API Key") },
+                    placeholder = { Text("Paste your OpenRouter key (sk-or-v1...)") },
+                    singleLine = true,
+                    visualTransformation = if (showOpenRouterKey) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(
+                            onClick = { showOpenRouterKey = !showOpenRouterKey },
+                            modifier = Modifier.testTag("toggle_openrouter_visibility_button")
+                        ) {
+                            Icon(
+                                imageVector = if (showOpenRouterKey) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                contentDescription = if (showOpenRouterKey) "Hide OpenRouter Key" else "Show OpenRouter Key",
+                                tint = GoldPrimary
+                            )
+                        }
+                    },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = GoldPrimary,
+                        unfocusedBorderColor = HudBorderMuted,
+                        focusedLabelColor = GoldPrimary,
+                        unfocusedLabelColor = TextSecondary,
+                        cursorColor = GoldPrimary,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("openrouter_api_key_input")
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = {
+                        onSaveOpenRouterApiKey(openRouterKeyDraft)
+                        Toast.makeText(context, "API Key Saved", Toast.LENGTH_SHORT).show()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = GoldPrimary,
+                        contentColor = ObsidianVoid
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("save_openrouter_key_button")
+                ) {
+                    Text("Save OpenRouter Key")
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { onTestOpenRouterApiKey(openRouterKeyDraft, openRouterModelDraft) },
+                        enabled = !uiState.isTestingOpenRouterKey,
+                        border = BorderStroke(1.dp, GoldPrimary),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("test_openrouter_key_button")
+                    ) {
+                        if (uiState.isTestingOpenRouterKey) {
+                            CircularProgressIndicator(
+                                color = GoldPrimary,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text("Testing...", color = GoldPrimary)
+                        } else {
+                            Text("Test OpenRouter", color = GoldPrimary)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            openRouterKeyDraft = ""
+                            onClearOpenRouterApiKey()
+                        },
+                        border = BorderStroke(1.dp, GoldAmber.copy(alpha = 0.7f)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("clear_openrouter_key_button")
+                    ) {
+                        Text("Clear", color = GoldAmber)
+                    }
+                }
+                uiState.openRouterTestResult?.let { orResult ->
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = orResult.message,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (orResult.success) StatusSuccessGreen else StatusErrorRed,
+                        modifier = Modifier.testTag("openrouter_test_result_text")
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                Text(
+                    text = "Preferred AI Provider",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = GoldPrimary
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AiProviderPreference.entries.forEach { pref ->
+                        val selected = uiState.preferredAiProvider == pref
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSelectPreferredProvider(pref) },
+                            label = { Text(pref.label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = GoldPrimary,
+                                selectedLabelColor = ObsidianVoid,
+                                containerColor = HudGlassPanel,
+                                labelColor = TextPrimary
+                            ),
+                            border = BorderStroke(1.dp, if (selected) GoldPrimary else HudBorderMuted),
+                            modifier = Modifier.testTag("provider_chip_${pref.name.lowercase()}")
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = openRouterModelDraft,
+                    onValueChange = { openRouterModelDraft = it },
+                    label = { Text("OpenRouter Model") },
+                    placeholder = { Text("e.g. openrouter/free") },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = GoldPrimary,
+                        unfocusedBorderColor = HudBorderMuted,
+                        focusedLabelColor = GoldPrimary,
+                        unfocusedLabelColor = TextSecondary,
+                        cursorColor = GoldPrimary,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("openrouter_model_input")
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Suggested free models (tap to select):",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ApiKeyRepository.RECOMMENDED_OPENROUTER_FREE_MODELS.forEach { modelId ->
+                        val isCurrent = openRouterModelDraft.trim() == modelId
+                        AssistChip(
+                            onClick = {
+                                openRouterModelDraft = modelId
+                                onSaveOpenRouterModel(modelId)
+                            },
+                            label = { Text(modelId, style = MaterialTheme.typography.labelSmall) },
+                            colors = AssistChipDefaults.assistChipColors(
+                                containerColor = if (isCurrent) GoldContainer else HudGlassPanel,
+                                labelColor = if (isCurrent) GoldPrimary else TextPrimary
+                            ),
+                            border = BorderStroke(1.dp, if (isCurrent) GoldPrimary else HudBorderMuted)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = {
+                        val sanitized = ApiKeyRepository.sanitizeFreeOpenRouterModel(openRouterModelDraft)
+                        openRouterModelDraft = sanitized
+                        onSaveOpenRouterModel(sanitized)
+                        Toast.makeText(context, "OpenRouter Model Saved: $sanitized", Toast.LENGTH_SHORT).show()
+                    },
+                    border = BorderStroke(1.dp, GoldPrimary),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("save_openrouter_model_button")
+                ) {
+                    Text("Save OpenRouter Model", color = GoldPrimary)
+                }
             }
         }
 
@@ -264,7 +494,7 @@ fun SettingsScreen(
                 OutlinedTextField(
                     value = wakeWordDraft,
                     onValueChange = { wakeWordDraft = it },
-                    label = { Text("Wake Word (Default: jarvis)") },
+                    label = { Text("Wake Word (Default: tony)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -273,8 +503,8 @@ fun SettingsScreen(
                     onClick = {
                         onUpdateSettings {
                             it.copy(
-                                operatorName = operatorDraft.trim().ifBlank { "Commander" },
-                                wakeWord = wakeWordDraft.trim().lowercase().ifBlank { "jarvis" }
+                                operatorName = operatorDraft.trim().ifBlank { "Tony" },
+                                wakeWord = wakeWordDraft.trim().lowercase().ifBlank { "tony" }
                             )
                         }
                     },
@@ -391,9 +621,9 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Auto-confirm safe actions", color = TextPrimary)
+                        Text("Strict 4-Action Safety Gate", color = TextPrimary)
                         Text(
-                            text = "Run Open, Scroll, Like, Play, and Home automatically. Send, Post, Delete, Follow, and Pay always ask first.",
+                            text = "Normal actions run immediately without asking. Only Delete, Send Money/Pay, Public Post/Group Send, and Factory Reset ask 'Say YES to confirm'.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextSecondary
                         )
