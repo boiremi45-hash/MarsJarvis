@@ -34,12 +34,58 @@ data class CommandExecutionResult(
     val deviceAction: LocalDeviceAction? = null
 )
 
+enum class VoiceConfirmationDecision {
+    YES,
+    NO,
+    SKIP,
+    UNKNOWN
+}
+
 object JarvisCommandProcessor {
 
     fun containsWakeWord(transcript: String, wakeWord: String): Boolean {
         val clean = transcript.trim().lowercase()
         val wake = wakeWord.trim().lowercase().ifBlank { "tony" }
         return Regex("\\b${Regex.escape(wake)}\\b").containsMatchIn(clean)
+    }
+
+    fun parseVoiceConfirmationDecision(
+        rawInput: String,
+        wakeWord: String = "tony"
+    ): VoiceConfirmationDecision {
+        var clean = rawInput.trim().lowercase()
+        if (containsWakeWord(clean, wakeWord)) {
+            clean = stripWakeWord(clean, wakeWord).lowercase()
+        }
+        clean = clean
+            .replace(Regex("[^a-z0-9\\s']"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (clean.isBlank()) return VoiceConfirmationDecision.UNKNOWN
+
+        val noPatterns = listOf(
+            "no", "nope", "nah", "cancel", "stop", "abort",
+            "don't", "do not", "never mind", "nevermind", "leave it", "negative"
+        )
+        if (noPatterns.any { phrase -> Regex("\\b${Regex.escape(phrase)}\\b").containsMatchIn(clean) }) {
+            return VoiceConfirmationDecision.NO
+        }
+
+        val skipPatterns = listOf("skip", "skip it", "skip step", "next step")
+        if (skipPatterns.any { phrase -> Regex("\\b${Regex.escape(phrase)}\\b").containsMatchIn(clean) }) {
+            return VoiceConfirmationDecision.SKIP
+        }
+
+        val yesPatterns = listOf(
+            "yes", "yeah", "yep", "yup", "do it", "confirm",
+            "proceed", "go ahead", "ok", "okay", "sure", "affirmative",
+            "delete it", "uninstall it", "send it", "pay it"
+        )
+        if (yesPatterns.any { phrase -> Regex("\\b${Regex.escape(phrase)}\\b").containsMatchIn(clean) }) {
+            return VoiceConfirmationDecision.YES
+        }
+
+        return VoiceConfirmationDecision.UNKNOWN
     }
 
     fun stripWakeWord(transcript: String, wakeWord: String): String {

@@ -62,6 +62,7 @@ data class JarvisSettings(
     val speechRate: Float = 1.05f,
     val speechPitch: Float = 0.95f,
     val autoConfirmSafeActions: Boolean = true,
+    val ownerMode: Boolean = true,
     val floatingOrbEnabled: Boolean = true,
     val hasPromptedOverlayPermission: Boolean = false,
     val autoMessageAlert: Boolean = true,

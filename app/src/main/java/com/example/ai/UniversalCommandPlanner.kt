@@ -173,8 +173,10 @@ class UniversalCommandPlanner(context: Context) {
              4: PLAY target="first video"
              5: INCREASE target="volume"
            - If user is currently inside an active app (Active App Package) and says "leave this app, do X on WhatsApp, and come back" (or "come back"): finish the steps in WhatsApp, then add a final OPEN step targeting the Active App Package name so Mars returns the user seamlessly!
+           - "uninstall whatsapp" -> 1: DELETE target="uninstall WhatsApp" value="uninstall" description="Uninstall WhatsApp"
+           - "delete this message" -> 1: DELETE target="Delete" description="Delete this message"
         3. Resolve pronouns like "it", "that", "first one", "him", "her" using the provided recent 5 Context Memory steps!
-        4. Mark isDangerous=true ONLY for these 4 dangerous actions: (1) DELETE data/files/notes/tasks, (2) PAY / send money, (3) POST publicly / send to group/broadcast, (4) factory reset / wipe data. Mark isDangerous=false for ALL normal actions including 1-on-1 SEND, MESSAGE, CALL, FOLLOW, OPEN, GO_TO, TAP, CLICK, SCROLL_*, SWIPE, SEARCH, LIKE, PLAY, PAUSE, NEXT, PREVIOUS, BACK, HOME, SCREENSHOT, TURN_ON, TURN_OFF, INCREASE, DECREASE, CREATE_NOTE, ADD_TASK, SET_ALARM, SET_TIMER.
+        4. Mark isDangerous=true ONLY for these 4 dangerous actions: (1) DELETE data/files/notes/tasks or uninstall apps, (2) PAY / send money, (3) POST publicly / send to group/broadcast, (4) factory reset / wipe data. Mark isDangerous=false for ALL normal actions including 1-on-1 SEND, MESSAGE, CALL, FOLLOW, OPEN, GO_TO, TAP, CLICK, SCROLL_*, SWIPE, SEARCH, LIKE, PLAY, PAUSE, NEXT, PREVIOUS, BACK, HOME, SCREENSHOT, TURN_ON, TURN_OFF, INCREASE, DECREASE, CREATE_NOTE, ADD_TASK, SET_ALARM, SET_TIMER.
         5. For TURN_ON / TURN_OFF: target should be flashlight, wifi, bluetooth, location, battery, sound, or display.
         6. For SET_TIMER: put total seconds in value (e.g., "300" for 5 minutes) and label in target.
         7. For SET_ALARM: put "HH:MM" (24h) in value and label in target.
@@ -297,7 +299,8 @@ class UniversalCommandPlanner(context: Context) {
         screenTextLines: List<String>,
         operatorName: String,
         notesSummary: String,
-        tasksSummary: String
+        tasksSummary: String,
+        ownerMode: Boolean = true
     ): AssistantBrainResponse {
         return aiManager.askGeneralAssistant(
             userMessage = userMessage,
@@ -308,6 +311,7 @@ class UniversalCommandPlanner(context: Context) {
             operatorName = operatorName,
             notesSummary = notesSummary,
             tasksSummary = tasksSummary,
+            ownerMode = ownerMode,
             firebaseBuiltInFallback = { sysPrompt, userPrompt ->
                 val freeModel = Firebase.ai.generativeModel(
                     modelName = "gemini-3.5-flash-lite",

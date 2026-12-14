@@ -620,7 +620,7 @@ fun SettingsScreen(
                 Text(
                     text = "UNIVERSAL ENGINE SAFETY",
                     style = MaterialTheme.typography.titleSmall,
-                    color = ArcCyan
+                    color = GoldPrimary
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(
@@ -629,15 +629,48 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
+                        Text("Owner Mode: No Confirmation Ever", color = GoldPrimary)
+                        Text(
+                            text = if (settings.ownerMode) {
+                                "Active for ${settings.operatorName.ifBlank { "Tony" }}: Delete, Uninstall, Send Money, Post, and Factory Reset run immediately without asking."
+                            } else {
+                                "Off: High-risk actions ask by voice and listen for 10 seconds for Yes or No."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = settings.ownerMode,
+                        onCheckedChange = { checked ->
+                            onUpdateSettings { it.copy(ownerMode = checked) }
+                        },
+                        modifier = Modifier.testTag("owner_mode_switch")
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("Strict 4-Action Safety Gate", color = TextPrimary)
                         Text(
-                            text = "Normal actions run immediately without asking. Only Delete, Send Money/Pay, Public Post/Group Send, and Factory Reset ask 'Say YES to confirm'.",
+                            text = if (settings.ownerMode) {
+                                "Bypassed while Owner Mode is ON. Turn Owner Mode off to enforce 10-second voice Yes/No on Delete, Pay, Post, and Reset."
+                            } else {
+                                "Active: Delete, Send Money/Pay, Public Post/Group Send, and Factory Reset listen by voice for 'Yes' or 'No' for 10 seconds."
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextSecondary
                         )
                     }
                     Switch(
                         checked = settings.autoConfirmSafeActions,
+                        enabled = !settings.ownerMode,
                         onCheckedChange = { checked ->
                             onUpdateSettings { it.copy(autoConfirmSafeActions = checked) }
                         },

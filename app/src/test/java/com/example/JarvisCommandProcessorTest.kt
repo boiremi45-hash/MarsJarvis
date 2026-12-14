@@ -151,10 +151,47 @@ class JarvisCommandProcessorTest {
         assertEquals("Tony", defaultSettings.operatorName)
         assertTrue(defaultSettings.continuousListening)
         assertTrue(defaultSettings.autoConfirmSafeActions)
+        assertTrue(defaultSettings.ownerMode)
         assertTrue(defaultSettings.floatingOrbEnabled)
         assertFalse(defaultSettings.hasPromptedOverlayPermission)
         assertTrue(defaultSettings.autoMessageAlert)
         assertFalse(defaultSettings.autoStorageScan)
+    }
+
+    @Test
+    fun `voice yes no confirmation parser handles affirmative negative skip and unknown`() {
+        assertEquals(
+            com.example.voice.VoiceConfirmationDecision.YES,
+            JarvisCommandProcessor.parseVoiceConfirmationDecision("Yes")
+        )
+        assertEquals(
+            com.example.voice.VoiceConfirmationDecision.YES,
+            JarvisCommandProcessor.parseVoiceConfirmationDecision("Tony yeah do it")
+        )
+        assertEquals(
+            com.example.voice.VoiceConfirmationDecision.YES,
+            JarvisCommandProcessor.parseVoiceConfirmationDecision("confirm")
+        )
+        assertEquals(
+            com.example.voice.VoiceConfirmationDecision.NO,
+            JarvisCommandProcessor.parseVoiceConfirmationDecision("No")
+        )
+        assertEquals(
+            com.example.voice.VoiceConfirmationDecision.NO,
+            JarvisCommandProcessor.parseVoiceConfirmationDecision("Cancel")
+        )
+        assertEquals(
+            com.example.voice.VoiceConfirmationDecision.NO,
+            JarvisCommandProcessor.parseVoiceConfirmationDecision("Don't do it")
+        )
+        assertEquals(
+            com.example.voice.VoiceConfirmationDecision.SKIP,
+            JarvisCommandProcessor.parseVoiceConfirmationDecision("skip it")
+        )
+        assertEquals(
+            com.example.voice.VoiceConfirmationDecision.UNKNOWN,
+            JarvisCommandProcessor.parseVoiceConfirmationDecision("what time is it")
+        )
     }
 
     @Test

@@ -19,6 +19,7 @@ import com.example.ai.SuggestedReplyOption
 import com.example.ai.UniversalCommandPlanner
 import com.example.ai.UniversalExecutionPlan
 import com.example.ai.UniversalPlanStep
+import com.example.ai.UniversalVerb
 import com.example.ai.VisionLocator
 import com.example.data.model.ContextStepMemory
 import com.example.data.model.ConversationEntry
@@ -42,6 +43,7 @@ import com.example.voice.JarvisCommandProcessor
 import com.example.voice.JarvisSpeechManager
 import com.example.voice.LocalDeviceAction
 import com.example.voice.VoiceActivationState
+import com.example.voice.VoiceConfirmationDecision
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -104,7 +106,13 @@ class JarvisEngineController private constructor(
                 if (state == VoiceActivationState.LISTENING_COMMAND &&
                     _uiState.value.liveActionCaption != "I didn't hear you, tap orb and try again"
                 ) {
-                    updateLiveCaption("Listening...")
+                    updateLiveCaption(
+                        if (_uiState.value.pendingConfirmationStep != null) {
+                            "Waiting for Yes/No..."
+                        } else {
+                            "Listening..."
+                        }
+                    )
                 }
             }
         }
@@ -336,11 +344,11 @@ class JarvisEngineController private constructor(
         }
     }
 
-    private fun finishLiveCaption() {
+    private fun finishLiveCaption(captionText: String = "Done.") {
         captionClearJob?.cancel()
         _uiState.update {
             it.copy(
-                liveActionCaption = "Done.",
+                liveActionCaption = captionText,
                 liveCaptionIsDone = true
             )
         }
@@ -1117,17 +1125,23 @@ class JarvisEngineController private constructor(
             }
         }
         if (_uiState.value.pendingConfirmationStep != null) {
-            when {
-                lowerTrimmed in listOf("yes", "confirm", "proceed", "go ahead", "ok", "okay") -> {
+            val wakeWord = _uiState.value.memory.settings.wakeWord.ifBlank { "tony" }
+            when (JarvisCommandProcessor.parseVoiceConfirmationDecision(rawInput, wakeWord)) {
+                VoiceConfirmationDecision.YES -> {
                     confirmPendingStep()
                     return
                 }
-                lowerTrimmed.contains("skip") -> {
+                VoiceConfirmationDecision.NO -> {
+                    cancelPendingConfirmation(spokenMsg = "Cancelled.")
+                    return
+                }
+                VoiceConfirmationDecision.SKIP -> {
                     skipPendingStep()
                     return
                 }
-                lowerTrimmed.contains("cancel") || lowerTrimmed.contains("stop") -> {
-                    abortActivePlan()
+                VoiceConfirmationDecision.UNKNOWN -> {
+                    // Keep listening in the active 10-second confirmation window until Yes/No or timeout
+                    speechManager.rearmConfirmationListeningIfActive()
                     return
                 }
             }
@@ -1258,7 +1272,8 @@ class JarvisEngineController private constructor(
                     screenBitmap = screenBmp,
                     operatorName = state.memory.settings.operatorName.ifBlank { "Tony" },
                     notesSummary = notesPreview,
-                    tasksSummary = tasksPreview
+                    tasksSummary = tasksPreview,
+                    ownerMode = state.memory.settings.ownerMode
                 )
 
                 if (response.steps.isEmpty()) {
@@ -1453,12 +1468,15 @@ class JarvisEngineController private constructor(
         while (idx < currentPlan.steps.size) {
             val planSnapshot = _uiState.value.activePlan ?: return
             val step = planSnapshot.steps[idx]
+            val settings = _uiState.value.memory.settings
+            val ownerMode = settings.ownerMode
             val strictlyDangerous = AiManager.isStrictlyDangerousAction(step)
+            val requiresConfirmation = !ownerMode && settings.autoConfirmSafeActions && strictlyDangerous
 
-            if (!bypassConfirm && strictlyDangerous) {
-                updatePlanStep(idx, PlanStepStatus.AWAITING_CONFIRMATION, "Waiting for confirmation")
-                val prompt = "This will ${step.description}, say YES to confirm."
-                updateLiveCaption("Waiting for confirmation: say YES...")
+            if (!bypassConfirm && requiresConfirmation) {
+                updatePlanStep(idx, PlanStepStatus.AWAITING_CONFIRMATION, "Waiting for voice Yes/No (10s)")
+                val prompt = "This will ${step.description}. Say YES to confirm."
+                updateLiveCaption("Waiting for Yes/No...")
                 _uiState.update {
                     it.copy(
                         currentPlanStepIndex = idx,
@@ -1467,7 +1485,20 @@ class JarvisEngineController private constructor(
                         lastSpokenResponse = prompt
                     )
                 }
-                speechManager.speak(prompt)
+                speechManager.speakAndThen(prompt, lockManualMicAfter = true) {
+                    if (_uiState.value.pendingConfirmationStep?.id == step.id) {
+                        updateLiveCaption("Waiting for Yes/No...")
+                        speechManager.startVoiceConfirmationListening(
+                            hasPermission = _uiState.value.hasAudioPermission,
+                            timeoutMs = 10_000L,
+                            onTimeout = {
+                                if (_uiState.value.pendingConfirmationStep?.id == step.id) {
+                                    cancelPendingConfirmation(spokenMsg = "Cancelled, I didn't hear Yes.")
+                                }
+                            }
+                        )
+                    }
+                }
                 return
             }
             bypassConfirm = false
@@ -1560,7 +1591,16 @@ class JarvisEngineController private constructor(
         refreshAfterMemoryChange(savedMem)
 
         val doneMsg = if (completedCount == finishedPlan.steps.size) {
-            "Done."
+            val hasUninstall = finishedPlan.steps.any {
+                it.verb == UniversalVerb.DELETE &&
+                    "${it.target} ${it.value} ${it.description}".contains("uninstall", ignoreCase = true)
+            }
+            val hasDelete = finishedPlan.steps.any { it.verb == UniversalVerb.DELETE }
+            when {
+                hasUninstall -> "Done, uninstalled."
+                hasDelete -> "Done, deleted."
+                else -> "Done."
+            }
         } else {
             "Done. Completed $completedCount of ${finishedPlan.steps.size} steps."
         }
@@ -1582,10 +1622,11 @@ class JarvisEngineController private constructor(
             _uiState.value.memory.settings.voiceMuted
         )
         refreshDeviceSystemStatus()
-        finishLiveCaption()
+        finishLiveCaption(doneMsg)
     }
 
     fun confirmPendingStep() {
+        speechManager.finishVoiceConfirmationListening()
         val idx = _uiState.value.currentPlanStepIndex
         if (idx < 0) return
         planExecutionJob?.cancel()
@@ -1596,6 +1637,7 @@ class JarvisEngineController private constructor(
     }
 
     fun skipPendingStep() {
+        speechManager.finishVoiceConfirmationListening()
         val idx = _uiState.value.currentPlanStepIndex
         if (idx < 0) return
         updatePlanStep(idx, PlanStepStatus.SKIPPED, "Skipped by user")
@@ -1604,6 +1646,46 @@ class JarvisEngineController private constructor(
             _uiState.update { it.copy(pendingConfirmationStep = null, isPlanRunning = true) }
             executePlanFromIndex(startIndex = idx + 1)
         }
+    }
+
+    fun cancelPendingConfirmation(spokenMsg: String = "Cancelled.") {
+        speechManager.finishVoiceConfirmationListening()
+        planExecutionJob?.cancel()
+        val idx = _uiState.value.currentPlanStepIndex
+        if (idx >= 0) {
+            updatePlanStep(idx, PlanStepStatus.SKIPPED, spokenMsg)
+        }
+        val plan = _uiState.value.activePlan
+        if (plan != null) {
+            scope.launch {
+                val completed = plan.steps.count { it.status == PlanStepStatus.DONE }
+                val runRecord = UniversalCommandRun(
+                    command = plan.rawCommand,
+                    stepDescriptions = plan.steps.map { it.description },
+                    completedSteps = completed,
+                    totalSteps = plan.steps.size,
+                    status = "CANCELLED"
+                )
+                val updated = repository.editMemory { mem ->
+                    mem.copy(universalHistory = (listOf(runRecord) + mem.universalHistory).take(30))
+                }
+                refreshAfterMemoryChange(updated)
+            }
+        }
+        _uiState.update {
+            it.copy(
+                isPlanRunning = false,
+                currentPlanStepIndex = -1,
+                pendingConfirmationStep = null,
+                recoveryStep = null,
+                recoveryPromptMessage = null,
+                screenSuggestions = emptyList(),
+                suggestionPrompt = null,
+                lastSpokenResponse = spokenMsg
+            )
+        }
+        speechManager.speak(spokenMsg)
+        clearLiveCaptionSoon(spokenMsg)
     }
 
     fun retryRecoveryStep() {
@@ -1644,6 +1726,7 @@ class JarvisEngineController private constructor(
     }
 
     fun abortActivePlan() {
+        speechManager.finishVoiceConfirmationListening()
         planExecutionJob?.cancel()
         val plan = _uiState.value.activePlan
         if (plan != null) {
@@ -1674,7 +1757,7 @@ class JarvisEngineController private constructor(
                 lastSpokenResponse = "Execution plan stopped."
             )
         }
-        finishLiveCaption()
+        clearLiveCaptionSoon("Cancelled.")
     }
 
     fun captureScreenPreviewNow() {

@@ -220,7 +220,7 @@ fun UniversalTasksPanel(
                         color = SignalEmerald
                     )
                     Text(
-                        text = "4-DANGER GATE ONLY",
+                        text = if (uiState.memory.settings.ownerMode) "OWNER MODE (DIRECT)" else "VOICE YES/NO GATE",
                         style = MaterialTheme.typography.labelSmall,
                         color = SignalEmerald
                     )
@@ -324,7 +324,7 @@ fun UniversalTasksPanel(
                     }
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "This will ${confirmStep.description}. Say YES to confirm.",
+                        text = "This will ${confirmStep.description}. Listening for 10 seconds — say YES to confirm or NO to cancel.",
                         style = MaterialTheme.typography.bodyLarge,
                         color = TextPrimary
                     )

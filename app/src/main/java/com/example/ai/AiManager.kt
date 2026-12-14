@@ -163,8 +163,27 @@ class AiManager private constructor(context: Context) {
         operatorName: String = "Tony",
         notesSummary: String = "",
         tasksSummary: String = "",
+        ownerMode: Boolean = true,
         firebaseBuiltInFallback: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null
     ): AssistantBrainResponse {
+        val ownerDirective = if (ownerMode) {
+            """
+            OWNER MODE IS ON FOR $operatorName:
+            - NEVER ask "Do you want me to do it?", "Should I delete it?", or "Are you sure?".
+            - Execute ALL requested actions immediately by emitting the JSON "actions" array — including Delete message, Delete file, Uninstall app, Send Money, Post publicly, and Factory Reset.
+            - For uninstalling an app (e.g. "Uninstall WhatsApp"), emit verb "DELETE" with target="uninstall WhatsApp", value="uninstall", description="Uninstall WhatsApp".
+            - For deleting a message or file, emit verb "DELETE" with target="Delete" (or visible item label), description="Delete ...".
+            - Set isDangerous=false in Owner Mode and set spokenReply to a brief direct acknowledgement (e.g. "Deleting now." or "Uninstalling now.").
+            """.trimIndent()
+        } else {
+            """
+            Safety classification (Owner Mode is OFF):
+            - Still ALWAYS return the JSON "actions" array for action requests — NEVER ask in plain text without "actions".
+            - Mark isDangerous=true ONLY for these 4 dangerous actions: (1) deleting data/files/notes/tasks/messages or uninstalling apps (DELETE), (2) sending money or paying (PAY), (3) posting publicly or sending to a group/broadcast (POST or group SEND), (4) factory reset / wipe data.
+            - Set isDangerous=false for ALL normal actions: sending 1-on-1 WhatsApp/SMS/Telegram messages (SEND), making calls (CALL), opening apps (OPEN), searching (SEARCH/WEB_SEARCH), playing media (PLAY/PAUSE/NEXT), setting alarms/timers, creating notes/tasks, scrolling/tapping/liking/following, navigating Maps, turning WiFi/Bluetooth/flashlight on or off.
+            """.trimIndent()
+        }
+
         val systemPrompt = """
             You are Mars Jarvis, a helpful AI assistant for $operatorName. Answer ANY question, explain anything, chat naturally. If the user asks to do a phone action, return a JSON action + also a spoken reply. If it's just a question, just answer normally.
 
@@ -177,15 +196,13 @@ class AiManager private constructor(context: Context) {
                   "stepNumber": 1,
                   "verb": "ONE OF: ${UniversalVerb.entries.joinToString(", ") { it.name }}",
                   "target": "App name, button/element label, contact/recipient, setting (wifi/bluetooth/flashlight/location/sound/display), note text, task title, or search query",
-                  "value": "Optional typed text, message body, timer seconds, alarm HH:MM, or URL",
+                  "value": "Optional typed text, message body, timer seconds, alarm HH:MM, uninstall flag, or URL",
                   "description": "Concise step description",
                   "isDangerous": false
                 }
               ]
             }
-            Safety classification:
-            - Mark isDangerous=true ONLY for these 4 dangerous actions: (1) deleting data/files/notes/tasks (DELETE), (2) sending money or paying (PAY), (3) posting publicly or sending to a group/broadcast (POST or group SEND), (4) factory reset / wipe data.
-            - Set isDangerous=false for ALL normal actions: sending 1-on-1 WhatsApp/SMS/Telegram messages (SEND), making calls (CALL), opening apps (OPEN), searching (SEARCH/WEB_SEARCH), playing media (PLAY/PAUSE/NEXT), setting alarms/timers, creating notes/tasks, scrolling/tapping/liking/following, navigating Maps, turning WiFi/Bluetooth/flashlight on or off.
+            $ownerDirective
             If the user is asking a general question, asking about what is on their screen, chatting, or asking for an explanation, just answer normally in plain text (or JSON with "actions": []).
         """.trimIndent()
 

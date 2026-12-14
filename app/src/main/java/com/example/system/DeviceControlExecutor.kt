@@ -83,6 +83,56 @@ class DeviceControlExecutor(private val context: Context) {
         }.getOrDefault(false)
     }
 
+    fun uninstallApp(query: String): DeviceActionOutcome {
+        val clean = query.trim()
+            .replace(Regex("(?i)\\b(uninstall|remove|delete|app|application|the|please)\\b"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (clean.isBlank()) {
+            return DeviceActionOutcome(false, "Please specify which app to uninstall.")
+        }
+
+        val apps = getInstalledLauncherApps()
+        val exact = apps.firstOrNull { it.label.equals(clean, ignoreCase = true) }
+        val startsWith = apps.firstOrNull { it.label.startsWith(clean, ignoreCase = true) }
+        val contains = apps.firstOrNull {
+            it.label.contains(clean, ignoreCase = true) ||
+                it.packageName.contains(clean, ignoreCase = true)
+        }
+        var match = exact ?: startsWith ?: contains
+
+        if (match == null) {
+            val pm = context.packageManager
+            val allApps = runCatching { pm.getInstalledApplications(0) }.getOrElse { emptyList() }
+            val fallbackInfo = allApps.firstOrNull { appInfo ->
+                if (appInfo.packageName == context.packageName) return@firstOrNull false
+                val label = appInfo.loadLabel(pm).toString().trim()
+                label.equals(clean, ignoreCase = true) ||
+                    label.contains(clean, ignoreCase = true) ||
+                    appInfo.packageName.contains(clean, ignoreCase = true)
+            }
+            if (fallbackInfo != null) {
+                match = InstalledAppInfo(
+                    label = fallbackInfo.loadLabel(pm).toString().trim().ifBlank { clean },
+                    packageName = fallbackInfo.packageName
+                )
+            }
+        }
+
+        if (match == null) {
+            return DeviceActionOutcome(false, "I could not find an installed app matching \"$clean\".")
+        }
+
+        val intent = Intent(Intent.ACTION_DELETE, Uri.parse("package:${match.packageName}")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return startSafeActivity(
+            intent = intent,
+            successMsg = "Opening uninstall confirmation for ${match.label}.",
+            failMsg = "Unable to launch uninstall for ${match.label}."
+        )
+    }
+
     fun setFlashlight(mode: String): DeviceActionOutcome {
         val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
             ?: return DeviceActionOutcome(false, "Camera hardware service unavailable.")

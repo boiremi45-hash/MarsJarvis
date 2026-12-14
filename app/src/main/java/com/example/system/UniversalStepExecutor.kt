@@ -359,9 +359,52 @@ class UniversalStepExecutor(
                 )
             }
 
+            UniversalVerb.DELETE -> {
+                if (isUninstallStep(step)) {
+                    val appTarget = target.ifBlank { step.description }
+                    val out = deviceExecutor.uninstallApp(appTarget)
+                    if (!out.success) {
+                        HybridStepExecutionResult(
+                            success = false,
+                            message = out.message,
+                            methodUsed = "NONE",
+                            recoveryPrompt = "${out.message} Would you like me to try again or skip?"
+                        )
+                    } else {
+                        if (accService != null) {
+                            delay(900L)
+                            accService.clickNodeByTarget("Uninstall") ||
+                                accService.clickNodeByTarget("OK")
+                        }
+                        HybridStepExecutionResult(true, out.message, "UNINSTALL_INTENT")
+                    }
+                } else {
+                    val semanticTarget = target.ifBlank { "Delete" }
+                    val tapResult = executeHybridTap(semanticTarget, "DELETE", accService)
+                    if (tapResult.success && accService != null) {
+                        delay(550L)
+                        val postTapLines = accService.collectVisibleTextTree(16)
+                            .joinToString(" ")
+                            .lowercase()
+                        if (postTapLines.contains("delete for me") ||
+                            postTapLines.contains("delete message") ||
+                            postTapLines.contains("move to trash") ||
+                            postTapLines.contains("permanently delete") ||
+                            postTapLines.contains("delete this")
+                        ) {
+                            accService.clickNodeByTarget("Delete for me") ||
+                                accService.clickNodeByTarget("Move to trash") ||
+                                accService.clickNodeByTarget("Delete") ||
+                                accService.clickNodeByTarget("Remove")
+                        }
+                    }
+                    tapResult
+                }
+            }
+
             UniversalVerb.GO_TO, UniversalVerb.TAP, UniversalVerb.CLICK, UniversalVerb.PRESS,
             UniversalVerb.LIKE, UniversalVerb.FOLLOW, UniversalVerb.POST, UniversalVerb.COMMENT,
-            UniversalVerb.SHARE, UniversalVerb.SAVE, UniversalVerb.DELETE, UniversalVerb.PAY -> {
+            UniversalVerb.SHARE, UniversalVerb.SAVE, UniversalVerb.PAY -> {
                 val semanticTarget = when {
                     target.isNotBlank() -> target
                     else -> step.verb.name.lowercase().replace('_', ' ')
@@ -375,6 +418,11 @@ class UniversalStepExecutor(
                 executeHybridTap(semanticTarget, step.verb.name, accService)
             }
         }
+    }
+
+    private fun isUninstallStep(step: UniversalPlanStep): Boolean {
+        val combined = "${step.target} ${step.value} ${step.description}".lowercase()
+        return combined.contains("uninstall") || step.value.equals("uninstall", ignoreCase = true)
     }
 
     /**
