@@ -36,10 +36,13 @@ import java.util.Locale
 private const val WAKE_TAG = "JarvisWakeService"
 
 /**
- * Always-On Wake Word Foreground Service.
- * Runs a battery-safe SpeechRecognizer loop for the configured wake word (default "tony"),
- * supports single-shot "Tony + command", activates Gemini-style Gold/Blue Edge Glow,
- * and stays in 2-minute Active Conversation Mode for natural follow-up commands.
+ * Passive Always-On / Manual-Ready Foreground Service.
+ * - When Passive Always-Listen is ON: silently waits in background for the wake word
+ *   (default "tony") with recognition stream chirps muted so there is zero beep loop.
+ * - When Passive Always-Listen is OFF (Manual Mode): keeps the service alive and ready,
+ *   releases the background SpeechRecognizer mic, and lets the user wake via Orb or Mic tap.
+ * - On wake word detection: lights the non-touchable Gold/Blue Edge Glow for 1 second,
+ *   fades out and removes the overlay, then listens silently in 2-minute Conversation Mode.
  */
 class JarvisWakeService : Service() {
 
@@ -53,6 +56,7 @@ class JarvisWakeService : Service() {
     private var edgeGlowView: GeminiEdgeGlowView? = null
 
     private var isStopped = false
+    private var isPassiveMode = true
     private var isRecognizerActive = false
     private var isConversationMode = false
     private var currentWakeWord = "tony"
@@ -65,55 +69,123 @@ class JarvisWakeService : Service() {
         exitConversationModeSilently()
     }
 
+    private val edgeGlowHideRunnable = Runnable {
+        hideEdgeGlowWithFade()
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         controller = JarvisEngineController.getInstance(applicationContext)
-        currentWakeWord = controller.uiState.value.memory.settings.wakeWord
-            .trim().lowercase().ifBlank { "tony" }
+        val initialSettings = controller.uiState.value.memory.settings
+        currentWakeWord = initialSettings.wakeWord.trim().lowercase().ifBlank { "tony" }
+        isPassiveMode = initialSettings.continuousListening
 
         ensureNotificationChannel()
         startForegroundCompat()
-        JarvisSystemBridge.setWakeServiceState(running = true, conversationActive = false)
+        syncBridgeState()
 
         observePreferencesAndSpeechLocks()
-        scheduleRestart(delayMs = 300L)
+        if (isPassiveMode) {
+            scheduleRestart(delayMs = 350L)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
                 isStopped = true
+                isPassiveMode = false
                 exitConversationModeSilently()
                 teardownRecognizer()
-                JarvisSystemBridge.setWakeServiceState(running = false, conversationActive = false)
+                SilentSpeechAudioController.ensureUnmutedNow(this)
+                JarvisSystemBridge.setWakeServiceState(
+                    running = false,
+                    conversationActive = false,
+                    passiveActive = false
+                )
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
 
-            ACTION_START_OR_UPDATE -> {
+            ACTION_SET_PASSIVE_MODE -> {
                 val requestedWake = intent.getStringExtra(EXTRA_WAKE_WORD)?.trim()?.lowercase()
+                if (!requestedWake.isNullOrBlank()) {
+                    currentWakeWord = requestedWake
+                }
+                val passiveEnabled = intent.getBooleanExtra(EXTRA_PASSIVE_ENABLED, isPassiveMode)
+                applyPassiveModeState(passiveEnabled)
+            }
+
+            ACTION_START_OR_UPDATE, null -> {
+                val requestedWake = intent?.getStringExtra(EXTRA_WAKE_WORD)?.trim()?.lowercase()
                 if (!requestedWake.isNullOrBlank() && requestedWake != currentWakeWord) {
                     currentWakeWord = requestedWake
                     updateNotification()
                 }
-                if (!isRecognizerActive && !JarvisSystemBridge.ttsSpeaking.value && !JarvisSystemBridge.manualListeningActive.value) {
-                    scheduleRestart(delayMs = 250L)
+                if (intent?.hasExtra(EXTRA_PASSIVE_ENABLED) == true) {
+                    val passiveEnabled = intent.getBooleanExtra(EXTRA_PASSIVE_ENABLED, isPassiveMode)
+                    applyPassiveModeState(passiveEnabled)
+                } else if (
+                    isPassiveMode &&
+                    !isRecognizerActive &&
+                    !JarvisSystemBridge.ttsSpeaking.value &&
+                    !JarvisSystemBridge.manualListeningActive.value
+                ) {
+                    scheduleRestart(delayMs = 280L)
                 }
             }
         }
         return START_STICKY
     }
 
+    private fun applyPassiveModeState(passiveEnabled: Boolean) {
+        isPassiveMode = passiveEnabled
+        if (!passiveEnabled) {
+            // MANUAL MODE: keep service alive, release mic cleanly without killing service
+            exitConversationModeSilently()
+            pauseRecognizerForExternalSpeech(releaseRecognizer = true)
+            SilentSpeechAudioController.ensureUnmutedNow(this)
+            syncBridgeState()
+            updateNotification()
+        } else {
+            syncBridgeState()
+            updateNotification()
+            if (!isRecognizerActive &&
+                !JarvisSystemBridge.ttsSpeaking.value &&
+                !JarvisSystemBridge.manualListeningActive.value
+            ) {
+                scheduleRestart(delayMs = 280L)
+            }
+        }
+    }
+
+    private fun syncBridgeState() {
+        JarvisSystemBridge.setWakeServiceState(
+            running = !isStopped,
+            conversationActive = isConversationMode,
+            passiveActive = !isStopped && isPassiveMode && hasMicPermission()
+        )
+    }
+
     private fun observePreferencesAndSpeechLocks() {
         serviceScope.launch {
             controller.uiState.collect { state ->
                 val latestWake = state.memory.settings.wakeWord.trim().lowercase().ifBlank { "tony" }
+                val latestPassive = state.memory.settings.continuousListening
+                var changed = false
                 if (latestWake != currentWakeWord) {
                     currentWakeWord = latestWake
+                    changed = true
+                }
+                if (latestPassive != isPassiveMode && !isStopped) {
+                    applyPassiveModeState(latestPassive)
+                    changed = false // already updated notification
+                }
+                if (changed) {
                     updateNotification()
                 }
             }
@@ -123,13 +195,14 @@ class JarvisWakeService : Service() {
             JarvisSystemBridge.ttsSpeaking.collect { speaking ->
                 if (isStopped) return@collect
                 if (speaking) {
-                    pauseRecognizerForExternalSpeech()
+                    pauseRecognizerForExternalSpeech(releaseRecognizer = false)
+                    SilentSpeechAudioController.ensureUnmutedNow(this@JarvisWakeService)
                 } else {
                     if (isConversationMode) {
                         resetConversationSilenceTimer()
                     }
-                    if (!JarvisSystemBridge.manualListeningActive.value) {
-                        scheduleRestart(delayMs = 220L)
+                    if (isPassiveMode && !JarvisSystemBridge.manualListeningActive.value) {
+                        scheduleRestart(delayMs = 260L)
                     }
                 }
             }
@@ -139,9 +212,10 @@ class JarvisWakeService : Service() {
             JarvisSystemBridge.manualListeningActive.collect { manualActive ->
                 if (isStopped) return@collect
                 if (manualActive) {
-                    pauseRecognizerForExternalSpeech()
-                } else if (!JarvisSystemBridge.ttsSpeaking.value) {
-                    scheduleRestart(delayMs = 320L)
+                    // Completely release wake recognizer so Orb tap-to-talk gets a clean SpeechRecognizer
+                    pauseRecognizerForExternalSpeech(releaseRecognizer = true)
+                } else if (isPassiveMode && !JarvisSystemBridge.ttsSpeaking.value) {
+                    scheduleRestart(delayMs = 500L)
                 }
             }
         }
@@ -155,8 +229,9 @@ class JarvisWakeService : Service() {
     }
 
     private fun startListeningCycle() {
-        if (isStopped) return
+        if (isStopped || !isPassiveMode) return
         if (!hasMicPermission()) {
+            syncBridgeState()
             scheduleRestart(delayMs = 3000L)
             return
         }
@@ -169,6 +244,8 @@ class JarvisWakeService : Service() {
         }
 
         runCatching {
+            // Mute recognition beep streams briefly right around cancel() + startListening()
+            SilentSpeechAudioController.muteBriefly(this, durationMs = 520L)
             val recognizer = ensureRecognizer()
             recognizer.cancel()
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -179,24 +256,36 @@ class JarvisWakeService : Service() {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 20_000L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 8_000L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 6_000L)
             }
             isRecognizerActive = true
             recognizer.startListening(intent)
+            syncBridgeState()
         }.onFailure { err ->
             Log.w(WAKE_TAG, "Failed to start wake listening cycle: ${err.message}")
             isRecognizerActive = false
-            scheduleRestart(delayMs = 1200L)
+            if (isPassiveMode) {
+                scheduleRestart(delayMs = 1400L)
+            }
         }
     }
 
-    private fun pauseRecognizerForExternalSpeech() {
+    private fun pauseRecognizerForExternalSpeech(releaseRecognizer: Boolean) {
         mainHandler.removeCallbacks(restartRunnable)
         isRecognizerActive = false
-        runCatching { speechRecognizer?.cancel() }
+        runCatching {
+            speechRecognizer?.cancel()
+            if (releaseRecognizer) {
+                speechRecognizer?.destroy()
+                speechRecognizer = null
+            }
+        }
     }
 
     private fun scheduleRestart(delayMs: Long) {
-        if (isStopped) return
+        if (isStopped || !isPassiveMode) return
         mainHandler.removeCallbacks(restartRunnable)
         mainHandler.postDelayed(restartRunnable, delayMs)
     }
@@ -212,19 +301,21 @@ class JarvisWakeService : Service() {
             override fun onBufferReceived(buffer: ByteArray?) {}
 
             override fun onEndOfSpeech() {
+                // Silent transition — no beep or vibration
                 isRecognizerActive = false
             }
 
             override fun onError(error: Int) {
+                // Silent error recovery — never play tones or vibrate in listening loop
                 isRecognizerActive = false
-                if (isStopped) return
+                if (isStopped || !isPassiveMode) return
                 val backoffMs = when (error) {
-                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 900L
-                    SpeechRecognizer.ERROR_AUDIO -> 1000L
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 950L
+                    SpeechRecognizer.ERROR_AUDIO -> 1100L
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> 2500L
                     SpeechRecognizer.ERROR_NETWORK,
-                    SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> 1100L
-                    else -> if (isConversationMode) 260L else 450L
+                    SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> 1200L
+                    else -> if (isConversationMode) 300L else 620L
                 }
                 if (!JarvisSystemBridge.ttsSpeaking.value && !JarvisSystemBridge.manualListeningActive.value) {
                     scheduleRestart(backoffMs)
@@ -232,6 +323,7 @@ class JarvisWakeService : Service() {
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
+                if (isStopped || !isPassiveMode) return
                 val partial = partialResults
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
@@ -245,7 +337,9 @@ class JarvisWakeService : Service() {
             }
 
             override fun onResults(results: Bundle?) {
+                // Silent results handling — no tone/beep inside listening loop
                 isRecognizerActive = false
+                if (isStopped || !isPassiveMode) return
                 val transcript = results
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
@@ -256,8 +350,11 @@ class JarvisWakeService : Service() {
                     handleRecognizedTranscript(transcript)
                 }
 
-                if (!isStopped && !JarvisSystemBridge.ttsSpeaking.value && !JarvisSystemBridge.manualListeningActive.value) {
-                    scheduleRestart(if (isConversationMode) 240L else 420L)
+                if (!isStopped && isPassiveMode &&
+                    !JarvisSystemBridge.ttsSpeaking.value &&
+                    !JarvisSystemBridge.manualListeningActive.value
+                ) {
+                    scheduleRestart(if (isConversationMode) 280L else 550L)
                 }
             }
 
@@ -272,6 +369,7 @@ class JarvisWakeService : Service() {
         val hasWake = JarvisCommandProcessor.containsWakeWord(transcript, wakeWord)
 
         if (!isConversationMode) {
+            // In passive always-listen mode, stay silent and ignore speech unless wake word is spoken
             if (!hasWake) return
             enterConversationMode()
             val remainder = JarvisCommandProcessor.stripWakeWord(transcript, wakeWord)
@@ -302,9 +400,12 @@ class JarvisWakeService : Service() {
     }
 
     private fun enterConversationMode() {
+        val wasAlreadyActive = isConversationMode
         isConversationMode = true
-        JarvisSystemBridge.setWakeServiceState(running = true, conversationActive = true)
-        showEdgeGlow()
+        syncBridgeState()
+        if (!wasAlreadyActive) {
+            showEdgeGlowForOneSecond()
+        }
         resetConversationSilenceTimer()
     }
 
@@ -317,17 +418,26 @@ class JarvisWakeService : Service() {
         mainHandler.removeCallbacks(conversationTimeoutRunnable)
         if (!isConversationMode && edgeGlowView == null) return
         isConversationMode = false
-        JarvisSystemBridge.setWakeServiceState(running = !isStopped, conversationActive = false)
+        syncBridgeState()
         hideEdgeGlowWithFade()
     }
 
-    private fun showEdgeGlow() {
+    /**
+     * Shows the Gold/Blue Edge Glow for EXACTLY 1 second on wake word detection,
+     * then smoothly fades alpha to 0 and removes the overlay so touches are never blocked
+     * while silent 2-minute conversation listening continues in the background.
+     */
+    private fun showEdgeGlowForOneSecond() {
         if (!Settings.canDrawOverlays(this)) return
+        mainHandler.removeCallbacks(edgeGlowHideRunnable)
+
         val existing = edgeGlowView
         if (existing != null) {
             existing.showGlow()
+            mainHandler.postDelayed(edgeGlowHideRunnable, EDGE_GLOW_DURATION_MS)
             return
         }
+
         val view = GeminiEdgeGlowView(this)
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -335,17 +445,20 @@ class JarvisWakeService : Service() {
             overlayWindowType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         )
         runCatching {
             windowManager.addView(view, params)
             edgeGlowView = view
             view.showGlow()
+            mainHandler.postDelayed(edgeGlowHideRunnable, EDGE_GLOW_DURATION_MS)
         }
     }
 
     private fun hideEdgeGlowWithFade() {
+        mainHandler.removeCallbacks(edgeGlowHideRunnable)
         val view = edgeGlowView ?: return
         view.fadeOut {
             if (edgeGlowView === view) {
@@ -376,19 +489,25 @@ class JarvisWakeService : Service() {
 
     override fun onDestroy() {
         isStopped = true
+        isPassiveMode = false
         teardownRecognizer()
+        SilentSpeechAudioController.ensureUnmutedNow(this)
         edgeGlowView?.let { view ->
             runCatching { windowManager.removeView(view) }
         }
         edgeGlowView = null
         serviceScope.cancel()
-        JarvisSystemBridge.setWakeServiceState(running = false, conversationActive = false)
+        JarvisSystemBridge.setWakeServiceState(
+            running = false,
+            conversationActive = false,
+            passiveActive = false
+        )
         super.onDestroy()
     }
 
     private fun startForegroundCompat() {
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMicPermission()) {
             startForeground(
                 NOTIFICATION_ID,
                 notification,
@@ -426,12 +545,23 @@ class JarvisWakeService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val stopIntent = PendingIntent.getService(
+        val toggleIntent = PendingIntent.getService(
             this,
             11,
-            Intent(this, JarvisWakeService::class.java).apply { action = ACTION_STOP },
+            Intent(this, JarvisWakeService::class.java).apply {
+                action = ACTION_SET_PASSIVE_MODE
+                putExtra(EXTRA_PASSIVE_ENABLED, !isPassiveMode)
+            },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val title = if (isPassiveMode) "Mars Jarvis Always-On" else "Mars Jarvis Ready"
+        val text = if (isPassiveMode) {
+            "Silently listening for '$displayWake'..."
+        } else {
+            "Manual Mode — Tap Orb or Mic to wake"
+        }
+        val actionLabel = if (isPassiveMode) "Manual Mode" else "Passive Listen"
+
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
@@ -439,11 +569,11 @@ class JarvisWakeService : Service() {
             Notification.Builder(this)
         }
         return builder
-            .setContentTitle("Mars Jarvis Always-On")
-            .setContentText("Mars Jarvis is listening for '$displayWake'...")
+            .setContentTitle(title)
+            .setContentText(text)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentIntent(openIntent)
-            .addAction(Notification.Action.Builder(null, "Pause", stopIntent).build())
+            .addAction(Notification.Action.Builder(null, actionLabel, toggleIntent).build())
             .setOngoing(true)
             .build()
     }
@@ -452,9 +582,12 @@ class JarvisWakeService : Service() {
         private const val CHANNEL_ID = "mars_jarvis_wake"
         private const val NOTIFICATION_ID = 4110
         private const val CONVERSATION_TIMEOUT_MS = 120_000L
+        private const val EDGE_GLOW_DURATION_MS = 1_000L
 
         const val ACTION_START_OR_UPDATE = "com.example.action.START_WAKE_SERVICE"
+        const val ACTION_SET_PASSIVE_MODE = "com.example.action.SET_PASSIVE_MODE"
         const val ACTION_STOP = "com.example.action.STOP_WAKE_SERVICE"
         const val EXTRA_WAKE_WORD = "extra_wake_word"
+        const val EXTRA_PASSIVE_ENABLED = "extra_passive_enabled"
     }
 }

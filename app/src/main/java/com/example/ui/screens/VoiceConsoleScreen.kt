@@ -80,7 +80,7 @@ fun VoiceConsoleScreen(
         uiState.isConversationModeActive
     val effectiveOrbState = if (uiState.isConversationModeActive && uiState.voiceActivationState == VoiceActivationState.IDLE) {
         VoiceActivationState.LISTENING_COMMAND
-    } else if (uiState.isWakeServiceRunning && uiState.voiceActivationState == VoiceActivationState.IDLE) {
+    } else if (uiState.isPassiveListeningActive && uiState.voiceActivationState == VoiceActivationState.IDLE) {
         VoiceActivationState.STANDBY_WAKE_WORD
     } else {
         uiState.voiceActivationState
@@ -220,7 +220,7 @@ fun VoiceConsoleScreen(
                             )
                             Spacer(modifier = Modifier.size(6.dp))
                             Text(
-                                text = if (settings.continuousListening) "Wake On" else "Wake Off",
+                                text = if (settings.continuousListening) "Passive On" else "Manual",
                                 color = if (settings.continuousListening) SignalEmerald else TextSecondary
                             )
                         }

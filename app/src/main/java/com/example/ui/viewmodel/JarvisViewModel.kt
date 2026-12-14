@@ -134,6 +134,7 @@ data class JarvisUiState(
     val currentProviderLabel: String = "Using Gemini",
     // 6. Always-On Wake Word Service & 2-Min Conversation Loop
     val isWakeServiceRunning: Boolean = false,
+    val isPassiveListeningActive: Boolean = false,
     val isConversationModeActive: Boolean = false
 )
 

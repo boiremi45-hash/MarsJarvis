@@ -535,16 +535,24 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Continuous Wake Listening", color = TextPrimary)
                         Text(
-                            text = "Listen continuously for \"${settings.wakeWord}\"",
+                            text = "Always Listen for '${settings.wakeWord}' (Passive)",
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = if (settings.continuousListening) {
+                                "Silently waits in background for '${settings.wakeWord}' with no beeps."
+                            } else {
+                                "Manual Mode active — tap Orb or Mic anytime to wake."
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextSecondary
                         )
                     }
                     Switch(
                         checked = settings.continuousListening,
-                        onCheckedChange = { onToggleContinuous() }
+                        onCheckedChange = { onToggleContinuous() },
+                        modifier = Modifier.testTag("passive_listening_switch")
                     )
                 }
 

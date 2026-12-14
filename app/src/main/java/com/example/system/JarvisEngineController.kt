@@ -89,7 +89,11 @@ class JarvisEngineController private constructor(
         },
         onErrorMessage = { message ->
             showBanner(message)
-            finishLiveCaption()
+            clearLiveCaptionSoon(message)
+        },
+        onTapListenNeedsRetry = { retryMsg ->
+            updateLiveCaption(retryMsg)
+            _uiState.update { it.copy(lastSpokenResponse = retryMsg) }
         }
     )
 
@@ -97,14 +101,21 @@ class JarvisEngineController private constructor(
         scope.launch {
             speechManager.activationState.collect { state ->
                 _uiState.update { it.copy(voiceActivationState = state) }
-                if (state == VoiceActivationState.LISTENING_COMMAND) {
-                    updateLiveCaption("Listening for your command...")
+                if (state == VoiceActivationState.LISTENING_COMMAND &&
+                    _uiState.value.liveActionCaption != "I didn't hear you, tap orb and try again"
+                ) {
+                    updateLiveCaption("Listening...")
                 }
             }
         }
         scope.launch {
             speechManager.partialTranscript.collect { partial ->
                 _uiState.update { it.copy(partialTranscript = partial) }
+                if (partial.isNotBlank() &&
+                    _uiState.value.voiceActivationState == VoiceActivationState.LISTENING_COMMAND
+                ) {
+                    updateLiveCaption(partial)
+                }
             }
         }
         scope.launch {
@@ -193,6 +204,11 @@ class JarvisEngineController private constructor(
         scope.launch {
             JarvisSystemBridge.wakeServiceRunning.collect { running ->
                 _uiState.update { it.copy(isWakeServiceRunning = running) }
+            }
+        }
+        scope.launch {
+            JarvisSystemBridge.passiveListeningActive.collect { passive ->
+                _uiState.update { it.copy(isPassiveListeningActive = passive) }
             }
         }
         scope.launch {
@@ -339,6 +355,27 @@ class JarvisEngineController private constructor(
         }
     }
 
+    private fun clearLiveCaptionSoon(statusText: String? = null) {
+        captionClearJob?.cancel()
+        if (!statusText.isNullOrBlank()) {
+            _uiState.update {
+                it.copy(
+                    liveActionCaption = statusText,
+                    liveCaptionIsDone = false
+                )
+            }
+        }
+        captionClearJob = scope.launch {
+            delay(2500L)
+            _uiState.update {
+                it.copy(
+                    liveActionCaption = "",
+                    liveCaptionIsDone = false
+                )
+            }
+        }
+    }
+
     fun loadMemory() {
         scope.launch {
             val loaded = repository.loadMemory()
@@ -429,8 +466,7 @@ class JarvisEngineController private constructor(
             speechManager.speak(msg)
             return
         }
-        val state = _uiState.value.voiceActivationState
-        if (state == VoiceActivationState.LISTENING_COMMAND) {
+        if (speechManager.isActivelyCapturingTapSpeech) {
             speechManager.stopPushToTalk()
         } else {
             speechManager.startPushToTalk(true)
@@ -895,7 +931,11 @@ class JarvisEngineController private constructor(
 
     fun triggerPushToTalk() {
         refreshDeviceSystemStatus()
-        speechManager.startPushToTalk(_uiState.value.hasAudioPermission)
+        if (speechManager.isActivelyCapturingTapSpeech) {
+            speechManager.stopPushToTalk()
+        } else {
+            speechManager.startPushToTalk(_uiState.value.hasAudioPermission)
+        }
     }
 
     fun stopPushToTalk() {
@@ -907,7 +947,7 @@ class JarvisEngineController private constructor(
         val next = !current
         scope.launch {
             if (next && !_uiState.value.hasAudioPermission) {
-                showBanner("Microphone permission is required for always-on wake listening.")
+                showBanner("Microphone permission is required for passive always-listen mode.")
                 return@launch
             }
             val updated = repository.editMemory { mem ->
@@ -917,9 +957,9 @@ class JarvisEngineController private constructor(
             syncWakeServiceState(enabled = next, wakeWord = updated.settings.wakeWord)
             showBanner(
                 if (next) {
-                    "Wake listening active for '${updated.settings.wakeWord}'."
+                    "Passive always-listen active for '${updated.settings.wakeWord}'."
                 } else {
-                    "Always-on wake listening paused."
+                    "Manual Mode active — tap Orb or Mic anytime to wake."
                 }
             )
         }
@@ -934,18 +974,20 @@ class JarvisEngineController private constructor(
     }
 
     private fun syncWakeServiceState(enabled: Boolean, wakeWord: String) {
-        if (enabled && _uiState.value.hasAudioPermission) {
-            val intent = Intent(appContext, JarvisWakeService::class.java).apply {
-                action = JarvisWakeService.ACTION_START_OR_UPDATE
-                putExtra(JarvisWakeService.EXTRA_WAKE_WORD, wakeWord)
-            }
-            runCatching { ContextCompat.startForegroundService(appContext, intent) }
-        } else {
+        if (!_uiState.value.hasAudioPermission) {
             val stopIntent = Intent(appContext, JarvisWakeService::class.java).apply {
                 action = JarvisWakeService.ACTION_STOP
             }
             runCatching { appContext.startService(stopIntent) }
+            return
         }
+        // Keep JarvisWakeService running in either Passive Always-Listen or Manual Mode (never kill on toggle OFF)
+        val intent = Intent(appContext, JarvisWakeService::class.java).apply {
+            action = JarvisWakeService.ACTION_SET_PASSIVE_MODE
+            putExtra(JarvisWakeService.EXTRA_WAKE_WORD, wakeWord)
+            putExtra(JarvisWakeService.EXTRA_PASSIVE_ENABLED, enabled)
+        }
+        runCatching { ContextCompat.startForegroundService(appContext, intent) }
     }
 
     fun handleWakeServicePromptOnly(wakeWord: String) {
@@ -1235,6 +1277,10 @@ class JarvisEngineController private constructor(
                         navigateTo = null,
                         noteSearchQuery = null
                     )
+                    SilentSpeechAudioController.playSingleConfirmationTone(
+                        appContext,
+                        _uiState.value.memory.settings.voiceMuted
+                    )
                     finishLiveCaption()
                     return@launch
                 }
@@ -1277,7 +1323,7 @@ class JarvisEngineController private constructor(
                 }
                 showBanner(msg)
                 speechManager.speak(msg)
-                finishLiveCaption()
+                clearLiveCaptionSoon(msg)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1292,7 +1338,7 @@ class JarvisEngineController private constructor(
                 }
                 showBanner(msg)
                 speechManager.speak(msg)
-                finishLiveCaption()
+                clearLiveCaptionSoon(msg)
             }
         }
     }
@@ -1379,7 +1425,7 @@ class JarvisEngineController private constructor(
                 }
                 showBanner(msg)
                 speechManager.speak(msg)
-                finishLiveCaption()
+                clearLiveCaptionSoon(msg)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1394,7 +1440,7 @@ class JarvisEngineController private constructor(
                 }
                 showBanner(msg)
                 speechManager.speak(msg)
-                finishLiveCaption()
+                clearLiveCaptionSoon(msg)
             }
         }
     }
@@ -1531,6 +1577,10 @@ class JarvisEngineController private constructor(
             )
         }
         speechManager.speak(doneMsg)
+        SilentSpeechAudioController.playSingleConfirmationTone(
+            appContext,
+            _uiState.value.memory.settings.voiceMuted
+        )
         refreshDeviceSystemStatus()
         finishLiveCaption()
     }
@@ -1661,7 +1711,7 @@ class JarvisEngineController private constructor(
                         neuralLensResult = msg
                     )
                 }
-                finishLiveCaption()
+                clearLiveCaptionSoon(msg)
                 return@launch
             }
             val analysis = visionLocator.analyzeNeuralLens(targetBitmap, promptHint)
@@ -1989,10 +2039,13 @@ class JarvisEngineController private constructor(
 
     fun resetAllMemory() {
         scope.launch {
-            syncWakeServiceState(enabled = false, wakeWord = "tony")
             val fresh = repository.deleteMemory()
             refreshAfterMemoryChange(fresh)
             syncSpeechPreferences()
+            syncWakeServiceState(
+                enabled = fresh.settings.continuousListening && _uiState.value.hasAudioPermission,
+                wakeWord = fresh.settings.wakeWord
+            )
             showBanner("jarvis_data.json memory reset to clean state.")
         }
     }

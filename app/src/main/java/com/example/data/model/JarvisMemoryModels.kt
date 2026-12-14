@@ -57,7 +57,7 @@ data class ResearchItem(
 data class JarvisSettings(
     val operatorName: String = "Tony",
     val wakeWord: String = "tony",
-    val continuousListening: Boolean = false,
+    val continuousListening: Boolean = true,
     val voiceMuted: Boolean = false,
     val speechRate: Float = 1.05f,
     val speechPitch: Float = 0.95f,

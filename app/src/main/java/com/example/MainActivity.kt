@@ -19,6 +19,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,9 +30,12 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
@@ -49,6 +53,7 @@ import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -65,6 +70,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -95,8 +101,12 @@ import com.example.ui.screens.VoiceConsoleScreen
 import com.example.ui.theme.DeepSpaceSurface
 import com.example.ui.theme.GoldAmber
 import com.example.ui.theme.GoldPrimary
+import com.example.ui.theme.HudBorderMuted
+import com.example.ui.theme.HudGlassPanel
 import com.example.ui.theme.MarsJarvisTheme
 import com.example.ui.theme.ObsidianVoid
+import com.example.ui.theme.OrbEmerald
+import com.example.ui.theme.SignalEmeraldContainer
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
@@ -519,6 +529,36 @@ fun MarsJarvisApp(
                                     }
                                 },
                                 actions = {
+                                    val isSilentListening = uiState.isPassiveListeningActive || uiState.isConversationModeActive
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = if (isSilentListening) SignalEmeraldContainer else HudGlassPanel,
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (isSilentListening) OrbEmerald.copy(alpha = 0.7f) else HudBorderMuted
+                                        ),
+                                        modifier = Modifier
+                                            .padding(end = 6.dp)
+                                            .testTag("topbar_listening_indicator")
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(7.dp)
+                                                    .clip(CircleShape)
+                                                    .background(if (isSilentListening) OrbEmerald else GoldAmber)
+                                            )
+                                            Text(
+                                                text = if (isSilentListening) "Listening" else "Manual",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (isSilentListening) OrbEmerald else TextSecondary
+                                            )
+                                        }
+                                    }
                                     IconButton(
                                         onClick = viewModel::toggleMute,
                                         modifier = Modifier

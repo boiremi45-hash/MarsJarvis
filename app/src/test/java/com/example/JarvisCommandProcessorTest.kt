@@ -149,6 +149,7 @@ class JarvisCommandProcessorTest {
         val defaultSettings = JarvisMemoryData().settings
         assertEquals("tony", defaultSettings.wakeWord)
         assertEquals("Tony", defaultSettings.operatorName)
+        assertTrue(defaultSettings.continuousListening)
         assertTrue(defaultSettings.autoConfirmSafeActions)
         assertTrue(defaultSettings.floatingOrbEnabled)
         assertFalse(defaultSettings.hasPromptedOverlayPermission)

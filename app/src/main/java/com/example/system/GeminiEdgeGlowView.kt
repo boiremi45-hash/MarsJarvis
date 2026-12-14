@@ -8,13 +8,15 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.SweepGradient
+import android.view.MotionEvent
 import android.view.View
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
 
 /**
  * Full-screen Gemini-style edge glow overlay (Gold + Blue gradient border)
- * that lights up on wake word detection and smoothly fades out on sleep.
+ * that lights up for 1 second on wake word detection and smoothly fades out.
+ * Strictly non-touchable so it never blocks screen taps.
  */
 class GeminiEdgeGlowView(context: Context) : View(context) {
 
@@ -63,9 +65,15 @@ class GeminiEdgeGlowView(context: Context) : View(context) {
     private var alphaAnimator: ValueAnimator? = null
 
     init {
+        isEnabled = false
         isClickable = false
         isFocusable = false
+        isFocusableInTouchMode = false
     }
+
+    override fun dispatchTouchEvent(event: MotionEvent?): Boolean = false
+
+    override fun onTouchEvent(event: MotionEvent?): Boolean = false
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)

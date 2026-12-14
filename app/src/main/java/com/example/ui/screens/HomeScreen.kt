@@ -139,7 +139,7 @@ fun HomeScreen(
         uiState.isConversationModeActive
     val effectiveOrbState = if (uiState.isConversationModeActive && uiState.voiceActivationState == VoiceActivationState.IDLE) {
         VoiceActivationState.LISTENING_COMMAND
-    } else if (uiState.isWakeServiceRunning && uiState.voiceActivationState == VoiceActivationState.IDLE) {
+    } else if (uiState.isPassiveListeningActive && uiState.voiceActivationState == VoiceActivationState.IDLE) {
         VoiceActivationState.STANDBY_WAKE_WORD
     } else {
         uiState.voiceActivationState
@@ -203,60 +203,98 @@ fun HomeScreen(
                     }
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    IconButton(
-                        onClick = onToggleMute,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .size(42.dp)
-                            .clip(CircleShape)
-                            .background(HudGlassPanel)
-                            .border(1.dp, HudBorderMuted, CircleShape)
-                            .testTag("home_mute_button")
-                    ) {
-                        Icon(
-                            imageVector = if (memory.settings.voiceMuted) {
-                                Icons.AutoMirrored.Filled.VolumeOff
-                            } else {
-                                Icons.AutoMirrored.Filled.VolumeUp
-                            },
-                            contentDescription = stringResource(id = R.string.cd_toggle_mute),
-                            tint = if (memory.settings.voiceMuted) TextMuted else GoldPrimary
-                        )
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        IconButton(
+                            onClick = onToggleMute,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .size(42.dp)
+                                .clip(CircleShape)
+                                .background(HudGlassPanel)
+                                .border(1.dp, HudBorderMuted, CircleShape)
+                                .testTag("home_mute_button")
+                        ) {
+                            Icon(
+                                imageVector = if (memory.settings.voiceMuted) {
+                                    Icons.AutoMirrored.Filled.VolumeOff
+                                } else {
+                                    Icons.AutoMirrored.Filled.VolumeUp
+                                },
+                                contentDescription = stringResource(id = R.string.cd_toggle_mute),
+                                tint = if (memory.settings.voiceMuted) TextMuted else GoldPrimary
+                            )
+                        }
+
+                        IconButton(
+                            onClick = { onNavigate(AppSection.DEVICE) },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .size(42.dp)
+                                .clip(CircleShape)
+                                .background(HudGlassPanel)
+                                .border(1.dp, HudBorderMuted, CircleShape)
+                                .testTag("home_device_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Devices,
+                                contentDescription = "Open Device Hub",
+                                tint = GoldPrimary
+                            )
+                        }
+
+                        IconButton(
+                            onClick = { onNavigate(AppSection.SETTINGS) },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .size(42.dp)
+                                .clip(CircleShape)
+                                .background(HudGlassPanel)
+                                .border(1.dp, GoldPrimary.copy(alpha = 0.7f), CircleShape)
+                                .testTag("home_settings_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Settings,
+                                contentDescription = "Open Settings",
+                                tint = GoldPrimary
+                            )
+                        }
                     }
 
-                    IconButton(
-                        onClick = { onNavigate(AppSection.DEVICE) },
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .size(42.dp)
-                            .clip(CircleShape)
-                            .background(HudGlassPanel)
-                            .border(1.dp, HudBorderMuted, CircleShape)
-                            .testTag("home_device_button")
+                    val isSilentListening = uiState.isPassiveListeningActive || uiState.isConversationModeActive
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = if (isSilentListening) SignalEmeraldContainer else HudGlassPanel,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isSilentListening) OrbEmerald.copy(alpha = 0.7f) else HudBorderMuted
+                        ),
+                        modifier = Modifier.testTag("home_listening_indicator")
                     ) {
-                        Icon(
-                            imageVector = Icons.Filled.Devices,
-                            contentDescription = "Open Device Hub",
-                            tint = GoldPrimary
-                        )
-                    }
-
-                    IconButton(
-                        onClick = { onNavigate(AppSection.SETTINGS) },
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .size(42.dp)
-                            .clip(CircleShape)
-                            .background(HudGlassPanel)
-                            .border(1.dp, GoldPrimary.copy(alpha = 0.7f), CircleShape)
-                            .testTag("home_settings_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Settings,
-                            contentDescription = "Open Settings",
-                            tint = GoldPrimary
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isSilentListening) OrbEmerald else GoldAmber)
+                            )
+                            Text(
+                                text = when {
+                                    uiState.isConversationModeActive -> "Active 2m"
+                                    uiState.isPassiveListeningActive -> "Listening"
+                                    else -> "Manual"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isSilentListening) OrbEmerald else TextSecondary
+                            )
+                        }
                     }
                 }
             }

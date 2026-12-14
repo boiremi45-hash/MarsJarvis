@@ -82,6 +82,9 @@ object JarvisSystemBridge {
     private val _wakeServiceRunning = MutableStateFlow(false)
     val wakeServiceRunning: StateFlow<Boolean> = _wakeServiceRunning.asStateFlow()
 
+    private val _passiveListeningActive = MutableStateFlow(false)
+    val passiveListeningActive: StateFlow<Boolean> = _passiveListeningActive.asStateFlow()
+
     private val _conversationModeActive = MutableStateFlow(false)
     val conversationModeActive: StateFlow<Boolean> = _conversationModeActive.asStateFlow()
 
@@ -91,9 +94,14 @@ object JarvisSystemBridge {
     private val _manualListeningActive = MutableStateFlow(false)
     val manualListeningActive: StateFlow<Boolean> = _manualListeningActive.asStateFlow()
 
-    fun setWakeServiceState(running: Boolean, conversationActive: Boolean) {
+    fun setWakeServiceState(
+        running: Boolean,
+        conversationActive: Boolean,
+        passiveActive: Boolean = false
+    ) {
         _wakeServiceRunning.value = running
         _conversationModeActive.value = conversationActive
+        _passiveListeningActive.value = passiveActive
     }
 
     fun setTtsSpeaking(speaking: Boolean) {

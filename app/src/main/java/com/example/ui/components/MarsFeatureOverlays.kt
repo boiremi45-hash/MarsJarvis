@@ -48,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -93,14 +94,21 @@ fun TypewriterOrbCaption(
     caption: String,
     modifier: Modifier = Modifier
 ) {
-    var visibleChars by remember(caption) { mutableIntStateOf(0) }
+    var previousCaption by remember { mutableStateOf("") }
+    var visibleChars by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(caption) {
-        visibleChars = 0
+        val start = if (previousCaption.isNotEmpty() && caption.startsWith(previousCaption)) {
+            visibleChars.coerceIn(0, caption.length)
+        } else {
+            0
+        }
+        previousCaption = caption
+        visibleChars = start
         if (caption.isNotEmpty()) {
-            for (i in 1..caption.length) {
+            for (i in (start + 1)..caption.length) {
                 visibleChars = i
-                delay(26L)
+                delay(24L)
             }
         }
     }

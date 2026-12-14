@@ -492,14 +492,20 @@ class MarsFloatingService : Service() {
         }
         view.visibility = View.VISIBLE
         if (newCaption == currentCaptionSource) return
+        val startIndex = if (currentCaptionSource.isNotEmpty() && newCaption.startsWith(currentCaptionSource)) {
+            currentTypedLength.coerceIn(0, newCaption.length)
+        } else {
+            0
+        }
         currentCaptionSource = newCaption
-        currentTypedLength = 0
+        currentTypedLength = startIndex
+        refreshCaptionDisplay()
         typewriterJob?.cancel()
         typewriterJob = serviceScope.launch {
-            for (i in 1..newCaption.length) {
+            for (i in (startIndex + 1)..newCaption.length) {
                 currentTypedLength = i
                 refreshCaptionDisplay()
-                delay(26L)
+                delay(24L)
             }
         }
     }

@@ -5,17 +5,23 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.util.Log
 import com.example.system.JarvisSystemBridge
+import com.example.system.SilentSpeechAudioController
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.Locale
 import java.util.UUID
+
+private const val SPEECH_TAG = "JarvisSpeechManager"
+private const val CODE_11_SERVER_DISCONNECTED = 11
 
 enum class VoiceActivationState {
     IDLE,
@@ -27,7 +33,8 @@ enum class VoiceActivationState {
 class JarvisSpeechManager(
     private val context: Context,
     private val onTranscript: (transcript: String, isContinuousMode: Boolean) -> Unit,
-    private val onErrorMessage: (String) -> Unit
+    private val onErrorMessage: (String) -> Unit,
+    private val onTapListenNeedsRetry: (String) -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var speechRecognizer: SpeechRecognizer? = null
@@ -36,6 +43,13 @@ class JarvisSpeechManager(
 
     private var continuousEnabled = false
     private var isPushToTalkActive = false
+    private var isTapSessionActive = false
+    private var isTapRecognizerOpen = false
+    private var isAwaitingTapRetry = false
+    private var tapRetryCount = 0
+    private var tapSessionStartMs = 0L
+    private var hasPartialOrSpeechThisTap = false
+
     private var isMuted = false
     private var currentSpeechRate = 1.05f
     private var currentSpeechPitch = 0.95f
@@ -52,6 +66,9 @@ class JarvisSpeechManager(
 
     val isRecognitionAvailable: Boolean
         get() = SpeechRecognizer.isRecognitionAvailable(context)
+
+    val isActivelyCapturingTapSpeech: Boolean
+        get() = isTapSessionActive && isTapRecognizerOpen && !isAwaitingTapRetry
 
     init {
         initTts()
@@ -95,7 +112,7 @@ class JarvisSpeechManager(
         JarvisSystemBridge.setTtsSpeaking(false)
         if (continuousEnabled && hasAudioPermission) {
             scheduleRestartListening(delayMs = 350L)
-        } else {
+        } else if (!isTapSessionActive && !isAwaitingTapRetry) {
             _activationState.value = VoiceActivationState.IDLE
         }
     }
@@ -138,9 +155,15 @@ class JarvisSpeechManager(
                     return@post
                 }
                 isPushToTalkActive = false
-                startListeningInternal(isContinuous = true)
+                isTapSessionActive = false
+                isTapRecognizerOpen = false
+                isAwaitingTapRetry = false
+                startListeningInternal(isContinuous = true, createFresh = true)
             } else {
                 isPushToTalkActive = false
+                isTapSessionActive = false
+                isTapRecognizerOpen = false
+                isAwaitingTapRetry = false
                 stopListeningInternal()
                 _activationState.value = VoiceActivationState.IDLE
             }
@@ -151,24 +174,54 @@ class JarvisSpeechManager(
         hasAudioPermission = hasPermission
         mainHandler.post {
             if (!hasPermission) {
-                onErrorMessage("Grant microphone permission to activate Push-to-Talk.")
+                onErrorMessage("Grant microphone permission to activate voice listening.")
                 return@post
             }
             if (!isRecognitionAvailable) {
                 onErrorMessage("Speech recognition service unavailable on this device. Use typed command console.")
                 return@post
             }
-            textToSpeech?.stop()
-            JarvisSystemBridge.setTtsSpeaking(false)
+
+            mainHandler.removeCallbacksAndMessages(null)
+
+            val wasTtsSpeaking = JarvisSystemBridge.ttsSpeaking.value || (textToSpeech?.isSpeaking == true)
+            if (wasTtsSpeaking) {
+                runCatching { textToSpeech?.stop() }
+                JarvisSystemBridge.setTtsSpeaking(false)
+            }
+
             isPushToTalkActive = true
+            isTapSessionActive = true
+            isTapRecognizerOpen = false
+            isAwaitingTapRetry = false
+            tapRetryCount = 0
+            tapSessionStartMs = SystemClock.elapsedRealtime()
+            hasPartialOrSpeechThisTap = false
+            _partialTranscript.value = ""
+            _rmsLevel.value = 0f
+
+            // Synchronously releases JarvisWakeService SpeechRecognizer before creating a fresh one
             JarvisSystemBridge.setManualListeningActive(true)
-            startListeningInternal(isContinuous = false)
+            // Immediately show Listening state (Orb pulses gold; never show "Done." yet)
+            _activationState.value = VoiceActivationState.LISTENING_COMMAND
+
+            // Completely destroy any old SpeechRecognizer instance first
+            destroyRecognizerNow()
+
+            val waitMs = if (wasTtsSpeaking) 300L else 200L
+            mainHandler.postDelayed({
+                if (!isTapSessionActive) return@postDelayed
+                startListeningInternal(isContinuous = false, createFresh = true)
+            }, waitMs)
         }
     }
 
     fun stopPushToTalk() {
         mainHandler.post {
             isPushToTalkActive = false
+            isTapSessionActive = false
+            isTapRecognizerOpen = false
+            isAwaitingTapRetry = false
             JarvisSystemBridge.setManualListeningActive(false)
             stopListeningInternal()
             if (continuousEnabled && hasAudioPermission) {
@@ -186,9 +239,15 @@ class JarvisSpeechManager(
             return
         }
         mainHandler.post {
-            if (continuousEnabled || isPushToTalkActive) {
+            if (continuousEnabled || isPushToTalkActive || isTapSessionActive || isAwaitingTapRetry) {
+                isPushToTalkActive = false
+                isTapSessionActive = false
+                isTapRecognizerOpen = false
+                isAwaitingTapRetry = false
+                JarvisSystemBridge.setManualListeningActive(false)
                 stopListeningInternal()
             }
+            SilentSpeechAudioController.ensureUnmutedNow(context)
             val utteranceId = UUID.randomUUID().toString()
             JarvisSystemBridge.setTtsSpeaking(true)
             _activationState.value = VoiceActivationState.SPEAKING
@@ -196,20 +255,31 @@ class JarvisSpeechManager(
         }
     }
 
-    private fun ensureRecognizer(): SpeechRecognizer {
-        val existing = speechRecognizer
-        if (existing != null) return existing
+    private fun destroyRecognizerNow() {
+        runCatching {
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
+        }
+        speechRecognizer = null
+    }
+
+    private fun createFreshRecognizer(): SpeechRecognizer {
+        destroyRecognizerNow()
         val created = SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
         created.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
-                _activationState.value = if (isPushToTalkActive) {
-                    VoiceActivationState.LISTENING_COMMAND
+                if (isTapSessionActive || isPushToTalkActive) {
+                    isTapRecognizerOpen = true
+                    _activationState.value = VoiceActivationState.LISTENING_COMMAND
                 } else {
-                    VoiceActivationState.STANDBY_WAKE_WORD
+                    _activationState.value = VoiceActivationState.STANDBY_WAKE_WORD
                 }
             }
 
             override fun onBeginningOfSpeech() {
+                if (isTapSessionActive) {
+                    hasPartialOrSpeechThisTap = true
+                }
                 _activationState.value = VoiceActivationState.LISTENING_COMMAND
             }
 
@@ -226,17 +296,70 @@ class JarvisSpeechManager(
 
             override fun onError(error: Int) {
                 _rmsLevel.value = 0f
-                _partialTranscript.value = ""
-                val wasPushToTalk = isPushToTalkActive
-                isPushToTalkActive = false
-                JarvisSystemBridge.setManualListeningActive(false)
+                val wasTapSession = isTapSessionActive || isPushToTalkActive
+                isTapRecognizerOpen = false
 
-                if (wasPushToTalk && error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                    onErrorMessage("Speech capture interrupted (code $error). You can type commands below.")
+                Log.w(SPEECH_TAG, "SpeechRecognizer onError code=$error tapSession=$wasTapSession retry=$tapRetryCount")
+
+                if (wasTapSession) {
+                    val salvagedPartial = _partialTranscript.value.trim()
+                    if (salvagedPartial.isNotBlank() &&
+                        (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT || error == SpeechRecognizer.ERROR_NO_MATCH)
+                    ) {
+                        completeTapWithTranscript(salvagedPartial)
+                        return
+                    }
+
+                    // Silently retry ONCE after 500ms on error 11 / busy in the same tap session
+                    val isTransientConnectError =
+                        error == CODE_11_SERVER_DISCONNECTED || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                    if (isTransientConnectError && tapRetryCount < 1) {
+                        tapRetryCount++
+                        _partialTranscript.value = ""
+                        destroyRecognizerNow()
+                        isPushToTalkActive = true
+                        isTapSessionActive = true
+                        JarvisSystemBridge.setManualListeningActive(true)
+                        _activationState.value = VoiceActivationState.LISTENING_COMMAND
+                        mainHandler.postDelayed({
+                            if (isTapSessionActive) {
+                                startListeningInternal(isContinuous = false, createFresh = true)
+                            }
+                        }, 500L)
+                        return
+                    }
+
+                    // Keep listening open for at least 10 seconds if user hasn't started talking yet
+                    val elapsedMs = SystemClock.elapsedRealtime() - tapSessionStartMs
+                    val isTimeoutOrNoMatch =
+                        error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                    if (isTimeoutOrNoMatch && !hasPartialOrSpeechThisTap && elapsedMs < 10_000L && tapRetryCount < 2) {
+                        tapRetryCount++
+                        _partialTranscript.value = ""
+                        destroyRecognizerNow()
+                        isPushToTalkActive = true
+                        isTapSessionActive = true
+                        JarvisSystemBridge.setManualListeningActive(true)
+                        _activationState.value = VoiceActivationState.LISTENING_COMMAND
+                        mainHandler.postDelayed({
+                            if (isTapSessionActive) {
+                                startListeningInternal(isContinuous = false, createFresh = true)
+                            }
+                        }, 250L)
+                        return
+                    }
+
+                    // Failed after retry or timed out with no speech: NEVER write "Done." and NEVER show code 11 toast
+                    enterTapRetryPromptState()
+                    return
                 }
 
+                // Non-tap continuous background mode
+                _partialTranscript.value = ""
+                isPushToTalkActive = false
+                JarvisSystemBridge.setManualListeningActive(false)
                 if (continuousEnabled && hasAudioPermission) {
-                    val delay = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 900L else 450L
+                    val delay = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 900L else 550L
                     scheduleRestartListening(delay)
                 } else {
                     _activationState.value = VoiceActivationState.IDLE
@@ -245,19 +368,43 @@ class JarvisSpeechManager(
 
             override fun onResults(results: Bundle?) {
                 _rmsLevel.value = 0f
-                _partialTranscript.value = ""
+                val wasTapSession = isTapSessionActive || isPushToTalkActive
+                isTapRecognizerOpen = false
+
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val transcript = matches?.firstOrNull()?.trim().orEmpty()
-                val wasContinuous = !isPushToTalkActive && continuousEnabled
+                    .ifBlank { _partialTranscript.value.trim() }
+                _partialTranscript.value = ""
+
+                if (wasTapSession) {
+                    if (transcript.isBlank()) {
+                        val elapsedMs = SystemClock.elapsedRealtime() - tapSessionStartMs
+                        if (elapsedMs < 10_000L && tapRetryCount < 1) {
+                            tapRetryCount++
+                            destroyRecognizerNow()
+                            _activationState.value = VoiceActivationState.LISTENING_COMMAND
+                            mainHandler.postDelayed({
+                                if (isTapSessionActive) {
+                                    startListeningInternal(isContinuous = false, createFresh = true)
+                                }
+                            }, 300L)
+                            return
+                        }
+                        enterTapRetryPromptState()
+                        return
+                    }
+                    completeTapWithTranscript(transcript)
+                    return
+                }
+
+                val wasContinuous = continuousEnabled
                 isPushToTalkActive = false
                 JarvisSystemBridge.setManualListeningActive(false)
-
                 if (transcript.isNotBlank()) {
                     onTranscript(transcript, wasContinuous)
                 }
-
                 if (continuousEnabled && hasAudioPermission && _activationState.value != VoiceActivationState.SPEAKING) {
-                    scheduleRestartListening(400L)
+                    scheduleRestartListening(450L)
                 } else if (_activationState.value != VoiceActivationState.SPEAKING) {
                     _activationState.value = VoiceActivationState.IDLE
                 }
@@ -267,8 +414,12 @@ class JarvisSpeechManager(
                 val partial = partialResults
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
+                    ?.trim()
                     .orEmpty()
                 if (partial.isNotBlank()) {
+                    if (isTapSessionActive) {
+                        hasPartialOrSpeechThisTap = true
+                    }
                     _partialTranscript.value = partial
                 }
             }
@@ -279,11 +430,39 @@ class JarvisSpeechManager(
         return created
     }
 
-    private fun startListeningInternal(isContinuous: Boolean) {
+    private fun completeTapWithTranscript(transcript: String) {
+        isTapSessionActive = false
+        isPushToTalkActive = false
+        isTapRecognizerOpen = false
+        isAwaitingTapRetry = false
+        _partialTranscript.value = ""
+        JarvisSystemBridge.setManualListeningActive(false)
+        _activationState.value = VoiceActivationState.IDLE
+        onTranscript(transcript, false)
+    }
+
+    private fun enterTapRetryPromptState() {
+        destroyRecognizerNow()
+        _partialTranscript.value = ""
+        isTapSessionActive = false
+        isPushToTalkActive = false
+        isTapRecognizerOpen = false
+        isAwaitingTapRetry = true
+        JarvisSystemBridge.setManualListeningActive(false)
+        // Keep Orb visually in Listening state for retry (never show "Done.")
+        _activationState.value = VoiceActivationState.LISTENING_COMMAND
+        onTapListenNeedsRetry("I didn't hear you, tap orb and try again")
+    }
+
+    private fun startListeningInternal(isContinuous: Boolean, createFresh: Boolean) {
         mainHandler.removeCallbacksAndMessages(null)
         runCatching {
-            val recognizer = ensureRecognizer()
-            recognizer.cancel()
+            SilentSpeechAudioController.muteBriefly(context, durationMs = 480L)
+            val recognizer = if (createFresh || speechRecognizer == null) {
+                createFreshRecognizer()
+            } else {
+                speechRecognizer!!.also { it.cancel() }
+            }
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(
                     RecognizerIntent.EXTRA_LANGUAGE_MODEL,
@@ -292,16 +471,31 @@ class JarvisSpeechManager(
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                if (isContinuous) {
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 20_000L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 8_000L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 6_000L)
+                } else {
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 5_000L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3_000L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 3_000L)
+                }
             }
             _activationState.value = if (isContinuous) {
                 VoiceActivationState.STANDBY_WAKE_WORD
             } else {
                 VoiceActivationState.LISTENING_COMMAND
             }
+            isTapRecognizerOpen = !isContinuous
             recognizer.startListening(intent)
-        }.onFailure {
-            _activationState.value = VoiceActivationState.IDLE
-            onErrorMessage("Unable to start microphone recognizer.")
+        }.onFailure { err ->
+            Log.e(SPEECH_TAG, "Unable to start SpeechRecognizer: ${err.message}")
+            if (isTapSessionActive) {
+                enterTapRetryPromptState()
+            } else {
+                _activationState.value = VoiceActivationState.IDLE
+                onErrorMessage("Unable to start microphone recognizer.")
+            }
         }
     }
 
@@ -309,24 +503,24 @@ class JarvisSpeechManager(
         mainHandler.removeCallbacksAndMessages(null)
         _rmsLevel.value = 0f
         _partialTranscript.value = ""
-        runCatching {
-            speechRecognizer?.cancel()
-        }
+        destroyRecognizerNow()
     }
 
     private fun scheduleRestartListening(delayMs: Long) {
         mainHandler.removeCallbacksAndMessages(null)
         mainHandler.postDelayed({
-            if (continuousEnabled && hasAudioPermission && _activationState.value != VoiceActivationState.SPEAKING) {
-                startListeningInternal(isContinuous = true)
+            if (continuousEnabled && hasAudioPermission &&
+                !isTapSessionActive && _activationState.value != VoiceActivationState.SPEAKING
+            ) {
+                startListeningInternal(isContinuous = true, createFresh = false)
             }
         }, delayMs)
     }
 
     fun destroy() {
         mainHandler.removeCallbacksAndMessages(null)
-        runCatching { speechRecognizer?.destroy() }
-        speechRecognizer = null
+        SilentSpeechAudioController.ensureUnmutedNow(context)
+        destroyRecognizerNow()
         runCatching {
             textToSpeech?.stop()
             textToSpeech?.shutdown()
