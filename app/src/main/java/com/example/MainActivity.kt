@@ -10,6 +10,7 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -17,6 +18,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.BorderStroke
@@ -67,6 +69,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -114,7 +117,11 @@ import com.example.ui.viewmodel.JarvisUiState
 import com.example.ui.viewmodel.JarvisViewModel
 import com.example.voice.AppSection
 import com.example.voice.VoiceActivationState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -147,6 +154,52 @@ fun MarsJarvisApp(
 
     var pendingVoiceAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var showFirstOpenOverlayDialog by remember { mutableStateOf(false) }
+    var pickedSkillVideoUriString by rememberSaveable { mutableStateOf<String?>(null) }
+    var pickedSkillVideoName by rememberSaveable { mutableStateOf("") }
+    var isPreparingSkillVideo by remember { mutableStateOf(false) }
+    val pickedSkillVideoUri = remember(pickedSkillVideoUriString) {
+        pickedSkillVideoUriString?.let { runCatching { Uri.parse(it) }.getOrNull() }
+    }
+
+    val handleSelectedSkillVideo: (Uri?) -> Unit = { uri ->
+        if (uri != null) {
+            val displayName = resolveVideoDisplayName(context, uri)
+            pickedSkillVideoName = displayName
+            isPreparingSkillVideo = true
+            scope.launch {
+                val stagedUri = withContext(Dispatchers.IO) {
+                    stagePickedVideoToCache(context, uri)
+                }
+                isPreparingSkillVideo = false
+                if (stagedUri != null) {
+                    pickedSkillVideoUriString = stagedUri.toString()
+                } else {
+                    pickedSkillVideoUriString = null
+                    snackbarHostState.showSnackbar("Could not read the selected video file. Try Browse Files or pick another recording.")
+                }
+            }
+        }
+    }
+
+    val skillVideoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        handleSelectedSkillVideo(uri)
+    }
+
+    val skillVideoBrowseLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+        }
+        handleSelectedSkillVideo(uri)
+    }
 
     val startFloatingOrbIfPermitted: () -> Unit = {
         if (Settings.canDrawOverlays(context)) {
@@ -224,6 +277,34 @@ fun MarsJarvisApp(
         }
     }
 
+    val phoneContactsPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        viewModel.refreshDeviceSystemStatus()
+        val contactsOk = results[Manifest.permission.READ_CONTACTS] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+        val callOk = results[Manifest.permission.CALL_PHONE] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+        scope.launch {
+            snackbarHostState.showSnackbar(
+                when {
+                    contactsOk && callOk -> "Contacts and direct calling enabled."
+                    contactsOk -> "Contacts enabled. Direct calls will open the dialer."
+                    else -> "Contacts permission was not granted."
+                }
+            )
+        }
+    }
+
+    val requestPhoneContactsPermission: () -> Unit = {
+        phoneContactsPermissionLauncher.launch(
+            arrayOf(
+                Manifest.permission.READ_CONTACTS,
+                Manifest.permission.CALL_PHONE
+            )
+        )
+    }
+
     val requestStoragePermission: () -> Unit = {
         val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             Manifest.permission.READ_MEDIA_VIDEO
@@ -232,6 +313,8 @@ fun MarsJarvisApp(
         }
         storagePermissionLauncher.launch(perm)
     }
+
+    var isActivityResumed by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         val granted = ContextCompat.checkSelfPermission(
@@ -245,9 +328,10 @@ fun MarsJarvisApp(
         uiState.isLoading,
         uiState.memory.settings.continuousListening,
         uiState.memory.settings.wakeWord,
-        uiState.hasAudioPermission
+        uiState.hasAudioPermission,
+        isActivityResumed
     ) {
-        if (!uiState.isLoading) {
+        if (!uiState.isLoading && isActivityResumed) {
             viewModel.syncWakeServiceWithCurrentSettings()
         }
     }
@@ -266,12 +350,21 @@ fun MarsJarvisApp(
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                viewModel.refreshDeviceSystemStatus()
-                viewModel.syncWakeServiceWithCurrentSettings()
-                if (Settings.canDrawOverlays(context) && uiState.memory.settings.floatingOrbEnabled && !uiState.floatingOrbActive) {
-                    startFloatingOrbIfPermitted()
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    isActivityResumed = true
+                    viewModel.refreshDeviceSystemStatus()
+                    if (!uiState.isLoading) {
+                        viewModel.syncWakeServiceWithCurrentSettings()
+                    }
+                    if (Settings.canDrawOverlays(context) && uiState.memory.settings.floatingOrbEnabled && !uiState.floatingOrbActive) {
+                        startFloatingOrbIfPermitted()
+                    }
                 }
+                Lifecycle.Event.ON_PAUSE -> {
+                    isActivityResumed = false
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -314,13 +407,20 @@ fun MarsJarvisApp(
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val raw = runCatching {
-                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                }.getOrNull()
-                if (!raw.isNullOrBlank()) {
-                    viewModel.importJson(raw)
-                } else {
-                    snackbarHostState.showSnackbar("Could not read selected file")
+                val readResult = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                            ?: throw IllegalStateException("File stream unavailable.")
+                    }
+                }
+                readResult.onSuccess { raw ->
+                    if (raw.isNotBlank()) {
+                        viewModel.importJson(raw)
+                    } else {
+                        snackbarHostState.showSnackbar("Selected file is empty.")
+                    }
+                }.onFailure { err ->
+                    snackbarHostState.showSnackbar("Could not read selected file: ${err.localizedMessage ?: "Access denied"}")
                 }
             }
         }
@@ -386,6 +486,11 @@ fun MarsJarvisApp(
         launch {
             JarvisSystemBridge.requestStoragePermissionFlow.collect {
                 requestStoragePermission()
+            }
+        }
+        launch {
+            JarvisSystemBridge.requestPhoneContactsPermissionFlow.collect {
+                requestPhoneContactsPermission()
             }
         }
     }
@@ -465,12 +570,24 @@ fun MarsJarvisApp(
                                     audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                 },
                                 onRequestStoragePermission = requestStoragePermission,
+                                onRequestPhoneContactsPermission = requestPhoneContactsPermission,
                                 onExportJson = { exportLauncher.launch("jarvis_data.json") },
                                 onImportJson = { importLauncher.launch(arrayOf("application/json", "*/*")) },
                                 onRequestScreenCapture = requestScreenCapture,
                                 onStopScreenCapture = stopScreenCapture,
                                 onToggleFloatingOrb = toggleFloatingOrb,
                                 onOpenNeuralLensCamera = { neuralLensCameraLauncher.launch(null) },
+                                selectedSkillVideoUri = pickedSkillVideoUri,
+                                selectedSkillVideoName = pickedSkillVideoName,
+                                isPreparingSkillVideo = isPreparingSkillVideo,
+                                onPickVideoForSkill = {
+                                    skillVideoPickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                                    )
+                                },
+                                onBrowseVideoFileForSkill = {
+                                    skillVideoBrowseLauncher.launch(arrayOf("video/*"))
+                                },
                                 onOpenDrawer = null
                             )
                         }
@@ -618,12 +735,24 @@ fun MarsJarvisApp(
                                 audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                             },
                             onRequestStoragePermission = requestStoragePermission,
+                            onRequestPhoneContactsPermission = requestPhoneContactsPermission,
                             onExportJson = { exportLauncher.launch("jarvis_data.json") },
                             onImportJson = { importLauncher.launch(arrayOf("application/json", "*/*")) },
                             onRequestScreenCapture = requestScreenCapture,
                             onStopScreenCapture = stopScreenCapture,
                             onToggleFloatingOrb = toggleFloatingOrb,
                             onOpenNeuralLensCamera = { neuralLensCameraLauncher.launch(null) },
+                            selectedSkillVideoUri = pickedSkillVideoUri,
+                            selectedSkillVideoName = pickedSkillVideoName,
+                            isPreparingSkillVideo = isPreparingSkillVideo,
+                            onPickVideoForSkill = {
+                                skillVideoPickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                                )
+                            },
+                            onBrowseVideoFileForSkill = {
+                                skillVideoBrowseLauncher.launch(arrayOf("video/*"))
+                            },
                             onOpenDrawer = { scope.launch { drawerState.open() } }
                         )
                     }
@@ -730,12 +859,18 @@ private fun JarvisSectionContent(
     onToggleContinuous: () -> Unit,
     onRequestAudioPermission: () -> Unit,
     onRequestStoragePermission: () -> Unit,
+    onRequestPhoneContactsPermission: () -> Unit,
     onExportJson: () -> Unit,
     onImportJson: () -> Unit,
     onRequestScreenCapture: () -> Unit,
     onStopScreenCapture: () -> Unit,
     onToggleFloatingOrb: () -> Unit,
     onOpenNeuralLensCamera: () -> Unit,
+    selectedSkillVideoUri: Uri?,
+    selectedSkillVideoName: String,
+    isPreparingSkillVideo: Boolean,
+    onPickVideoForSkill: () -> Unit,
+    onBrowseVideoFileForSkill: () -> Unit,
     onOpenDrawer: (() -> Unit)?,
     modifier: Modifier = Modifier
 ) {
@@ -766,6 +901,7 @@ private fun JarvisSectionContent(
                 onPickSuggestedReply = viewModel::sendSuggestedReply,
                 onUserWillTypeReply = viewModel::openAppForUserReply,
                 onDismissMessageAlert = viewModel::dismissMessageAlert,
+                onOpenLearnedSkills = viewModel::openLearnedSkillsTab,
                 onOpenDrawer = onOpenDrawer
             )
 
@@ -784,7 +920,8 @@ private fun JarvisSectionContent(
                 onRequestScreenCapture = onRequestScreenCapture,
                 onStopScreenCapture = onStopScreenCapture,
                 onToggleFloatingOrb = onToggleFloatingOrb,
-                onRequestStoragePermission = onRequestStoragePermission
+                onRequestStoragePermission = onRequestStoragePermission,
+                onRequestPhoneContactsPermission = onRequestPhoneContactsPermission
             )
 
             AppSection.MEMORY -> MemoryScreen(
@@ -795,7 +932,16 @@ private fun JarvisSectionContent(
                 onEditNote = viewModel::editNote,
                 onDeleteNote = viewModel::deleteNote,
                 onAddResearch = viewModel::addResearch,
-                onDeleteResearch = viewModel::deleteResearch
+                onDeleteResearch = viewModel::deleteResearch,
+                selectedSkillVideoUri = selectedSkillVideoUri,
+                selectedSkillVideoName = selectedSkillVideoName,
+                isPreparingSkillVideo = isPreparingSkillVideo,
+                onPickVideoForSkill = onPickVideoForSkill,
+                onBrowseVideoFileForSkill = onBrowseVideoFileForSkill,
+                onLearnFromVideo = viewModel::learnCommandFromVideo,
+                onRunLearnedSkill = viewModel::executeLearnedSkill,
+                onDeleteLearnedSkill = viewModel::deleteLearnedSkill,
+                onClearVideoLearningError = viewModel::clearVideoLearningError
             )
 
             AppSection.TASKS -> TasksScreen(
@@ -852,4 +998,46 @@ private fun JarvisSectionContent(
             )
         }
     }
+}
+
+private fun resolveVideoDisplayName(context: Context, uri: Uri): String {
+    runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) {
+                    val name = cursor.getString(idx)?.trim()
+                    if (!name.isNullOrBlank()) return name
+                }
+            }
+        }
+    }
+    return uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { "screen_recording.mp4" }
+        ?: "screen_recording.mp4"
+}
+
+private fun stagePickedVideoToCache(context: Context, sourceUri: Uri): Uri? {
+    val dir = File(context.cacheDir, "skill_videos").apply { mkdirs() }
+    val outFile = File(dir, "active_skill_${System.currentTimeMillis()}.mp4")
+    dir.listFiles()?.forEach { old ->
+        if (old.name != outFile.name) runCatching { old.delete() }
+    }
+
+    val streamCopied = runCatching {
+        context.contentResolver.openInputStream(sourceUri)?.use { input ->
+            FileOutputStream(outFile).use { output ->
+                input.copyTo(output)
+            }
+            outFile.length() > 0L
+        } ?: false
+    }.getOrDefault(false)
+
+    if (streamCopied) {
+        return Uri.fromFile(outFile)
+    }
+
+    val pfdReadable = runCatching {
+        context.contentResolver.openFileDescriptor(sourceUri, "r")?.use { true } ?: false
+    }.getOrDefault(false)
+    return if (pfdReadable) sourceUri else null
 }

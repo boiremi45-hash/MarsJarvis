@@ -1,6 +1,7 @@
 package com.example.system
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -11,11 +12,16 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -28,21 +34,36 @@ import com.example.R
 import com.example.voice.JarvisCommandProcessor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
+import kotlin.coroutines.resume
+import kotlin.math.sqrt
 
 private const val WAKE_TAG = "JarvisWakeService"
 
 /**
- * Passive Always-On / Manual-Ready Foreground Service.
- * - When Passive Always-Listen is ON: silently waits in background for the wake word
- *   (default "tony") with recognition stream chirps muted so there is zero beep loop.
- * - When Passive Always-Listen is OFF (Manual Mode): keeps the service alive and ready,
- *   releases the background SpeechRecognizer mic, and lets the user wake via Orb or Mic tap.
- * - On wake word detection: lights the non-touchable Gold/Blue Edge Glow for 1 second,
- *   fades out and removes the overlay, then listens silently in 2-minute Conversation Mode.
+ * Gemini-Style Silent Trigger Foreground Service.
+ *
+ * Standby Mode ("Passive Trigger"):
+ * - Monitors the phone microphone continuously using raw [AudioRecord] PCM Voice Activity Detection (VAD).
+ * - NEVER loops [SpeechRecognizer] in standby, eliminating Android's annoying listening beep loop completely.
+ * - Keeps a rolling ~1.8s PCM pre-roll buffer. Only when real human speech energy occurs does it verify the
+ *   wake word ("tony" or user setting) ONCE (preferring Android 13+ EXTRA_AUDIO_SOURCE pipe replay, with a
+ *   single silent fallback check + cooldown if unsupported).
+ * - When wake word IS detected: lights up the screen edge ([GeminiEdgeGlowView]), executes an attached inline
+ *   command immediately or opens ONE clean Gemini-style command capture session, then returns to silent
+ *   [AudioRecord] trigger monitoring — zero beep loops.
  */
 class JarvisWakeService : Service() {
 
@@ -52,22 +73,25 @@ class JarvisWakeService : Service() {
     private lateinit var controller: JarvisEngineController
     private lateinit var windowManager: WindowManager
 
-    private var speechRecognizer: SpeechRecognizer? = null
     private var edgeGlowView: GeminiEdgeGlowView? = null
+    private var vadMonitorJob: Job? = null
 
+    @Volatile
     private var isStopped = false
+
+    @Volatile
     private var isPassiveMode = true
-    private var isRecognizerActive = false
-    private var isConversationMode = false
+
+    @Volatile
+    private var isVerifyingWake = false
+
+    @Volatile
     private var currentWakeWord = "tony"
 
-    private val restartRunnable = Runnable {
-        startListeningCycle()
-    }
+    @Volatile
+    private var cooldownUntilElapsedMs = 0L
 
-    private val conversationTimeoutRunnable = Runnable {
-        exitConversationModeSilently()
-    }
+    private var activeVerifierRecognizer: SpeechRecognizer? = null
 
     private val edgeGlowHideRunnable = Runnable {
         hideEdgeGlowWithFade()
@@ -81,25 +105,38 @@ class JarvisWakeService : Service() {
         controller = JarvisEngineController.getInstance(applicationContext)
         val initialSettings = controller.uiState.value.memory.settings
         currentWakeWord = initialSettings.wakeWord.trim().lowercase().ifBlank { "tony" }
-        isPassiveMode = initialSettings.continuousListening
+        isPassiveMode = initialSettings.continuousListening && hasMicPermission()
 
         ensureNotificationChannel()
-        startForegroundCompat()
+        when (startForegroundCompat(preferMicrophone = isPassiveMode)) {
+            FgsStartResult.MICROPHONE_ACTIVE -> Unit
+            FgsStartResult.SPECIAL_USE_ONLY -> isPassiveMode = false
+            FgsStartResult.FAILED -> {
+                isStopped = true
+                isPassiveMode = false
+                syncBridgeState()
+                stopSelf()
+                return
+            }
+        }
         syncBridgeState()
 
         observePreferencesAndSpeechLocks()
         if (isPassiveMode) {
-            scheduleRestart(delayMs = 350L)
+            ensureSilentMicMonitorRunning()
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (isStopped && intent?.action != ACTION_STOP) {
+            isStopped = false
+        }
         when (intent?.action) {
             ACTION_STOP -> {
                 isStopped = true
                 isPassiveMode = false
-                exitConversationModeSilently()
-                teardownRecognizer()
+                stopSilentMicMonitor()
+                teardownVerifierRecognizer()
                 SilentSpeechAudioController.ensureUnmutedNow(this)
                 JarvisSystemBridge.setWakeServiceState(
                     running = false,
@@ -120,53 +157,70 @@ class JarvisWakeService : Service() {
                 applyPassiveModeState(passiveEnabled)
             }
 
-            ACTION_START_OR_UPDATE, null -> {
-                val requestedWake = intent?.getStringExtra(EXTRA_WAKE_WORD)?.trim()?.lowercase()
+            ACTION_PULSE_EDGE_GLOW -> {
+                showEdgeGlowForDuration(EDGE_GLOW_DURATION_MS)
+            }
+
+            ACTION_START_OR_UPDATE -> {
+                val requestedWake = intent.getStringExtra(EXTRA_WAKE_WORD)?.trim()?.lowercase()
                 if (!requestedWake.isNullOrBlank() && requestedWake != currentWakeWord) {
                     currentWakeWord = requestedWake
                     updateNotification()
                 }
-                if (intent?.hasExtra(EXTRA_PASSIVE_ENABLED) == true) {
+                if (intent.hasExtra(EXTRA_PASSIVE_ENABLED)) {
                     val passiveEnabled = intent.getBooleanExtra(EXTRA_PASSIVE_ENABLED, isPassiveMode)
                     applyPassiveModeState(passiveEnabled)
-                } else if (
-                    isPassiveMode &&
-                    !isRecognizerActive &&
-                    !JarvisSystemBridge.ttsSpeaking.value &&
-                    !JarvisSystemBridge.manualListeningActive.value
-                ) {
-                    scheduleRestart(delayMs = 280L)
+                } else if (isPassiveMode) {
+                    ensureSilentMicMonitorRunning()
                 }
             }
+
+            null -> {
+                // OS restart with null intent: do not attempt background microphone promotion
+                applyPassiveModeState(false)
+            }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun applyPassiveModeState(passiveEnabled: Boolean) {
-        isPassiveMode = passiveEnabled
-        if (!passiveEnabled) {
-            // MANUAL MODE: keep service alive, release mic cleanly without killing service
-            exitConversationModeSilently()
-            pauseRecognizerForExternalSpeech(releaseRecognizer = true)
+        if (!passiveEnabled || !hasMicPermission()) {
+            isPassiveMode = false
+            stopSilentMicMonitor()
+            teardownVerifierRecognizer()
             SilentSpeechAudioController.ensureUnmutedNow(this)
-            syncBridgeState()
-            updateNotification()
-        } else {
-            syncBridgeState()
-            updateNotification()
-            if (!isRecognizerActive &&
-                !JarvisSystemBridge.ttsSpeaking.value &&
-                !JarvisSystemBridge.manualListeningActive.value
-            ) {
-                scheduleRestart(delayMs = 280L)
+            if (startForegroundCompat(preferMicrophone = false) == FgsStartResult.FAILED) {
+                isStopped = true
+                syncBridgeState()
+                stopSelf()
+                return
             }
+        } else {
+            val fgResult = startForegroundCompat(preferMicrophone = true)
+            if (fgResult == FgsStartResult.MICROPHONE_ACTIVE && !isStopped) {
+                isPassiveMode = true
+                ensureSilentMicMonitorRunning()
+            } else {
+                isPassiveMode = false
+                stopSilentMicMonitor()
+                if (fgResult == FgsStartResult.FAILED) {
+                    isStopped = true
+                    syncBridgeState()
+                    stopSelf()
+                    return
+                }
+            }
+        }
+        syncBridgeState()
+        if (!isStopped) {
+            updateNotification()
         }
     }
 
     private fun syncBridgeState() {
         JarvisSystemBridge.setWakeServiceState(
             running = !isStopped,
-            conversationActive = isConversationMode,
+            conversationActive = false,
             passiveActive = !isStopped && isPassiveMode && hasMicPermission()
         )
     }
@@ -183,7 +237,7 @@ class JarvisWakeService : Service() {
                 }
                 if (latestPassive != isPassiveMode && !isStopped) {
                     applyPassiveModeState(latestPassive)
-                    changed = false // already updated notification
+                    changed = false
                 }
                 if (changed) {
                     updateNotification()
@@ -195,15 +249,13 @@ class JarvisWakeService : Service() {
             JarvisSystemBridge.ttsSpeaking.collect { speaking ->
                 if (isStopped) return@collect
                 if (speaking) {
-                    pauseRecognizerForExternalSpeech(releaseRecognizer = false)
+                    cooldownUntilElapsedMs = SystemClock.elapsedRealtime() + 600L
+                    stopSilentMicMonitor()
+                    teardownVerifierRecognizer()
                     SilentSpeechAudioController.ensureUnmutedNow(this@JarvisWakeService)
-                } else {
-                    if (isConversationMode) {
-                        resetConversationSilenceTimer()
-                    }
-                    if (isPassiveMode && !JarvisSystemBridge.manualListeningActive.value) {
-                        scheduleRestart(delayMs = 260L)
-                    }
+                } else if (isPassiveMode && !JarvisSystemBridge.manualListeningActive.value && !isVerifyingWake) {
+                    delay(280L)
+                    ensureSilentMicMonitorRunning()
                 }
             }
         }
@@ -212,10 +264,11 @@ class JarvisWakeService : Service() {
             JarvisSystemBridge.manualListeningActive.collect { manualActive ->
                 if (isStopped) return@collect
                 if (manualActive) {
-                    // Completely release wake recognizer so Orb tap-to-talk gets a clean SpeechRecognizer
-                    pauseRecognizerForExternalSpeech(releaseRecognizer = true)
-                } else if (isPassiveMode && !JarvisSystemBridge.ttsSpeaking.value) {
-                    scheduleRestart(delayMs = 500L)
+                    stopSilentMicMonitor()
+                    teardownVerifierRecognizer()
+                } else if (isPassiveMode && !JarvisSystemBridge.ttsSpeaking.value && !isVerifyingWake) {
+                    delay(400L)
+                    ensureSilentMicMonitorRunning()
                 }
             }
         }
@@ -228,213 +281,434 @@ class JarvisWakeService : Service() {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    private fun startListeningCycle() {
+    private fun ensureSilentMicMonitorRunning() {
         if (isStopped || !isPassiveMode) return
         if (!hasMicPermission()) {
+            isPassiveMode = false
             syncBridgeState()
-            scheduleRestart(delayMs = 3000L)
             return
         }
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            Log.w(WAKE_TAG, "SpeechRecognizer unavailable on device")
+        if (JarvisSystemBridge.ttsSpeaking.value ||
+            JarvisSystemBridge.manualListeningActive.value ||
+            isVerifyingWake
+        ) {
             return
         }
-        if (JarvisSystemBridge.ttsSpeaking.value || JarvisSystemBridge.manualListeningActive.value) {
-            return
-        }
-
-        runCatching {
-            // Mute recognition beep streams briefly right around cancel() + startListening()
-            SilentSpeechAudioController.muteBriefly(this, durationMs = 520L)
-            val recognizer = ensureRecognizer()
-            recognizer.cancel()
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(
-                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
-                )
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 20_000L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 8_000L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 6_000L)
-            }
-            isRecognizerActive = true
-            recognizer.startListening(intent)
+        if (vadMonitorJob?.isActive == true) return
+        if (startForegroundCompat(preferMicrophone = true) != FgsStartResult.MICROPHONE_ACTIVE) {
+            isPassiveMode = false
             syncBridgeState()
-        }.onFailure { err ->
-            Log.w(WAKE_TAG, "Failed to start wake listening cycle: ${err.message}")
-            isRecognizerActive = false
-            if (isPassiveMode) {
-                scheduleRestart(delayMs = 1400L)
-            }
+            return
+        }
+
+        syncBridgeState()
+        vadMonitorJob = serviceScope.launch {
+            runSilentVadLoop()
         }
     }
 
-    private fun pauseRecognizerForExternalSpeech(releaseRecognizer: Boolean) {
-        mainHandler.removeCallbacks(restartRunnable)
-        isRecognizerActive = false
-        runCatching {
-            speechRecognizer?.cancel()
-            if (releaseRecognizer) {
-                speechRecognizer?.destroy()
-                speechRecognizer = null
-            }
-        }
+    private fun stopSilentMicMonitor() {
+        vadMonitorJob?.cancel()
+        vadMonitorJob = null
     }
 
-    private fun scheduleRestart(delayMs: Long) {
-        if (isStopped || !isPassiveMode) return
-        mainHandler.removeCallbacks(restartRunnable)
-        mainHandler.postDelayed(restartRunnable, delayMs)
-    }
-
-    private fun ensureRecognizer(): SpeechRecognizer {
-        val existing = speechRecognizer
-        if (existing != null) return existing
-        val created = SpeechRecognizer.createSpeechRecognizer(applicationContext)
-        created.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {}
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
-            override fun onBufferReceived(buffer: ByteArray?) {}
-
-            override fun onEndOfSpeech() {
-                // Silent transition — no beep or vibration
-                isRecognizerActive = false
+    @SuppressLint("MissingPermission")
+    private suspend fun runSilentVadLoop() {
+        while (serviceScope.isActive && !isStopped && isPassiveMode) {
+            if (!hasMicPermission() ||
+                JarvisSystemBridge.ttsSpeaking.value ||
+                JarvisSystemBridge.manualListeningActive.value ||
+                isVerifyingWake
+            ) {
+                delay(350L)
+                continue
             }
 
-            override fun onError(error: Int) {
-                // Silent error recovery — never play tones or vibrate in listening loop
-                isRecognizerActive = false
-                if (isStopped || !isPassiveMode) return
-                val backoffMs = when (error) {
-                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 950L
-                    SpeechRecognizer.ERROR_AUDIO -> 1100L
-                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> 2500L
-                    SpeechRecognizer.ERROR_NETWORK,
-                    SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> 1200L
-                    else -> if (isConversationMode) 300L else 620L
-                }
-                if (!JarvisSystemBridge.ttsSpeaking.value && !JarvisSystemBridge.manualListeningActive.value) {
-                    scheduleRestart(backoffMs)
-                }
+            val now = SystemClock.elapsedRealtime()
+            if (now < cooldownUntilElapsedMs) {
+                delay((cooldownUntilElapsedMs - now).coerceAtMost(400L))
+                continue
             }
 
-            override fun onPartialResults(partialResults: Bundle?) {
-                if (isStopped || !isPassiveMode) return
-                val partial = partialResults
-                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()
-                    ?.trim()
-                    .orEmpty()
-                if (partial.isBlank()) return
-
-                if (!isConversationMode && JarvisCommandProcessor.containsWakeWord(partial, currentWakeWord)) {
-                    enterConversationMode()
-                }
+            val capturedPcm = withContext(Dispatchers.IO) {
+                waitForSpeechBurstWithAudioRecord()
             }
 
-            override fun onResults(results: Bundle?) {
-                // Silent results handling — no tone/beep inside listening loop
-                isRecognizerActive = false
-                if (isStopped || !isPassiveMode) return
-                val transcript = results
-                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()
-                    ?.trim()
-                    .orEmpty()
-
-                if (transcript.isNotBlank()) {
-                    handleRecognizedTranscript(transcript)
-                }
-
-                if (!isStopped && isPassiveMode &&
-                    !JarvisSystemBridge.ttsSpeaking.value &&
-                    !JarvisSystemBridge.manualListeningActive.value
-                ) {
-                    scheduleRestart(if (isConversationMode) 280L else 550L)
-                }
+            if (capturedPcm == null ||
+                isStopped ||
+                !isPassiveMode ||
+                JarvisSystemBridge.ttsSpeaking.value ||
+                JarvisSystemBridge.manualListeningActive.value
+            ) {
+                delay(200L)
+                continue
             }
 
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-        })
-        speechRecognizer = created
-        return created
-    }
+            // Voice activity detected: verify ONCE whether the wake word was spoken
+            isVerifyingWake = true
+            val transcript = verifyWakeWordOnce(capturedPcm)
+            isVerifyingWake = false
 
-    private fun handleRecognizedTranscript(transcript: String) {
-        val wakeWord = currentWakeWord
-        val hasWake = JarvisCommandProcessor.containsWakeWord(transcript, wakeWord)
+            if (isStopped || !isPassiveMode) break
 
-        if (!isConversationMode) {
-            // In passive always-listen mode, stay silent and ignore speech unless wake word is spoken
-            if (!hasWake) return
-            enterConversationMode()
-            val remainder = JarvisCommandProcessor.stripWakeWord(transcript, wakeWord)
-            if (remainder.isBlank()) {
-                controller.handleWakeServicePromptOnly(wakeWord)
+            val wakeWord = currentWakeWord
+            if (!transcript.isNullOrBlank() &&
+                JarvisCommandProcessor.containsWakeWord(transcript, wakeWord)
+            ) {
+                val remainder = JarvisCommandProcessor.stripWakeWord(transcript, wakeWord)
+                showEdgeGlowForDuration(EDGE_GLOW_DURATION_MS)
+                cooldownUntilElapsedMs = SystemClock.elapsedRealtime() + 1_200L
+
+                if (remainder.isNotBlank()) {
+                    // User spoke "tony + command" in one go -> execute immediately!
+                    controller.handleWakeServiceCommand(remainder, fromActiveConversation = false)
+                } else {
+                    // User only said wake word ("tony") -> light edge + open single command listen (like "Hey Google")
+                    stopSilentMicMonitor()
+                    controller.wakeWithEdgeGlowAndListen(wakeWord)
+                    return
+                }
             } else {
-                controller.handleWakeServiceCommand(remainder, fromActiveConversation = false)
+                // Ordinary speech or ambient noise without wake word -> stay completely silent with cooldown
+                cooldownUntilElapsedMs = SystemClock.elapsedRealtime() + NON_WAKE_COOLDOWN_MS
             }
-            return
         }
-
-        // Active Conversation Mode (2 minutes): respond naturally without repeating wake word
-        resetConversationSilenceTimer()
-        val clean = if (hasWake) {
-            JarvisCommandProcessor.stripWakeWord(transcript, wakeWord)
-        } else {
-            transcript.trim()
-        }
-        if (clean.isBlank()) return
-
-        val lower = clean.lowercase()
-        if (lower in listOf("go to sleep", "sleep mode", "stop listening", "bye", "goodbye", "dismiss")) {
-            exitConversationModeSilently()
-            return
-        }
-
-        controller.handleWakeServiceCommand(clean, fromActiveConversation = true)
     }
 
-    private fun enterConversationMode() {
-        val wasAlreadyActive = isConversationMode
-        isConversationMode = true
-        syncBridgeState()
-        if (!wasAlreadyActive) {
-            showEdgeGlowForOneSecond()
+    @SuppressLint("MissingPermission")
+    private fun waitForSpeechBurstWithAudioRecord(): ByteArray? {
+        val sampleRate = SAMPLE_RATE_HZ
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(FRAME_BYTES * 4)
+
+        val recorder = createBestAudioRecord(sampleRate, minBuf * 2) ?: return null
+        val shortFrame = ShortArray(FRAME_SHORTS)
+        val byteFrame = ByteArray(FRAME_BYTES)
+        val preRollFrames = ArrayDeque<ByteArray>(PRE_ROLL_FRAME_COUNT + 2)
+        val activeCapture = ByteArrayOutputStream(FRAME_BYTES * 45)
+
+        var noiseFloorRms = 240.0
+        var speechRunFrames = 0
+        var silenceRunFrames = 0
+        var inSpeechBurst = false
+
+        try {
+            recorder.startRecording()
+            if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                return null
+            }
+
+            while (!isStopped &&
+                isPassiveMode &&
+                !JarvisSystemBridge.ttsSpeaking.value &&
+                !JarvisSystemBridge.manualListeningActive.value
+            ) {
+                val readCount = recorder.read(shortFrame, 0, shortFrame.size)
+                if (readCount <= 0) {
+                    if (readCount == AudioRecord.ERROR_INVALID_OPERATION || readCount == AudioRecord.ERROR_DEAD_OBJECT) {
+                        break
+                    }
+                    continue
+                }
+
+                // Compute RMS energy
+                var sumSq = 0.0
+                for (i in 0 until readCount) {
+                    val s = shortFrame[i].toDouble()
+                    sumSq += s * s
+                }
+                val rms = sqrt(sumSq / readCount)
+
+                // Convert shorts to little-endian PCM16 bytes
+                ByteBuffer.wrap(byteFrame, 0, readCount * 2)
+                    .order(ByteOrder.LITTLE_ENDIAN)
+                    .asShortBuffer()
+                    .put(shortFrame, 0, readCount)
+                val frameCopy = byteFrame.copyOf(readCount * 2)
+
+                val threshold = maxOf(noiseFloorRms * 2.9, MIN_SPEECH_RMS)
+
+                if (!inSpeechBurst) {
+                    if (preRollFrames.size >= PRE_ROLL_FRAME_COUNT) {
+                        preRollFrames.removeFirst()
+                    }
+                    preRollFrames.addLast(frameCopy)
+
+                    if (rms > threshold) {
+                        speechRunFrames++
+                        if (speechRunFrames >= SPEECH_ONSET_CONSECUTIVE_FRAMES) {
+                            inSpeechBurst = true
+                            silenceRunFrames = 0
+                            preRollFrames.forEach { activeCapture.write(it) }
+                        }
+                    } else {
+                        speechRunFrames = 0
+                        noiseFloorRms = (noiseFloorRms * 0.96 + rms * 0.04).coerceIn(110.0, 1300.0)
+                    }
+                } else {
+                    activeCapture.write(frameCopy)
+                    if (rms > threshold * 0.72) {
+                        silenceRunFrames = 0
+                    } else {
+                        silenceRunFrames++
+                    }
+
+                    val totalCaptureFrames = activeCapture.size() / FRAME_BYTES
+                    val maxFrames = PRE_ROLL_FRAME_COUNT + MAX_POST_ONSET_FRAMES
+                    if (silenceRunFrames >= END_OF_BURST_SILENCE_FRAMES || totalCaptureFrames >= maxFrames) {
+                        return activeCapture.toByteArray()
+                    }
+                }
+            }
+        } catch (err: Exception) {
+            Log.w(WAKE_TAG, "Silent AudioRecord VAD stopped: ${err.message}")
+        } finally {
+            runCatching {
+                if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    recorder.stop()
+                }
+            }
+            runCatching { recorder.release() }
         }
-        resetConversationSilenceTimer()
+        return null
     }
 
-    private fun resetConversationSilenceTimer() {
-        mainHandler.removeCallbacks(conversationTimeoutRunnable)
-        mainHandler.postDelayed(conversationTimeoutRunnable, CONVERSATION_TIMEOUT_MS)
-    }
-
-    private fun exitConversationModeSilently() {
-        mainHandler.removeCallbacks(conversationTimeoutRunnable)
-        if (!isConversationMode && edgeGlowView == null) return
-        isConversationMode = false
-        syncBridgeState()
-        hideEdgeGlowWithFade()
+    @SuppressLint("MissingPermission")
+    private fun createBestAudioRecord(sampleRate: Int, bufferBytes: Int): AudioRecord? {
+        val sources = listOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC
+        )
+        for (source in sources) {
+            val candidate = runCatching {
+                AudioRecord(
+                    source,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferBytes
+                )
+            }.getOrNull()
+            if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
+                return candidate
+            }
+            runCatching { candidate?.release() }
+        }
+        return null
     }
 
     /**
-     * Shows the Gold/Blue Edge Glow for EXACTLY 1 second on wake word detection,
-     * then smoothly fades alpha to 0 and removes the overlay so touches are never blocked
-     * while silent 2-minute conversation listening continues in the background.
+     * Checks the wake phrase ONCE without any continuous loop.
+     * On API 33+, first tries feeding the pre-roll PCM via EXTRA_AUDIO_SOURCE so the user
+     * doesn't have to repeat the wake word; falls back once to a brief muted mic check if needed.
      */
-    private fun showEdgeGlowForOneSecond() {
+    private suspend fun verifyWakeWordOnce(capturedPcm: ByteArray): String? {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) return null
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && capturedPcm.size >= 3200) {
+            val pipedResult = recognizeFromPcmPipeOnce(capturedPcm)
+            if (!pipedResult.backendFailed) {
+                return pipedResult.transcript
+            }
+        }
+
+        // Single brief silent recognizer check if EXTRA_AUDIO_SOURCE isn't supported on this OEM
+        return recognizeLiveBrieflyOnce()
+    }
+
+    private data class WakeVerifyOutcome(
+        val transcript: String?,
+        val backendFailed: Boolean
+    )
+
+    private suspend fun recognizeFromPcmPipeOnce(pcmBytes: ByteArray): WakeVerifyOutcome {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return WakeVerifyOutcome(null, backendFailed = true)
+        }
+        val pipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull()
+            ?: return WakeVerifyOutcome(null, backendFailed = true)
+        val readFd = pipe[0]
+        val writeFd = pipe[1]
+
+        serviceScope.launch(Dispatchers.IO) {
+            runCatching {
+                ParcelFileDescriptor.AutoCloseOutputStream(writeFd).use { out ->
+                    out.write(pcmBytes)
+                    out.flush()
+                }
+            }
+        }
+
+        return try {
+            withTimeoutOrNull(2_400L) {
+                suspendCancellableCoroutine { cont ->
+                    teardownVerifierRecognizer()
+                    val recognizer = SpeechRecognizer.createSpeechRecognizer(applicationContext)
+                    activeVerifierRecognizer = recognizer
+
+                    fun finish(outcome: WakeVerifyOutcome) {
+                        teardownVerifierRecognizer()
+                        if (cont.isActive) cont.resume(outcome)
+                    }
+
+                    recognizer.setRecognitionListener(object : RecognitionListener {
+                        override fun onReadyForSpeech(params: Bundle?) {}
+                        override fun onBeginningOfSpeech() {}
+                        override fun onRmsChanged(rmsdB: Float) {}
+                        override fun onBufferReceived(buffer: ByteArray?) {}
+                        override fun onEndOfSpeech() {}
+                        override fun onEvent(eventType: Int, params: Bundle?) {}
+
+                        override fun onPartialResults(partialResults: Bundle?) {
+                            val partial = partialResults
+                                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                ?.firstOrNull()
+                                ?.trim()
+                                .orEmpty()
+                            if (partial.isNotBlank() &&
+                                JarvisCommandProcessor.containsWakeWord(partial, currentWakeWord)
+                            ) {
+                                finish(WakeVerifyOutcome(partial, backendFailed = false))
+                            }
+                        }
+
+                        override fun onResults(results: Bundle?) {
+                            val text = results
+                                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                ?.firstOrNull()
+                                ?.trim()
+                            finish(WakeVerifyOutcome(text, backendFailed = false))
+                        }
+
+                        override fun onError(error: Int) {
+                            val unsupported = error == SpeechRecognizer.ERROR_AUDIO ||
+                                error == SpeechRecognizer.ERROR_CLIENT ||
+                                error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
+                                error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                            finish(WakeVerifyOutcome(null, backendFailed = unsupported))
+                        }
+                    })
+
+                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                        putExtra(
+                            RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                            RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                        )
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+                        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readFd)
+                        putExtra(
+                            RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING,
+                            AudioFormat.ENCODING_PCM_16BIT
+                        )
+                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, SAMPLE_RATE_HZ)
+                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                    }
+                    recognizer.startListening(intent)
+                }
+            } ?: WakeVerifyOutcome(null, backendFailed = true)
+        } finally {
+            teardownVerifierRecognizer()
+            runCatching { readFd.close() }
+        }
+    }
+
+    private suspend fun recognizeLiveBrieflyOnce(): String? {
+        if (JarvisSystemBridge.ttsSpeaking.value || JarvisSystemBridge.manualListeningActive.value) {
+            return null
+        }
+        return withTimeoutOrNull(2_600L) {
+            suspendCancellableCoroutine { cont ->
+                teardownVerifierRecognizer()
+                SilentSpeechAudioController.muteBriefly(this@JarvisWakeService, durationMs = 700L)
+                val recognizer = SpeechRecognizer.createSpeechRecognizer(applicationContext)
+                activeVerifierRecognizer = recognizer
+
+                fun finish(text: String?) {
+                    teardownVerifierRecognizer()
+                    if (cont.isActive) cont.resume(text)
+                }
+
+                recognizer.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {}
+                    override fun onBeginningOfSpeech() {}
+                    override fun onRmsChanged(rmsdB: Float) {}
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+                    override fun onEndOfSpeech() {}
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        val partial = partialResults
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()
+                            ?.trim()
+                            .orEmpty()
+                        if (partial.isNotBlank() &&
+                            JarvisCommandProcessor.containsWakeWord(partial, currentWakeWord)
+                        ) {
+                            finish(partial)
+                        }
+                    }
+
+                    override fun onResults(results: Bundle?) {
+                        val text = results
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()
+                            ?.trim()
+                        finish(text)
+                    }
+
+                    override fun onError(error: Int) {
+                        finish(null)
+                    }
+                })
+
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(
+                        RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                    )
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1_500L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_100L)
+                    putExtra(
+                        RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                        900L
+                    )
+                }
+                runCatching {
+                    recognizer.startListening(intent)
+                }.onFailure {
+                    finish(null)
+                }
+            }
+        }.also {
+            teardownVerifierRecognizer()
+        }
+    }
+
+    private fun teardownVerifierRecognizer() {
+        runCatching {
+            activeVerifierRecognizer?.cancel()
+            activeVerifierRecognizer?.destroy()
+        }
+        activeVerifierRecognizer = null
+    }
+
+    private fun showEdgeGlowForDuration(durationMs: Long) {
         if (!Settings.canDrawOverlays(this)) return
         mainHandler.removeCallbacks(edgeGlowHideRunnable)
 
         val existing = edgeGlowView
         if (existing != null) {
             existing.showGlow()
-            mainHandler.postDelayed(edgeGlowHideRunnable, EDGE_GLOW_DURATION_MS)
+            mainHandler.postDelayed(edgeGlowHideRunnable, durationMs)
             return
         }
 
@@ -453,7 +727,7 @@ class JarvisWakeService : Service() {
             windowManager.addView(view, params)
             edgeGlowView = view
             view.showGlow()
-            mainHandler.postDelayed(edgeGlowHideRunnable, EDGE_GLOW_DURATION_MS)
+            mainHandler.postDelayed(edgeGlowHideRunnable, durationMs)
         }
     }
 
@@ -477,20 +751,12 @@ class JarvisWakeService : Service() {
         }
     }
 
-    private fun teardownRecognizer() {
-        mainHandler.removeCallbacksAndMessages(null)
-        isRecognizerActive = false
-        runCatching {
-            speechRecognizer?.cancel()
-            speechRecognizer?.destroy()
-        }
-        speechRecognizer = null
-    }
-
     override fun onDestroy() {
         isStopped = true
         isPassiveMode = false
-        teardownRecognizer()
+        mainHandler.removeCallbacksAndMessages(null)
+        stopSilentMicMonitor()
+        teardownVerifierRecognizer()
         SilentSpeechAudioController.ensureUnmutedNow(this)
         edgeGlowView?.let { view ->
             runCatching { windowManager.removeView(view) }
@@ -505,16 +771,76 @@ class JarvisWakeService : Service() {
         super.onDestroy()
     }
 
-    private fun startForegroundCompat() {
+    private enum class FgsStartResult {
+        MICROPHONE_ACTIVE,
+        SPECIAL_USE_ONLY,
+        FAILED
+    }
+
+    /**
+     * Promotes/starts the foreground service safely across Android 11-16 (targetSDK 36).
+     */
+    private fun startForegroundCompat(preferMicrophone: Boolean): FgsStartResult {
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMicPermission()) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            )
-        } else {
+        val canTryMic = preferMicrophone && hasMicPermission()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            if (canTryMic) {
+                val micOk = runCatching {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    )
+                    true
+                }.onFailure { err ->
+                    Log.w(WAKE_TAG, "Microphone FGS not eligible in current state: ${err.message}")
+                }.getOrDefault(false)
+                if (micOk) return FgsStartResult.MICROPHONE_ACTIVE
+            }
+            // Fallback to specialUse (no RECORD_AUDIO while-in-use restriction)
+            val specialOk = runCatching {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+                true
+            }.onFailure { err ->
+                Log.w(WAKE_TAG, "SpecialUse FGS unavailable: ${err.message}")
+            }.getOrDefault(false)
+            return if (specialOk) FgsStartResult.SPECIAL_USE_ONLY else FgsStartResult.FAILED
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (canTryMic) {
+                val micOk = runCatching {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    )
+                    true
+                }.onFailure { err ->
+                    Log.w(WAKE_TAG, "Microphone FGS failed on API 30-33: ${err.message}")
+                }.getOrDefault(false)
+                if (micOk) return FgsStartResult.MICROPHONE_ACTIVE
+            }
+            val legacyOk = runCatching {
+                startForeground(NOTIFICATION_ID, notification)
+                true
+            }.getOrDefault(false)
+            return if (legacyOk) FgsStartResult.SPECIAL_USE_ONLY else FgsStartResult.FAILED
+        }
+
+        val preROk = runCatching {
             startForeground(NOTIFICATION_ID, notification)
+            true
+        }.getOrDefault(false)
+        return when {
+            !preROk -> FgsStartResult.FAILED
+            canTryMic -> FgsStartResult.MICROPHONE_ACTIVE
+            else -> FgsStartResult.SPECIAL_USE_ONLY
         }
     }
 
@@ -554,13 +880,13 @@ class JarvisWakeService : Service() {
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val title = if (isPassiveMode) "Mars Jarvis Always-On" else "Mars Jarvis Ready"
+        val title = if (isPassiveMode) "Mars Jarvis Silent Trigger" else "Mars Jarvis Manual Mode"
         val text = if (isPassiveMode) {
-            "Silently listening for '$displayWake'..."
+            "Silently waiting for '$displayWake' (no beeps)..."
         } else {
             "Manual Mode — Tap Orb or Mic to wake"
         }
-        val actionLabel = if (isPassiveMode) "Manual Mode" else "Passive Listen"
+        val actionLabel = if (isPassiveMode) "Manual Mode" else "Enable Trigger"
 
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
@@ -581,11 +907,21 @@ class JarvisWakeService : Service() {
     companion object {
         private const val CHANNEL_ID = "mars_jarvis_wake"
         private const val NOTIFICATION_ID = 4110
-        private const val CONVERSATION_TIMEOUT_MS = 120_000L
-        private const val EDGE_GLOW_DURATION_MS = 1_000L
+        private const val EDGE_GLOW_DURATION_MS = 1_150L
+
+        private const val SAMPLE_RATE_HZ = 16_000
+        private const val FRAME_SHORTS = 640 // 40ms @ 16kHz
+        private const val FRAME_BYTES = FRAME_SHORTS * 2
+        private const val PRE_ROLL_FRAME_COUNT = 38 // ~1.52s rolling pre-roll
+        private const val MAX_POST_ONSET_FRAMES = 28 // ~1.12s after onset
+        private const val SPEECH_ONSET_CONSECUTIVE_FRAMES = 3
+        private const val END_OF_BURST_SILENCE_FRAMES = 7
+        private const val MIN_SPEECH_RMS = 580.0
+        private const val NON_WAKE_COOLDOWN_MS = 1_800L
 
         const val ACTION_START_OR_UPDATE = "com.example.action.START_WAKE_SERVICE"
         const val ACTION_SET_PASSIVE_MODE = "com.example.action.SET_PASSIVE_MODE"
+        const val ACTION_PULSE_EDGE_GLOW = "com.example.action.PULSE_EDGE_GLOW"
         const val ACTION_STOP = "com.example.action.STOP_WAKE_SERVICE"
         const val EXTRA_WAKE_WORD = "extra_wake_word"
         const val EXTRA_PASSIVE_ENABLED = "extra_passive_enabled"

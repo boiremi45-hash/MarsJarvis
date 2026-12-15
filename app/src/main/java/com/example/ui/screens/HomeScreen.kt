@@ -127,6 +127,7 @@ fun HomeScreen(
     onPickSuggestedReply: (SuggestedReplyOption) -> Unit,
     onUserWillTypeReply: () -> Unit,
     onDismissMessageAlert: () -> Unit,
+    onOpenLearnedSkills: () -> Unit = {},
     onOpenDrawer: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -287,7 +288,7 @@ fun HomeScreen(
                             )
                             Text(
                                 text = when {
-                                    uiState.isConversationModeActive -> "Active 2m"
+                                    uiState.isConversationModeActive -> "Follow-up 15s"
                                     uiState.isPassiveListeningActive -> "Listening"
                                     else -> "Manual"
                                 },
@@ -631,6 +632,31 @@ fun HomeScreen(
                             border = BorderStroke(1.dp, HudBorderMuted)
                         )
                     }
+                    AssistChip(
+                        onClick = onOpenLearnedSkills,
+                        label = {
+                            Text(
+                                text = "Teach command by screen recording (${memory.learnedCommands.size})",
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Filled.AddTask,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        colors = AssistChipDefaults.assistChipColors(
+                            containerColor = GoldContainer,
+                            labelColor = GoldPrimary,
+                            leadingIconContentColor = GoldPrimary
+                        ),
+                        border = BorderStroke(1.dp, GoldPrimary.copy(alpha = 0.65f)),
+                        modifier = Modifier.testTag("home_teach_video_skill_chip")
+                    )
                 }
             }
         }

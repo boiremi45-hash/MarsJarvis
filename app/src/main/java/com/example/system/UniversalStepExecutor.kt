@@ -5,6 +5,7 @@ import com.example.ai.ScreenSuggestionOption
 import com.example.ai.UniversalPlanStep
 import com.example.ai.UniversalVerb
 import com.example.ai.VisionLocator
+import com.example.voice.PhoneDialHelper
 import kotlinx.coroutines.delay
 
 data class HybridStepExecutionResult(
@@ -14,23 +15,29 @@ data class HybridStepExecutionResult(
     val createdNoteText: String? = null,
     val createdTaskTitle: String? = null,
     val recoveryPrompt: String? = null,
-    val suggestions: List<ScreenSuggestionOption> = emptyList()
+    val suggestions: List<ScreenSuggestionOption> = emptyList(),
+    val capturedScreenSummary: String = ""
 )
 
 class UniversalStepExecutor(
-    context: Context,
+    private val context: Context,
     private val deviceExecutor: DeviceControlExecutor,
     private val visionLocator: VisionLocator
 ) {
 
-    suspend fun executeStep(step: UniversalPlanStep): HybridStepExecutionResult {
+    suspend fun executeStep(
+        step: UniversalPlanStep,
+        workingTrace: List<String> = emptyList()
+    ): HybridStepExecutionResult {
         val accService = JarvisSystemBridge.getAccessibilityService()
         val target = step.target.trim()
         val value = step.value.trim()
+        val traceSummary = workingTrace.joinToString("\n")
 
-        return when (step.verb) {
+        val outcome = when (step.verb) {
             UniversalVerb.OPEN -> {
                 val lowerTarget = target.lowercase()
+                val ordinal = PhoneDialHelper.parseOrdinalPosition(target)
                 when {
                     lowerTarget == "camera" -> {
                         val out = deviceExecutor.openCamera(false)
@@ -40,14 +47,31 @@ class UniversalStepExecutor(
                         val out = deviceExecutor.openSystemSettings(lowerTarget)
                         HybridStepExecutionResult(out.success, out.message, "SETTINGS_PANEL")
                     }
+                    ordinal != null -> {
+                        executePositionalTap(
+                            ordinal = ordinal,
+                            targetDescription = target,
+                            actionVerb = "OPEN",
+                            accService = accService,
+                            traceSummary = traceSummary
+                        )
+                    }
                     else -> {
                         val appOutcome = deviceExecutor.openAppByName(target)
                         if (appOutcome.success) {
-                            delay(900L)
-                            HybridStepExecutionResult(true, appOutcome.message, "APP_LAUNCHER")
+                            val settled = waitForAppLaunchReady(target, accService)
+                            HybridStepExecutionResult(
+                                success = true,
+                                message = if (settled) {
+                                    "${appOutcome.message} App loaded and ready."
+                                } else {
+                                    appOutcome.message
+                                },
+                                methodUsed = "APP_LAUNCHER"
+                            )
                         } else {
-                            // Might be an in-app item/video/result ("open it", "open first video")
-                            executeHybridTap(target, "OPEN", accService)
+                            // Might be an in-app item/video/result ("open it", "open Davido channel")
+                            executeHybridTap(target, "OPEN", accService, traceSummary)
                         }
                     }
                 }
@@ -139,10 +163,10 @@ class UniversalStepExecutor(
                     else -> "down"
                 }
                 if (accService != null && accService.swipeDirection(dir)) {
-                    delay(500L)
+                    delay(550L)
                     HybridStepExecutionResult(true, "Scrolled $dir.", "ACCESSIBILITY_GESTURE")
                 } else if (accService != null && accService.scrollScreen(dir == "down" || dir == "right")) {
-                    delay(500L)
+                    delay(550L)
                     HybridStepExecutionResult(true, "Scrolled $dir.", "ACCESSIBILITY_NODE")
                 } else {
                     HybridStepExecutionResult(
@@ -172,7 +196,7 @@ class UniversalStepExecutor(
                             HybridStepExecutionResult(out.success, "${out.message} You can tap the switch to turn it $mode.", "SETTINGS_PANEL")
                         }
                     }
-                    else -> executeHybridTap(target.ifBlank { mode }, step.verb.name, accService)
+                    else -> executeHybridTap(target.ifBlank { mode }, step.verb.name, accService, traceSummary)
                 }
             }
 
@@ -192,7 +216,7 @@ class UniversalStepExecutor(
                     val out = deviceExecutor.openSystemSettings("display")
                     HybridStepExecutionResult(out.success, out.message, "SETTINGS_PANEL")
                 } else {
-                    executeHybridTap(target, step.verb.name, accService)
+                    executeHybridTap(target, step.verb.name, accService, traceSummary)
                 }
             }
 
@@ -206,16 +230,29 @@ class UniversalStepExecutor(
                     val out = deviceExecutor.controlMedia(cmd)
                     HybridStepExecutionResult(out.success, out.message, "MEDIA_KEY")
                 } else {
-                    executeHybridTap(target, step.verb.name, accService)
+                    executeHybridTap(target, step.verb.name, accService, traceSummary)
                 }
             }
 
             UniversalVerb.PLAY -> {
-                if (target.isBlank() || target.equals("music", true) || target.equals("media", true)) {
-                    val out = deviceExecutor.controlMedia("play")
-                    HybridStepExecutionResult(out.success, out.message, "MEDIA_KEY")
-                } else {
-                    executeHybridTap(target, "PLAY", accService)
+                val ordinal = PhoneDialHelper.parseOrdinalPosition(target)
+                when {
+                    target.isBlank() || target.equals("music", true) || target.equals("media", true) -> {
+                        val out = deviceExecutor.controlMedia("play")
+                        HybridStepExecutionResult(out.success, out.message, "MEDIA_KEY")
+                    }
+                    ordinal != null -> {
+                        executePositionalTap(
+                            ordinal = ordinal,
+                            targetDescription = target,
+                            actionVerb = "PLAY",
+                            accService = accService,
+                            traceSummary = traceSummary
+                        )
+                    }
+                    else -> {
+                        executeHybridTap(target, "PLAY", accService, traceSummary)
+                    }
                 }
             }
 
@@ -223,34 +260,9 @@ class UniversalStepExecutor(
                 val query = value.ifBlank { target }
                 if (accService == null) {
                     val out = deviceExecutor.webSearch(query)
-                    return HybridStepExecutionResult(out.success, out.message, "WEB_SEARCH_INTENT")
-                }
-                val focused = accService.clickNodeByTarget("Search")
-                if (!focused) {
-                    val visionHit = visionLocator.findElementOnScreen("Search icon or search bar", "SEARCH")
-                    if (visionHit.found) {
-                        accService.tapAtCoordinates(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
-                    }
-                }
-                delay(550L)
-                val typed = accService.typeIntoField(query, "search")
-                if (typed) {
-                    delay(400L)
-                    accService.clickNodeByTarget("Search")
-                    HybridStepExecutionResult(true, "Searched for \"$query\".", "HYBRID_SEARCH")
+                    HybridStepExecutionResult(out.success, out.message, "WEB_SEARCH_INTENT")
                 } else {
-                    val options = visionLocator.extractScreenOptions(5)
-                    HybridStepExecutionResult(
-                        success = false,
-                        message = "Could not locate an editable search field.",
-                        methodUsed = "NONE",
-                        recoveryPrompt = if (options.isNotEmpty()) {
-                            "I could not find the search bar for \"$query\". I can see ${options.size} options on screen. Which one did you mean?"
-                        } else {
-                            "I could not find the search bar for \"$query\". Would you like me to try again or skip?"
-                        },
-                        suggestions = options
-                    )
+                    executeInAppSearchAndAwaitLoad(query, accService, traceSummary)
                 }
             }
 
@@ -259,10 +271,10 @@ class UniversalStepExecutor(
                 if (accService != null) {
                     if (target.isNotBlank() && value.isNotBlank()) {
                         if (!accService.clickNodeByTarget(target)) {
-                            val visionHit = visionLocator.findElementOnScreen(target, "TYPE")
+                            val visionHit = visionLocator.findElementOnScreen(target, "TYPE", traceSummary)
                             if (visionHit.found) {
                                 accService.tapAtCoordinates(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
-                                delay(300L)
+                                delay(350L)
                             }
                         }
                     }
@@ -292,9 +304,9 @@ class UniversalStepExecutor(
             UniversalVerb.SEND -> {
                 if (value.isNotBlank() && accService != null) {
                     accService.typeIntoField(value, "message")
-                    delay(300L)
+                    delay(350L)
                 }
-                val tapped = executeHybridTap(target.ifBlank { "Send" }, "SEND", accService)
+                val tapped = executeHybridTap(target.ifBlank { "Send" }, "SEND", accService, traceSummary)
                 if (tapped.success) {
                     tapped
                 } else if (target.isNotBlank() && value.isNotBlank()) {
@@ -306,8 +318,13 @@ class UniversalStepExecutor(
             }
 
             UniversalVerb.CALL -> {
-                val out = deviceExecutor.dialPhoneNumber(target)
-                HybridStepExecutionResult(out.success, out.message, "DIAL_INTENT")
+                val out = deviceExecutor.callOrDialTarget(target, preferDirectCall = true)
+                HybridStepExecutionResult(
+                    success = out.success,
+                    message = out.message,
+                    methodUsed = "CALL_CONTACT_OR_DIAL",
+                    recoveryPrompt = if (!out.success) out.message else null
+                )
             }
 
             UniversalVerb.MESSAGE -> {
@@ -380,7 +397,7 @@ class UniversalStepExecutor(
                     }
                 } else {
                     val semanticTarget = target.ifBlank { "Delete" }
-                    val tapResult = executeHybridTap(semanticTarget, "DELETE", accService)
+                    val tapResult = executeHybridTap(semanticTarget, "DELETE", accService, traceSummary)
                     if (tapResult.success && accService != null) {
                         delay(550L)
                         val postTapLines = accService.collectVisibleTextTree(16)
@@ -405,6 +422,7 @@ class UniversalStepExecutor(
             UniversalVerb.GO_TO, UniversalVerb.TAP, UniversalVerb.CLICK, UniversalVerb.PRESS,
             UniversalVerb.LIKE, UniversalVerb.FOLLOW, UniversalVerb.POST, UniversalVerb.COMMENT,
             UniversalVerb.SHARE, UniversalVerb.SAVE, UniversalVerb.PAY -> {
+                val ordinal = PhoneDialHelper.parseOrdinalPosition(target)
                 val semanticTarget = when {
                     target.isNotBlank() -> target
                     else -> step.verb.name.lowercase().replace('_', ' ')
@@ -415,9 +433,239 @@ class UniversalStepExecutor(
                     accService.typeIntoField(value, null)
                     delay(250L)
                 }
-                executeHybridTap(semanticTarget, step.verb.name, accService)
+                if (ordinal != null && step.verb in setOf(UniversalVerb.TAP, UniversalVerb.CLICK, UniversalVerb.PRESS, UniversalVerb.GO_TO)) {
+                    executePositionalTap(ordinal, semanticTarget, step.verb.name, accService, traceSummary)
+                } else {
+                    executeHybridTap(semanticTarget, step.verb.name, accService, traceSummary)
+                }
             }
         }
+
+        val snapshotLines = accService?.collectVisibleTextTree(20).orEmpty()
+        val capturedSummary = snapshotLines.take(5).joinToString(" | ")
+        return outcome.copy(capturedScreenSummary = capturedSummary)
+    }
+
+    /**
+     * Waits up to 4.2s for a newly launched app to come into foreground and finish initial UI loading.
+     */
+    private suspend fun waitForAppLaunchReady(
+        appName: String,
+        accService: JarvisAccessibilityService?
+    ): Boolean {
+        if (accService == null) {
+            delay(1_100L)
+            return false
+        }
+        val expectedLower = appName.lowercase().trim()
+        val start = System.currentTimeMillis()
+        while (System.currentTimeMillis() - start < 4_200L) {
+            val activePkg = JarvisSystemBridge.activeScreenPackage.value.lowercase()
+            val lines = accService.collectVisibleTextTree(12)
+            val leftJarvis = activePkg.isNotBlank() && activePkg != context.packageName
+            val isLoading = accService.hasLoadingIndicator()
+            val pkgMatches = activePkg.contains(expectedLower.replace(" ", ""))
+            if ((leftJarvis || pkgMatches) && lines.size >= 3 && !isLoading) {
+                delay(350L)
+                return true
+            }
+            delay(350L)
+        }
+        return false
+    }
+
+    /**
+     * Searches inside the active app, actually submits via IME Enter / Search / Autocomplete,
+     * and waits until loading indicators clear and search results appear.
+     */
+    private suspend fun executeInAppSearchAndAwaitLoad(
+        query: String,
+        accService: JarvisAccessibilityService,
+        traceSummary: String
+    ): HybridStepExecutionResult {
+        waitForContentReady(accService, timeoutMs = 2_000L)
+
+        // Focus search bar or tap search icon if no editable field is currently open
+        var typed = accService.typeIntoField(query, "search")
+        if (!typed) {
+            val focusedByNode = accService.clickNodeByTarget("Search") ||
+                accService.clickNodeByTarget("Find")
+            if (!focusedByNode) {
+                val visionHit = visionLocator.findElementOnScreen(
+                    "Search icon, magnifying glass, or search bar",
+                    "SEARCH",
+                    traceSummary
+                )
+                if (visionHit.found) {
+                    accService.tapAtCoordinates(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
+                }
+            }
+
+            // Wait up to 2.2s for editable search field to appear
+            val waitStart = System.currentTimeMillis()
+            while (System.currentTimeMillis() - waitStart < 2_200L) {
+                delay(280L)
+                typed = accService.typeIntoField(query, "search") ||
+                    accService.typeIntoFocusedField(query)
+                if (typed) break
+            }
+        }
+
+        if (!typed) {
+            val options = visionLocator.extractScreenOptions(5)
+            return HybridStepExecutionResult(
+                success = false,
+                message = "Could not locate an editable search field for \"$query\".",
+                methodUsed = "NONE",
+                recoveryPrompt = if (options.isNotEmpty()) {
+                    "I could not find the search bar for \"$query\". I can see ${options.size} options on screen. Which one did you mean?"
+                } else {
+                    "I could not find the search bar for \"$query\". Would you like me to try again or skip?"
+                },
+                suggestions = options
+            )
+        }
+
+        delay(300L)
+        val submitted = accService.submitImeOrSearchAction()
+        if (!submitted) {
+            accService.clickFirstSearchSuggestion(query)
+        }
+
+        // Wait until results finish loading (handles slow network/video buffering)
+        val loadedCount = waitForSearchResultsLoaded(query, accService)
+        visionLocator.captureCurrentScreen()
+        return HybridStepExecutionResult(
+            success = true,
+            message = if (loadedCount > 0) {
+                "Searched for \"$query\" and loaded $loadedCount results."
+            } else {
+                "Searched for \"$query\"."
+            },
+            methodUsed = "HYBRID_SEARCH_LOADED"
+        )
+    }
+
+    private suspend fun waitForSearchResultsLoaded(
+        query: String,
+        accService: JarvisAccessibilityService
+    ): Int {
+        val start = System.currentTimeMillis()
+        var tappedSuggestionFallback = false
+        while (System.currentTimeMillis() - start < 4_600L) {
+            delay(400L)
+            val loading = accService.hasLoadingIndicator()
+            val items = accService.collectOrderedContentItems(8)
+            if (!loading && items.size >= 2) {
+                delay(250L)
+                return items.size
+            }
+            // If after 1.6s no results appeared (likely still sitting on search suggestion dropdown), tap first suggestion
+            if (!tappedSuggestionFallback && System.currentTimeMillis() - start > 1_600L && items.isEmpty()) {
+                tappedSuggestionFallback = true
+                accService.clickFirstSearchSuggestion(query)
+            }
+        }
+        return accService.collectOrderedContentItems(8).size
+    }
+
+    private suspend fun waitForContentReady(
+        accService: JarvisAccessibilityService,
+        timeoutMs: Long = 4_200L
+    ) {
+        val start = System.currentTimeMillis()
+        while (System.currentTimeMillis() - start < timeoutMs) {
+            val loading = accService.hasLoadingIndicator()
+            val items = accService.collectOrderedContentItems(6)
+            if (!loading && items.isNotEmpty()) {
+                return
+            }
+            delay(380L)
+        }
+    }
+
+    /**
+     * Resolves positional selection such as "first video", "play the second video", "3rd result":
+     * waits while results/video list are loading, inspects ordered Accessibility cards,
+     * and falls back cleanly to Gemini/OpenRouter Vision with full working memory trace.
+     */
+    private suspend fun executePositionalTap(
+        ordinal: Int,
+        targetDescription: String,
+        actionVerb: String,
+        accService: JarvisAccessibilityService?,
+        traceSummary: String
+    ): HybridStepExecutionResult {
+        if (accService == null) {
+            return HybridStepExecutionResult(
+                success = false,
+                message = "Accessibility Bridge is not enabled to select \"$targetDescription\".",
+                methodUsed = "NONE",
+                recoveryPrompt = "Accessibility is not enabled to tap \"$targetDescription\". Enable it in Settings or skip?"
+            )
+        }
+
+        // Wait up to 4.5s if the screen is still loading results or thumbnails
+        waitForContentReady(accService, timeoutMs = 4_500L)
+
+        // If user asked for a position > visible items, scroll down once to reveal more items
+        var orderedItems = accService.collectOrderedContentItems(maxItems = 10)
+        if (orderedItems.size < ordinal) {
+            accService.swipeDirection("down")
+            delay(750L)
+            waitForContentReady(accService, timeoutMs = 2_000L)
+            orderedItems = accService.collectOrderedContentItems(maxItems = 10)
+        }
+
+        val pickedNode = orderedItems.getOrNull(ordinal - 1)
+        if (pickedNode != null) {
+            val tapped = accService.tapAtCoordinates(
+                pickedNode.centerX.toFloat(),
+                pickedNode.centerY.toFloat()
+            ) || accService.clickNodeByTarget(pickedNode.label)
+            if (tapped) {
+                delay(750L)
+                visionLocator.captureCurrentScreen()
+                return HybridStepExecutionResult(
+                    success = true,
+                    message = "Selected item #$ordinal: \"${pickedNode.label}\".",
+                    methodUsed = "POSITIONAL_ACCESSIBILITY_CARD"
+                )
+            }
+        }
+
+        // Vision fallback with full working memory context & explicit ordinal instructions
+        val activePkg = JarvisSystemBridge.activeScreenPackage.value
+        val visionHit = visionLocator.findPositionalElementOnScreen(
+            ordinal = ordinal,
+            itemDescription = targetDescription,
+            activePackage = activePkg,
+            executionTrace = traceSummary
+        )
+        if (visionHit.found) {
+            val tapped = accService.tapAtCoordinates(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
+            if (tapped) {
+                delay(750L)
+                return HybridStepExecutionResult(
+                    success = true,
+                    message = "Vision selected #$ordinal (${visionHit.labelSeen}) at (${visionHit.xPx}, ${visionHit.yPx}).",
+                    methodUsed = "POSITIONAL_VISION_TAP"
+                )
+            }
+        }
+
+        val options = visionLocator.extractScreenOptions(5)
+        return HybridStepExecutionResult(
+            success = false,
+            message = "Could not locate $targetDescription on screen yet.",
+            methodUsed = "POSITIONAL_FAILED",
+            recoveryPrompt = if (options.isNotEmpty()) {
+                "The list may still be loading or I could not locate \"$targetDescription\". I can see ${options.size} items on screen. Which one did you mean?"
+            } else {
+                "I could not locate \"$targetDescription\". Would you like me to try again or skip?"
+            },
+            suggestions = options
+        )
     }
 
     private fun isUninstallStep(step: UniversalPlanStep): Boolean {
@@ -425,17 +673,11 @@ class UniversalStepExecutor(
         return combined.contains("uninstall") || step.value.equals("uninstall", ignoreCase = true)
     }
 
-    /**
-     * Exact 4-step Universal Vision + Accessibility Hybrid order + Smart Suggestions if not found:
-     * a) Accessibility Node (text / content-description / resource-id)
-     * b) Vision screenshot -> Gemini Vision x,y coordinates
-     * c) Tap by coordinates
-     * d) If still not found, scroll and retry once, otherwise collect visible options for smart suggestions.
-     */
     private suspend fun executeHybridTap(
         targetDescription: String,
         actionVerb: String,
-        accService: JarvisAccessibilityService?
+        accService: JarvisAccessibilityService?,
+        traceSummary: String
     ): HybridStepExecutionResult {
         if (accService == null) {
             return HybridStepExecutionResult(
@@ -446,15 +688,17 @@ class UniversalStepExecutor(
             )
         }
 
+        waitForContentReady(accService, timeoutMs = 2_000L)
+
         val startMs = System.currentTimeMillis()
-        val firstTry = tryNodeThenVisionTap(targetDescription, actionVerb, accService)
+        val firstTry = tryNodeThenVisionTap(targetDescription, actionVerb, accService, traceSummary)
         if (firstTry != null) return firstTry
 
         // Scroll down once and retry if within 5s window
         if (System.currentTimeMillis() - startMs < 5_000L) {
             accService.swipeDirection("down")
-            delay(650L)
-            val secondTry = tryNodeThenVisionTap(targetDescription, actionVerb, accService)
+            delay(700L)
+            val secondTry = tryNodeThenVisionTap(targetDescription, actionVerb, accService, traceSummary)
             if (secondTry != null) {
                 return secondTry.copy(message = "${secondTry.message} (after scrolling)")
             }
@@ -480,10 +724,11 @@ class UniversalStepExecutor(
     private suspend fun tryNodeThenVisionTap(
         targetDescription: String,
         actionVerb: String,
-        accService: JarvisAccessibilityService
+        accService: JarvisAccessibilityService,
+        traceSummary: String
     ): HybridStepExecutionResult? {
         if (accService.clickNodeByTarget(targetDescription)) {
-            delay(450L)
+            delay(500L)
             return HybridStepExecutionResult(
                 success = true,
                 message = "Tapped \"$targetDescription\" via Accessibility Node.",
@@ -491,14 +736,14 @@ class UniversalStepExecutor(
             )
         }
 
-        val visionHit = visionLocator.findElementOnScreen(targetDescription, actionVerb)
+        val visionHit = visionLocator.findElementOnScreen(targetDescription, actionVerb, traceSummary)
         if (visionHit.found) {
             val tapped = accService.tapAtCoordinates(
                 visionHit.xPx.toFloat(),
                 visionHit.yPx.toFloat()
             )
             if (tapped) {
-                delay(500L)
+                delay(550L)
                 return HybridStepExecutionResult(
                     success = true,
                     message = "Vision tapped ${visionHit.labelSeen} at (${visionHit.xPx}, ${visionHit.yPx}).",

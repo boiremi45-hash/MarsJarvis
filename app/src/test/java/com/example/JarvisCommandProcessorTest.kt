@@ -4,15 +4,20 @@ import com.example.ai.AiManager
 import com.example.ai.UniversalCommandPlanner
 import com.example.ai.UniversalPlanStep
 import com.example.ai.UniversalVerb
+import com.example.ai.VideoCommandLearner
 import com.example.data.model.JarvisMemoryData
+import com.example.data.model.LearnedActionStep
+import com.example.data.model.LearnedCommandSkill
 import com.example.data.model.TaskPriority
 import com.example.data.repository.AiProviderPreference
 import com.example.data.repository.ApiKeyRepository
 import com.example.voice.AppSection
 import com.example.voice.JarvisCommandProcessor
+import com.example.voice.PhoneDialHelper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -274,5 +279,115 @@ class JarvisCommandProcessorTest {
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
             "${com.example.ai.GEMINI_BASE_URL}/${com.example.ai.PRIMARY_REST_MODEL}:generateContent"
         )
+    }
+
+    @Test
+    fun `phone dial helper normalizes spoken star hash codes and ordinals`() {
+        assertEquals("*123#", PhoneDialHelper.normalizeDialTarget("star 1 2 3 hash"))
+        assertEquals("*312*1#", PhoneDialHelper.normalizeDialTarget("star 312 star 1 pound"))
+        assertEquals("*556#", PhoneDialHelper.normalizeDialTarget("*556 hashtag"))
+        assertEquals("08012345678", PhoneDialHelper.normalizeDialTarget("080-1234-5678"))
+        assertTrue(PhoneDialHelper.isDialableNumberOrCode("*123#"))
+        assertTrue(PhoneDialHelper.isDialableNumberOrCode("+2348012345678"))
+        assertFalse(PhoneDialHelper.isDialableNumberOrCode("John"))
+
+        assertEquals(1, PhoneDialHelper.parseOrdinalPosition("first video"))
+        assertEquals(2, PhoneDialHelper.parseOrdinalPosition("play the second video"))
+        assertEquals(3, PhoneDialHelper.parseOrdinalPosition("3rd result"))
+        assertNull(PhoneDialHelper.parseOrdinalPosition("Davido"))
+    }
+
+    @Test
+    fun `call and star dial commands route locally unless targeting messaging apps or multi step`() {
+        val callContact = JarvisCommandProcessor.processCommand(
+            rawCommand = "call John",
+            currentMemory = JarvisMemoryData(),
+            requireWakeWord = false
+        )
+        assertEquals("DEVICE_CALL_OR_DIAL", callContact.intentName)
+        assertEquals("CALL_OR_DIAL", callContact.deviceAction?.type)
+        assertEquals("John", callContact.deviceAction?.arg1)
+
+        val dialUssd = JarvisCommandProcessor.processCommand(
+            rawCommand = "dial star 556 hash",
+            currentMemory = JarvisMemoryData(),
+            requireWakeWord = false
+        )
+        assertEquals("DEVICE_CALL_OR_DIAL", dialUssd.intentName)
+        assertEquals("star 556 hash", dialUssd.deviceAction?.arg1)
+
+        val whatsappCall = JarvisCommandProcessor.processCommand(
+            rawCommand = "call John on WhatsApp",
+            currentMemory = JarvisMemoryData(),
+            requireWakeWord = false
+        )
+        assertEquals("NEEDS_AI_PLANNING", whatsappCall.intentName)
+
+        val youtubeMultiStep = JarvisCommandProcessor.processCommand(
+            rawCommand = "open YouTube, search for Davido then play the second video",
+            currentMemory = JarvisMemoryData(),
+            requireWakeWord = false
+        )
+        assertEquals("NEEDS_AI_PLANNING", youtubeMultiStep.intentName)
+    }
+
+    @Test
+    fun `stop conversation phrases exit follow-up mode without blocking real commands`() {
+        assertTrue(JarvisCommandProcessor.isStopConversationPhrase("Alright"))
+        assertTrue(JarvisCommandProcessor.isStopConversationPhrase("all right thank you"))
+        assertTrue(JarvisCommandProcessor.isStopConversationPhrase("Tony stop listening", "tony"))
+        assertTrue(JarvisCommandProcessor.isStopConversationPhrase("that's all"))
+        assertTrue(JarvisCommandProcessor.isStopConversationPhrase("Goodbye"))
+
+        assertFalse(JarvisCommandProcessor.isStopConversationPhrase("alright open YouTube"))
+        assertFalse(JarvisCommandProcessor.isStopConversationPhrase("subscribe for mobile data"))
+    }
+
+    @Test
+    fun `learned skill matching and video skill JSON parser work cleanly`() {
+        val rawAiJson = """
+            ```json
+            {
+              "summary": "Dials *312# and buys the 1GB daily plan.",
+              "steps": [
+                {"stepNumber": 1, "verb": "CALL", "target": "*312#", "value": "", "description": "Dial *312# USSD menu"},
+                {"stepNumber": 2, "verb": "TYPE", "target": "input", "value": "1", "description": "Enter 1 for Data Plans"},
+                {"stepNumber": 3, "verb": "TAP", "target": "Send", "value": "", "description": "Tap Send"}
+              ]
+            }
+            ```
+        """.trimIndent()
+        val (summary, steps) = VideoCommandLearner.parseLearnedSkillJson(
+            rawText = rawAiJson,
+            fallbackTrigger = "subscribe for mobile data"
+        )
+        assertEquals("Dials *312# and buys the 1GB daily plan.", summary)
+        assertEquals(3, steps.size)
+        assertEquals("CALL", steps[0].verb)
+        assertEquals("*312#", steps[0].target)
+
+        val skills = listOf(
+            LearnedCommandSkill(
+                triggerCommand = "subscribe for mobile data",
+                summary = summary,
+                steps = steps
+            ),
+            LearnedCommandSkill(
+                triggerCommand = "pay electricity bill",
+                summary = "Pays utility bill",
+                steps = listOf(LearnedActionStep(1, "OPEN", "Bank App", "", "Open Bank App"))
+            )
+        )
+
+        val exact = JarvisCommandProcessor.findMatchingLearnedSkill("subscribe for mobile data", skills)
+        assertNotNull(exact)
+        assertEquals("subscribe for mobile data", exact?.triggerCommand)
+
+        val prefixed = JarvisCommandProcessor.findMatchingLearnedSkill("please run subscribe for mobile data", skills)
+        assertNotNull(prefixed)
+        assertEquals("subscribe for mobile data", prefixed?.triggerCommand)
+
+        val unmatched = JarvisCommandProcessor.findMatchingLearnedSkill("what is the weather today", skills)
+        assertNull(unmatched)
     }
 }

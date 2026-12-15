@@ -102,13 +102,18 @@ object DirectGeminiClient {
         systemInstruction: String? = null,
         userText: String,
         imageBitmap: Bitmap? = null,
+        imageBitmaps: List<Bitmap> = emptyList(),
         responseMimeType: String? = null,
         responseSchemaJson: JSONObject? = null,
         maxOutputTokens: Int = 2048
     ): String = withContext(Dispatchers.IO) {
         val parts = JSONArray()
-        if (imageBitmap != null) {
-            val encoded = encodeBitmapJpegBase64(imageBitmap)
+        val allBitmaps = buildList {
+            if (imageBitmap != null) add(imageBitmap)
+            addAll(imageBitmaps)
+        }
+        allBitmaps.forEach { bmp ->
+            val encoded = encodeBitmapJpegBase64(bmp, maxDim = if (allBitmaps.size > 1) 768 else 1280)
             parts.put(
                 JSONObject().put(
                     "inline_data",
@@ -195,8 +200,7 @@ object DirectGeminiClient {
         throw lastError ?: IllegalStateException("Gemini API request failed.")
     }
 
-    private fun encodeBitmapJpegBase64(bitmap: Bitmap): String {
-        val maxDim = 1280
+    private fun encodeBitmapJpegBase64(bitmap: Bitmap, maxDim: Int = 1280): String {
         val scaled = if (bitmap.width > maxDim || bitmap.height > maxDim) {
             val scale = minOf(maxDim.toFloat() / bitmap.width, maxDim.toFloat() / bitmap.height)
             Bitmap.createScaledBitmap(
@@ -209,7 +213,7 @@ object DirectGeminiClient {
             bitmap
         }
         val stream = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 82, stream)
+        scaled.compress(Bitmap.CompressFormat.JPEG, if (maxDim < 1000) 74 else 82, stream)
         if (scaled !== bitmap) {
             scaled.recycle()
         }

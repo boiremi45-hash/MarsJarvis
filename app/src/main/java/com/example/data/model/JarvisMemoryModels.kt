@@ -13,7 +13,8 @@ data class JarvisMemoryData(
     val settings: JarvisSettings = JarvisSettings(),
     val conversations: List<ConversationEntry> = emptyList(),
     val universalHistory: List<UniversalCommandRun> = emptyList(),
-    val contextSteps: List<ContextStepMemory> = emptyList()
+    val contextSteps: List<ContextStepMemory> = emptyList(),
+    val learnedCommands: List<LearnedCommandSkill> = emptyList()
 )
 
 @JsonClass(generateAdapter = true)
@@ -99,4 +100,26 @@ data class UniversalCommandRun(
     val totalSteps: Int = 0,
     val status: String = "COMPLETED",
     val timestamp: Long = System.currentTimeMillis()
+)
+
+@JsonClass(generateAdapter = true)
+data class LearnedActionStep(
+    val stepNumber: Int,
+    val verb: String,
+    val target: String,
+    val value: String = "",
+    val description: String
+)
+
+@JsonClass(generateAdapter = true)
+data class LearnedCommandSkill(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val triggerCommand: String,
+    val summary: String,
+    val steps: List<LearnedActionStep> = emptyList(),
+    val sourceVideoName: String = "",
+    val videoDurationMs: Long = 0L,
+    val framesAnalyzed: Int = 0,
+    val timesExecuted: Int = 0,
+    val createdAt: Long = System.currentTimeMillis()
 )

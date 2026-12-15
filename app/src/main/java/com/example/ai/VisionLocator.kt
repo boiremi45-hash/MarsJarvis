@@ -134,7 +134,8 @@ class VisionLocator(private val context: Context) {
 
     suspend fun findElementOnScreen(
         targetDescription: String,
-        actionVerb: String
+        actionVerb: String,
+        executionTrace: String = ""
     ): VisionTargetResult {
         val bitmap = captureCurrentScreen()
             ?: return VisionTargetResult(
@@ -147,15 +148,69 @@ class VisionLocator(private val context: Context) {
                 errorMessage = "Screen capture is unavailable. Please enable Screen Vision or Accessibility."
             )
 
+        val traceLine = if (executionTrace.isNotBlank()) {
+            "\nRecent Execution Memory:\n$executionTrace"
+        } else {
+            ""
+        }
+
         val promptText = """
             Look at this Android phone screenshot.
-            I need to perform action "$actionVerb" on target: "$targetDescription".
+            I need to perform action "$actionVerb" on target: "$targetDescription".$traceLine
             Locate the center of the matching button, icon, text field, search bar, heart/like icon, profile icon, play button, video thumbnail, or list item.
             Return normalized coordinates xNorm (0..1000) and yNorm (0..1000).
             If the target is not visible on screen, set found = false and xNorm = 0, yNorm = 0.
             Use clear, professional English for labelSeen.
         """.trimIndent()
 
+        return runVisionLocatePrompt(bitmap, promptText, targetDescription)
+    }
+
+    suspend fun findPositionalElementOnScreen(
+        ordinal: Int,
+        itemDescription: String,
+        activePackage: String,
+        executionTrace: String
+    ): VisionTargetResult {
+        val bitmap = captureCurrentScreen()
+            ?: return VisionTargetResult(
+                found = false,
+                xPx = 0,
+                yPx = 0,
+                xNorm = 0,
+                yNorm = 0,
+                labelSeen = "",
+                errorMessage = "Screen capture is unavailable. Please enable Screen Vision or Accessibility."
+            )
+
+        val ordinalLabel = when (ordinal) {
+            1 -> "1st (first)"
+            2 -> "2nd (second)"
+            3 -> "3rd (third)"
+            else -> "${ordinal}th"
+        }
+
+        val promptText = """
+            Look at this Android phone screenshot inside app "${activePackage.ifBlank { "current app" }}".
+            Execution Working Memory:
+            ${executionTrace.ifBlank { "Navigating current screen." }}
+
+            The user requested: "$itemDescription" (specifically the $ordinalLabel real content item in the list/feed).
+            CRITICAL RULES:
+            - Count ONLY real content/video/song/post cards inside the main scrollable area below the top search bar and filter chips (ignore top header icons, filter pills, Sponsored/Ad banners, and bottom navigation bar).
+            - Return the center coordinates xNorm (0..1000) and yNorm (0..1000) of the $ordinalLabel real result item.
+            - Put the item title or clear description in labelSeen.
+            - If the screen is still blank/loading or fewer than $ordinal real items are visible, set found = false.
+        """.trimIndent()
+
+        return runVisionLocatePrompt(bitmap, promptText, itemDescription)
+    }
+
+    private suspend fun runVisionLocatePrompt(
+        bitmap: Bitmap,
+        promptText: String,
+        fallbackLabel: String
+    ): VisionTargetResult {
         val prompt = content {
             image(bitmap)
             text(promptText)
@@ -186,7 +241,7 @@ class VisionLocator(private val context: Context) {
             val found = obj.optBoolean("found", false)
             val xNorm = obj.optInt("xNorm", 0).coerceIn(0, 1000)
             val yNorm = obj.optInt("yNorm", 0).coerceIn(0, 1000)
-            val label = obj.optString("labelSeen", targetDescription)
+            val label = obj.optString("labelSeen", fallbackLabel)
 
             val dm = context.resources.displayMetrics
             val screenW = dm.widthPixels.coerceAtLeast(bitmap.width)

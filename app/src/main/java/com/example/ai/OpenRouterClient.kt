@@ -96,6 +96,7 @@ object OpenRouterClient {
         systemPrompt: String?,
         userMessage: String,
         imageBitmap: Bitmap? = null,
+        imageBitmaps: List<Bitmap> = emptyList(),
         maxTokens: Int = 2048
     ): String = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
@@ -110,15 +111,22 @@ object OpenRouterClient {
             )
         }
 
-        if (imageBitmap != null) {
-            val dataUrl = "data:image/jpeg;base64,${encodeBitmapJpegBase64(imageBitmap)}"
+        val allBitmaps = buildList {
+            if (imageBitmap != null) add(imageBitmap)
+            addAll(imageBitmaps)
+        }
+
+        if (allBitmaps.isNotEmpty()) {
             val contentParts = JSONArray()
                 .put(JSONObject().put("type", "text").put("text", userMessage))
-                .put(
+            allBitmaps.forEach { bmp ->
+                val dataUrl = "data:image/jpeg;base64,${encodeBitmapJpegBase64(bmp, maxDim = if (allBitmaps.size > 1) 720 else 1024)}"
+                contentParts.put(
                     JSONObject()
                         .put("type", "image_url")
                         .put("image_url", JSONObject().put("url", dataUrl))
                 )
+            }
             messages.put(
                 JSONObject()
                     .put("role", "user")
@@ -162,8 +170,7 @@ object OpenRouterClient {
         }
     }
 
-    private fun encodeBitmapJpegBase64(bitmap: Bitmap): String {
-        val maxDim = 1024
+    private fun encodeBitmapJpegBase64(bitmap: Bitmap, maxDim: Int = 1024): String {
         val scaled = if (bitmap.width > maxDim || bitmap.height > maxDim) {
             val scale = minOf(maxDim.toFloat() / bitmap.width, maxDim.toFloat() / bitmap.height)
             Bitmap.createScaledBitmap(
@@ -176,7 +183,7 @@ object OpenRouterClient {
             bitmap
         }
         val stream = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 78, stream)
+        scaled.compress(Bitmap.CompressFormat.JPEG, if (maxDim < 900) 72 else 78, stream)
         if (scaled !== bitmap) scaled.recycle()
         return Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
     }

@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
 import com.example.data.model.ContextStepMemory
+import com.example.data.model.ConversationEntry
 import com.example.data.repository.AiProviderPreference
 import com.example.data.repository.ApiKeyRepository
 import kotlinx.coroutines.CancellationException
@@ -41,6 +42,7 @@ class AiManager private constructor(context: Context) {
         systemPrompt: String?,
         userMessage: String,
         imageBitmap: Bitmap? = null,
+        imageBitmaps: List<Bitmap> = emptyList(),
         responseMimeType: String? = null,
         responseSchemaJson: JSONObject? = null,
         maxTokens: Int = 2048,
@@ -54,6 +56,7 @@ class AiManager private constructor(context: Context) {
                     systemPrompt = systemPrompt,
                     userMessage = userMessage,
                     imageBitmap = imageBitmap,
+                    imageBitmaps = imageBitmaps,
                     responseMimeType = responseMimeType,
                     responseSchemaJson = responseSchemaJson,
                     maxTokens = maxTokens,
@@ -70,6 +73,7 @@ class AiManager private constructor(context: Context) {
                     systemPrompt = systemPrompt,
                     userMessage = userMessage,
                     imageBitmap = imageBitmap,
+                    imageBitmaps = imageBitmaps,
                     maxTokens = maxTokens
                 )
                 _activeProviderStatus.value = "Using OpenRouter"
@@ -83,6 +87,7 @@ class AiManager private constructor(context: Context) {
                         systemPrompt = systemPrompt,
                         userMessage = userMessage,
                         imageBitmap = imageBitmap,
+                        imageBitmaps = imageBitmaps,
                         responseMimeType = responseMimeType,
                         responseSchemaJson = responseSchemaJson,
                         maxTokens = maxTokens,
@@ -104,6 +109,7 @@ class AiManager private constructor(context: Context) {
                             systemPrompt = systemPrompt,
                             userMessage = userMessage,
                             imageBitmap = imageBitmap,
+                            imageBitmaps = imageBitmaps,
                             maxTokens = maxTokens
                         )
                         _activeProviderStatus.value = "Using OpenRouter (Fallback)"
@@ -127,6 +133,7 @@ class AiManager private constructor(context: Context) {
         systemPrompt: String?,
         userMessage: String,
         imageBitmap: Bitmap?,
+        imageBitmaps: List<Bitmap>,
         responseMimeType: String?,
         responseSchemaJson: JSONObject?,
         maxTokens: Int,
@@ -138,6 +145,7 @@ class AiManager private constructor(context: Context) {
                 systemInstruction = systemPrompt,
                 userText = userMessage,
                 imageBitmap = imageBitmap,
+                imageBitmaps = imageBitmaps,
                 responseMimeType = responseMimeType,
                 responseSchemaJson = responseSchemaJson,
                 maxOutputTokens = maxTokens
@@ -157,12 +165,14 @@ class AiManager private constructor(context: Context) {
         userMessage: String,
         installedApps: List<String>,
         recentContext: List<ContextStepMemory>,
+        recentConversations: List<ConversationEntry> = emptyList(),
         activePackage: String,
         screenTextLines: List<String>,
         screenBitmap: Bitmap? = null,
         operatorName: String = "Tony",
         notesSummary: String = "",
         tasksSummary: String = "",
+        contactsSummary: String = "",
         ownerMode: Boolean = true,
         firebaseBuiltInFallback: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null
     ): AssistantBrainResponse {
@@ -188,6 +198,7 @@ class AiManager private constructor(context: Context) {
             You are Mars Jarvis, a helpful AI assistant for $operatorName. Answer ANY question, explain anything, chat naturally. If the user asks to do a phone action, return a JSON action + also a spoken reply. If it's just a question, just answer normally.
 
             Always use clear, polite, professional English (no slang, no Pidgin).
+            Remember the Recent Conversation History below! If you previously asked a question and the user is replying now (for example choosing an option or answering yes/no/clarifying), continue naturally from that exact conversation.
             If returning JSON for a phone action, output ONLY a JSON object with this structure:
             {
               "spokenReply": "Short natural spoken response (or 'Done.' when executing immediate action)",
@@ -195,13 +206,20 @@ class AiManager private constructor(context: Context) {
                 {
                   "stepNumber": 1,
                   "verb": "ONE OF: ${UniversalVerb.entries.joinToString(", ") { it.name }}",
-                  "target": "App name, button/element label, contact/recipient, setting (wifi/bluetooth/flashlight/location/sound/display), note text, task title, or search query",
-                  "value": "Optional typed text, message body, timer seconds, alarm HH:MM, uninstall flag, or URL",
+                  "target": "App name, button/element label, contact/recipient, dial code/number, setting (wifi/bluetooth/flashlight/location/sound/display), note text, task title, or positional media target like 'first video'",
+                  "value": "Optional typed text, search query, message body, timer seconds, alarm HH:MM, uninstall flag, or URL",
                   "description": "Concise step description",
                   "isDangerous": false
                 }
               ]
             }
+            Phone, Dialing, & Multi-Step App Execution Rules:
+            - Phone Calls & USSD Codes: When calling a person ("call Mom") or dialing a number/USSD code ("dial *123#", "dial star 312 hash"), emit verb "CALL" with exact target (e.g., "*123#", "*312#", or "Mom"). Convert spoken "star" -> "*", "hash"/"hashtag"/"pound" -> "#".
+            - Multi-Step App Search & Positional Play (e.g. "open YouTube, search for Davido then play the second video"):
+              1: OPEN target="YouTube"
+              2: SEARCH target="YouTube" value="Davido"
+              3: PLAY target="second video" (KEEP the exact ordinal word like "first video", "second video", "third video" in target so the executor waits for loading and picks that position).
+            - Never skip waiting or merge search + play into one step; keep OPEN -> SEARCH -> PLAY separate sequential steps.
             $ownerDirective
             If the user is asking a general question, asking about what is on their screen, chatting, or asking for an explanation, just answer normally in plain text (or JSON with "actions": []).
         """.trimIndent()
@@ -209,26 +227,42 @@ class AiManager private constructor(context: Context) {
         val contextBlock = if (recentContext.isEmpty()) {
             "None"
         } else {
-            recentContext.takeLast(5).joinToString("\n") {
-                "- [${it.verb}] target='${it.target}' value='${it.value}' -> ${it.outcome}"
+            recentContext.takeLast(8).joinToString("\n") {
+                "- [${it.verb}] target='${it.target}' value='${it.value}' app='${it.activePackage}' -> ${it.outcome}"
+            }
+        }
+
+        val conversationBlock = if (recentConversations.isEmpty()) {
+            "None"
+        } else {
+            recentConversations.take(6).reversed().joinToString("\n") { entry ->
+                "User: ${entry.command}\nJarvis: ${entry.response}"
             }
         }
 
         val screenContextBlock = if (screenTextLines.isEmpty()) {
             "No visible text elements captured."
         } else {
-            screenTextLines.take(35).joinToString(" | ")
+            screenTextLines.take(40).joinToString(" | ")
         }
+
+        val installedKnowledge = InstalledAppKnowledgeBase.buildInstalledAppsKnowledgePrompt(
+            context = appContext,
+            installedLabels = installedApps
+        )
 
         val enrichedUserMessage = """
             User Message: $userMessage
 
             Context:
+            - Recent Conversation History (Remember what we just discussed/asked):
+            $conversationBlock
             - Active App Package: ${activePackage.ifBlank { "Mars Jarvis" }}
             - Screen Context (Visible Accessibility Text): $screenContextBlock
-            - Installed Apps Sample: ${installedApps.take(40).joinToString(", ")}
+            - Saved Contacts Sample: ${contactsSummary.ifBlank { "Contacts unavailable or none loaded" }}
             - Notes/Tasks Context: ${listOf(notesSummary, tasksSummary).filter { it.isNotBlank() }.joinToString(" ; ").ifBlank { "none" }}
-            - Recent 5 Steps:
+            - $installedKnowledge
+            - Working Memory (Last 8 Steps):
             $contextBlock
         """.trimIndent()
 

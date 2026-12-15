@@ -90,13 +90,14 @@ class JarvisMemoryRepository(private val context: Context) {
     suspend fun getRawJson(): String = withContext(Dispatchers.IO) {
         mutex.withLock {
             val file = memoryFile
-            if (!file.exists()) {
+            val raw = if (file.exists()) runCatching { file.readText() }.getOrNull() else null
+            if (raw.isNullOrBlank()) {
                 val initial = JarvisMemoryData()
                 val json = adapter.toJson(initial)
                 writeAtomic(file, json)
                 json
             } else {
-                file.readText()
+                raw
             }
         }
     }

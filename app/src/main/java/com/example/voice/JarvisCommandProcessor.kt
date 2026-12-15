@@ -3,6 +3,7 @@ package com.example.voice
 import com.example.data.model.JarvisMemoryData
 import com.example.data.model.JarvisNote
 import com.example.data.model.JarvisTask
+import com.example.data.model.LearnedCommandSkill
 import com.example.data.model.ResearchItem
 import com.example.data.model.TaskPriority
 
@@ -92,6 +93,83 @@ object JarvisCommandProcessor {
         val wake = wakeWord.trim().ifBlank { "tony" }
         val pattern = Regex("(?i).*?\\b${Regex.escape(wake)}\\b[,:\\s]*")
         return pattern.replaceFirst(transcript.trim(), "").trim()
+    }
+
+    fun isStopConversationPhrase(rawInput: String, wakeWord: String = "tony"): Boolean {
+        var clean = rawInput.trim().lowercase()
+        if (containsWakeWord(clean, wakeWord)) {
+            clean = stripWakeWord(clean, wakeWord).lowercase()
+        }
+        clean = clean
+            .replace(Regex("[^a-z0-9\\s']"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (clean.isBlank()) return false
+
+        val exactStopPhrases = setOf(
+            "alright",
+            "all right",
+            "alright thanks",
+            "alright thank you",
+            "all right thanks",
+            "all right thank you",
+            "okay alright",
+            "ok alright",
+            "stop listening",
+            "okay stop listening",
+            "ok stop listening",
+            "alright stop listening",
+            "stop waiting",
+            "cancel listening",
+            "that's all",
+            "that is all",
+            "thats all",
+            "i'm done",
+            "im done",
+            "we are done",
+            "nothing else",
+            "no thanks",
+            "no thank you",
+            "never mind stop",
+            "goodbye",
+            "bye",
+            "bye jarvis",
+            "bye tony"
+        )
+        return clean in exactStopPhrases || clean.endsWith(" stop listening")
+    }
+
+    fun findMatchingLearnedSkill(
+        rawPrompt: String,
+        skills: List<LearnedCommandSkill>
+    ): LearnedCommandSkill? {
+        if (rawPrompt.isBlank() || skills.isEmpty()) return null
+        fun normalize(s: String): String = s.lowercase()
+            .replace(Regex("[^a-z0-9\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+        val normInput = normalize(rawPrompt)
+        if (normInput.isBlank()) return null
+
+        val strippedInput = normInput
+            .replace(Regex("^(please|can you|could you|jarvis|run|do|execute|perform|start)\\s+"), "")
+            .trim()
+
+        // 1. Exact normalized match
+        skills.firstOrNull { skill ->
+            val t = normalize(skill.triggerCommand)
+            t.isNotBlank() && (normInput == t || strippedInput == t)
+        }?.let { return it }
+
+        // 2. Clean boundary containment match for longer triggers
+        return skills
+            .sortedByDescending { it.triggerCommand.length }
+            .firstOrNull { skill ->
+                val t = normalize(skill.triggerCommand)
+                t.split(" ").size >= 2 &&
+                    (normInput.contains(t) || strippedInput.contains(t))
+            }
     }
 
     fun processCommand(
@@ -576,6 +654,28 @@ object JarvisCommandProcessor {
                     spokenResponse = "Stopping screen sharing.",
                     intentName = "STOP_SCREEN_SHARE"
                 )
+            }
+        }
+
+        // Fast-path: "call <contact/number>", "dial <number or *123# / star 123 hash>", "phone <name>", "ring <name>"
+        val isThirdPartyVoiceCall = lower.contains("whatsapp") ||
+            lower.contains("telegram") ||
+            lower.contains("messenger") ||
+            lower.contains("instagram")
+        if (!isThirdPartyVoiceCall) {
+            val callPrefixes = listOf("call ", "dial ", "phone ", "ring ")
+            for (prefix in callPrefixes) {
+                if (lower.startsWith(prefix)) {
+                    val target = commandBody.substring(prefix.length).trim()
+                    if (target.isNotBlank()) {
+                        return CommandExecutionResult(
+                            updatedMemory = currentMemory,
+                            spokenResponse = "Placing call to $target.",
+                            intentName = "DEVICE_CALL_OR_DIAL",
+                            deviceAction = LocalDeviceAction(type = "CALL_OR_DIAL", arg1 = target)
+                        )
+                    }
+                }
             }
         }
 

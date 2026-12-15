@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -20,6 +21,7 @@ import com.example.ai.UniversalCommandPlanner
 import com.example.ai.UniversalExecutionPlan
 import com.example.ai.UniversalPlanStep
 import com.example.ai.UniversalVerb
+import com.example.ai.VideoCommandLearner
 import com.example.ai.VisionLocator
 import com.example.data.model.ContextStepMemory
 import com.example.data.model.ConversationEntry
@@ -71,6 +73,7 @@ class JarvisEngineController private constructor(
     private val visionLocator = VisionLocator(appContext)
     private val storageScanner = StorageScanner(appContext)
     private val universalPlanner = UniversalCommandPlanner(appContext)
+    private val videoCommandLearner = VideoCommandLearner(appContext)
     private val stepExecutor = UniversalStepExecutor(appContext, deviceExecutor, visionLocator)
 
     private var planExecutionJob: Job? = null
@@ -384,6 +387,38 @@ class JarvisEngineController private constructor(
         }
     }
 
+    /**
+     * Speaks a question, answer, or action completion message and immediately opens a silent
+     * 15-second follow-up conversation window so the user can reply naturally without waking again.
+     */
+    private fun speakWithFollowUp(text: String) {
+        val clean = text.trim()
+        if (clean.isBlank()) return
+        val state = _uiState.value
+        if (!state.hasAudioPermission || !speechManager.isRecognitionAvailable) {
+            speechManager.speak(clean)
+            return
+        }
+        speechManager.speakAndThen(clean, lockManualMicAfter = true) {
+            if (_uiState.value.pendingConfirmationStep != null) return@speakAndThen
+            updateLiveCaption("Listening for reply...")
+            speechManager.startFollowUpConversationListening(
+                hasPermission = _uiState.value.hasAudioPermission,
+                timeoutMs = 15_000L,
+                onTimeout = {
+                    if (_uiState.value.voiceActivationState == VoiceActivationState.IDLE) {
+                        _uiState.update {
+                            it.copy(
+                                liveActionCaption = "",
+                                liveCaptionIsDone = false
+                            )
+                        }
+                    }
+                }
+            )
+        }
+    }
+
     fun loadMemory() {
         scope.launch {
             val loaded = repository.loadMemory()
@@ -401,6 +436,8 @@ class JarvisEngineController private constructor(
                     storageMeta = meta,
                     hasAudioPermission = hasMic,
                     hasStoragePermission = storageScanner.hasStorageReadPermission(),
+                    hasContactsPermission = deviceExecutor.hasContactsPermission(),
+                    hasCallPhonePermission = deviceExecutor.hasCallPhonePermission(),
                     isSpeechServiceAvailable = speechManager.isRecognitionAvailable
                 )
             }
@@ -421,6 +458,8 @@ class JarvisEngineController private constructor(
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
         val hasStorage = storageScanner.hasStorageReadPermission()
+        val hasContacts = deviceExecutor.hasContactsPermission()
+        val hasCallPhone = deviceExecutor.hasCallPhonePermission()
         val volSummary = deviceExecutor.getVolumeSummary()
         _uiState.update {
             it.copy(
@@ -430,6 +469,8 @@ class JarvisEngineController private constructor(
                 overlayPermissionGranted = overlayEnabled,
                 hasAudioPermission = hasMic,
                 hasStoragePermission = hasStorage,
+                hasContactsPermission = hasContacts,
+                hasCallPhonePermission = hasCallPhone,
                 screenCaptureReady = JarvisSystemBridge.screenCaptureReady.value,
                 mediaVolumeSummary = volSummary
             )
@@ -542,7 +583,7 @@ class JarvisEngineController private constructor(
                         lastSpokenResponse = msg
                     )
                 }
-                speechManager.speak(msg)
+                speakWithFollowUp(msg)
                 finishLiveCaption()
                 return@launch
             }
@@ -555,7 +596,7 @@ class JarvisEngineController private constructor(
                     lastSpokenResponse = prompt
                 )
             }
-            speechManager.speak(prompt)
+            speakWithFollowUp(prompt)
             finishLiveCaption()
         }
     }
@@ -576,10 +617,10 @@ class JarvisEngineController private constructor(
                 )
             }
             if (clicked) {
-                speechManager.speak("Selected ${option.label}.")
-                finishLiveCaption()
                 val idx = _uiState.value.currentPlanStepIndex
                 if (_uiState.value.recoveryStep != null && idx >= 0) {
+                    speechManager.speak("Selected ${option.label}.")
+                    finishLiveCaption()
                     updatePlanStep(idx, PlanStepStatus.DONE, "Selected suggestion: ${option.label}")
                     _uiState.update { it.copy(recoveryStep = null, recoveryPromptMessage = null, isPlanRunning = true) }
                     planExecutionJob?.cancel()
@@ -587,9 +628,12 @@ class JarvisEngineController private constructor(
                         delay(450L)
                         executePlanFromIndex(startIndex = idx + 1)
                     }
+                } else {
+                    speakWithFollowUp("Selected ${option.label}.")
+                    finishLiveCaption()
                 }
             } else {
-                speechManager.speak("I could not tap ${option.label}.")
+                speakWithFollowUp("I could not tap ${option.label}.")
                 finishLiveCaption()
             }
         }
@@ -639,7 +683,7 @@ class JarvisEngineController private constructor(
 
         val spoken = "You have a new message from ${info.title} on ${info.appLabel}. Would you like me to suggest a reply or will you type it yourself?"
         _uiState.update { it.copy(lastSpokenResponse = spoken) }
-        speechManager.speak(spoken)
+        speakWithFollowUp(spoken)
         finishLiveCaption()
     }
 
@@ -662,7 +706,7 @@ class JarvisEngineController private constructor(
             val summary = "Here are three reply options. " +
                 replies.joinToString(". ") { "${it.tone}: ${it.text}" } +
                 ". Please select one."
-            speechManager.speak(summary)
+            speakWithFollowUp(summary)
             finishLiveCaption()
         }
     }
@@ -681,7 +725,7 @@ class JarvisEngineController private constructor(
                         lastSpokenResponse = "Reply sent to ${alert.senderName}: ${reply.text}"
                     )
                 }
-                speechManager.speak("Reply sent to ${alert.senderName}.")
+                speakWithFollowUp("Reply sent to ${alert.senderName}.")
                 finishLiveCaption()
                 return@launch
             }
@@ -707,7 +751,7 @@ class JarvisEngineController private constructor(
                     lastSpokenResponse = "Prepared reply in ${alert.appLabel}."
                 )
             }
-            speechManager.speak("I have entered your reply in ${alert.appLabel}.")
+            speakWithFollowUp("I have entered your reply in ${alert.appLabel}.")
             finishLiveCaption()
         }
     }
@@ -801,7 +845,7 @@ class JarvisEngineController private constructor(
                     lastSpokenResponse = result.summarySpeech
                 )
             }
-            speechManager.speak(result.summarySpeech)
+            speakWithFollowUp(result.summarySpeech)
             finishLiveCaption()
         }
     }
@@ -818,7 +862,7 @@ class JarvisEngineController private constructor(
                     lastSpokenResponse = msg
                 )
             }
-            speechManager.speak(msg)
+            speakWithFollowUp(msg)
             finishLiveCaption()
         }
     }
@@ -840,7 +884,7 @@ class JarvisEngineController private constructor(
             }
             runCatching { appContext.startService(minimizeIntent) }
         }
-        speechManager.speak("Storage left unchanged.")
+        speakWithFollowUp("Storage left unchanged.")
         finishLiveCaption()
     }
 
@@ -965,7 +1009,7 @@ class JarvisEngineController private constructor(
             syncWakeServiceState(enabled = next, wakeWord = updated.settings.wakeWord)
             showBanner(
                 if (next) {
-                    "Passive always-listen active for '${updated.settings.wakeWord}'."
+                    "Silent mic wake trigger active for '${updated.settings.wakeWord}' (zero beeps)."
                 } else {
                     "Manual Mode active — tap Orb or Mic anytime to wake."
                 }
@@ -983,27 +1027,46 @@ class JarvisEngineController private constructor(
 
     private fun syncWakeServiceState(enabled: Boolean, wakeWord: String) {
         if (!_uiState.value.hasAudioPermission) {
-            val stopIntent = Intent(appContext, JarvisWakeService::class.java).apply {
-                action = JarvisWakeService.ACTION_STOP
-            }
-            runCatching { appContext.startService(stopIntent) }
+            runCatching { appContext.stopService(Intent(appContext, JarvisWakeService::class.java)) }
             return
         }
-        // Keep JarvisWakeService running in either Passive Always-Listen or Manual Mode (never kill on toggle OFF)
+        // Keep JarvisWakeService running in either Silent Mic Wake Trigger or Manual Mode
         val intent = Intent(appContext, JarvisWakeService::class.java).apply {
             action = JarvisWakeService.ACTION_SET_PASSIVE_MODE
             putExtra(JarvisWakeService.EXTRA_WAKE_WORD, wakeWord)
             putExtra(JarvisWakeService.EXTRA_PASSIVE_ENABLED, enabled)
         }
         runCatching { ContextCompat.startForegroundService(appContext, intent) }
+            .onFailure { Log.w(TAG, "Deferred JarvisWakeService start: ${it.message}") }
+    }
+
+    /**
+     * Gemini-style wake: lights up the screen edge glow immediately and opens a single
+     * clean command-listening window without annoying TTS delays or repeated beeps.
+     */
+    fun wakeWithEdgeGlowAndListen(wakeWord: String) {
+        refreshDeviceSystemStatus()
+        if (Settings.canDrawOverlays(appContext) && JarvisSystemBridge.wakeServiceRunning.value) {
+            val glowIntent = Intent(appContext, JarvisWakeService::class.java).apply {
+                action = JarvisWakeService.ACTION_PULSE_EDGE_GLOW
+                putExtra(JarvisWakeService.EXTRA_WAKE_WORD, wakeWord)
+            }
+            runCatching { appContext.startService(glowIntent) }
+        }
+        _uiState.update {
+            it.copy(
+                floatingOrbMinimized = false,
+                floatingOrbAlertPulse = false,
+                partialTranscript = "",
+                liveActionCaption = "Listening...",
+                liveCaptionIsDone = false
+            )
+        }
+        speechManager.startPushToTalk(_uiState.value.hasAudioPermission)
     }
 
     fun handleWakeServicePromptOnly(wakeWord: String) {
-        val operator = _uiState.value.memory.settings.operatorName.ifBlank { "Tony" }
-        val greeting = "Yes, $operator? How can I help?"
-        updateLiveCaption("Listening...")
-        _uiState.update { it.copy(lastSpokenResponse = greeting) }
-        speechManager.speak(greeting)
+        wakeWithEdgeGlowAndListen(wakeWord)
     }
 
     fun handleWakeServiceCommand(transcript: String, fromActiveConversation: Boolean) {
@@ -1050,6 +1113,30 @@ class JarvisEngineController private constructor(
         source: String,
         requireWakeWord: Boolean
     ) {
+        val currentMem = _uiState.value.memory
+        val currentWake = currentMem.settings.wakeWord.ifBlank { "tony" }
+        val inFollowUp = JarvisSystemBridge.conversationModeActive.value
+        if ((!requireWakeWord || inFollowUp) &&
+            JarvisCommandProcessor.isStopConversationPhrase(rawInput, currentWake)
+        ) {
+            speechManager.finishFollowUpConversationListening()
+            val farewell = "Okay, listening stopped. Say '$currentWake' whenever you need me."
+            _uiState.update {
+                it.copy(
+                    aiRoutingState = AiRoutingState.Idle,
+                    isPlanRunning = false,
+                    currentPlanStepIndex = -1,
+                    pendingConfirmationStep = null,
+                    recoveryStep = null,
+                    recoveryPromptMessage = null,
+                    lastSpokenResponse = farewell
+                )
+            }
+            speechManager.speak(farewell)
+            clearLiveCaptionSoon("Standing by for '$currentWake'")
+            return
+        }
+
         val lowerTrimmed = rawInput.trim().lowercase()
 
         // Interactive Smart Suggestions voice selection ("1", "option 2", "Settings", etc.)
@@ -1192,7 +1279,49 @@ class JarvisEngineController private constructor(
                 }
             }
 
-            // Route EVERY user message through General AI Brain (Answer Anything + Screen Context + Actions)
+            // Replay any learned screen-recording skill matching this spoken or typed command
+            val matchedSkill = JarvisCommandProcessor.findMatchingLearnedSkill(
+                rawPrompt = cleanPrompt,
+                skills = current.learnedCommands
+            )
+            if (matchedSkill != null) {
+                executeLearnedSkill(matchedSkill.id, source = source)
+                return@launch
+            }
+
+            // Instant local fast-path for phone calls, contacts lookup, and *number# ("star") dialing
+            val fastCheck = JarvisCommandProcessor.processCommand(
+                rawCommand = cleanPrompt,
+                currentMemory = current,
+                requireWakeWord = false
+            )
+            if (fastCheck.intentName == "DEVICE_CALL_OR_DIAL" && fastCheck.deviceAction != null) {
+                val out = executeLocalDeviceAction(fastCheck.deviceAction)
+                persistCommandResult(
+                    rawInput = cleanPrompt,
+                    source = source,
+                    intentName = "DEVICE_CALL_OR_DIAL",
+                    spokenResponse = out.message,
+                    updatedMemory = _uiState.value.memory,
+                    navigateTo = null,
+                    noteSearchQuery = null
+                )
+                if (out.success) {
+                    SilentSpeechAudioController.playSingleConfirmationTone(
+                        appContext,
+                        _uiState.value.memory.settings.voiceMuted
+                    )
+                    finishLiveCaption(out.message)
+                } else {
+                    if (!deviceExecutor.hasContactsPermission() || !deviceExecutor.hasCallPhonePermission()) {
+                        JarvisSystemBridge.requestPhoneContactsPermissionFromOverlay()
+                    }
+                    clearLiveCaptionSoon(out.message)
+                }
+                return@launch
+            }
+
+            // Route EVERY other user message through General AI Brain (Answer Anything + App Knowledge + Screen Context + Actions)
             runGeneralAssistantOrAction(cleanPrompt, source = source, switchToTasksTab = false)
         }
     }
@@ -1254,7 +1383,7 @@ class JarvisEngineController private constructor(
                 val currentScreenLines = freshLines.ifEmpty { _uiState.value.lastScreenLines }
                 val activePkg = JarvisSystemBridge.activeScreenPackage.value
                     .ifBlank { _uiState.value.activeScreenPackage }
-                val screenBmp = if (isScreenQuestion) {
+                val screenBmp = if (isScreenQuestion || JarvisSystemBridge.screenCaptureReady.value) {
                     visionLocator.captureCurrentScreen()
                 } else {
                     null
@@ -1263,6 +1392,7 @@ class JarvisEngineController private constructor(
                 val state = _uiState.value
                 val notesPreview = state.memory.notes.take(5).joinToString(", ") { it.title }
                 val tasksPreview = state.memory.tasks.filterNot { it.completed }.take(5).joinToString(", ") { it.title }
+                val contactsSummary = deviceExecutor.getContactsSummary(30).joinToString(", ")
                 val response = aiManager.askGeneralAssistant(
                     userMessage = clean,
                     installedApps = state.installedApps.map { it.label },
@@ -1273,6 +1403,8 @@ class JarvisEngineController private constructor(
                     operatorName = state.memory.settings.operatorName.ifBlank { "Tony" },
                     notesSummary = notesPreview,
                     tasksSummary = tasksPreview,
+                    contactsSummary = contactsSummary,
+                    recentConversations = state.memory.conversations.take(6),
                     ownerMode = state.memory.settings.ownerMode
                 )
 
@@ -1290,7 +1422,8 @@ class JarvisEngineController private constructor(
                         spokenResponse = response.spokenReply,
                         updatedMemory = _uiState.value.memory,
                         navigateTo = null,
-                        noteSearchQuery = null
+                        noteSearchQuery = null,
+                        useFollowUp = true
                     )
                     SilentSpeechAudioController.playSingleConfirmationTone(
                         appContext,
@@ -1322,7 +1455,8 @@ class JarvisEngineController private constructor(
                     spokenResponse = plan.summary,
                     updatedMemory = _uiState.value.memory,
                     navigateTo = null,
-                    noteSearchQuery = null
+                    noteSearchQuery = null,
+                    useFollowUp = false
                 )
 
                 executePlanFromIndex(startIndex = 0)
@@ -1337,7 +1471,7 @@ class JarvisEngineController private constructor(
                     )
                 }
                 showBanner(msg)
-                speechManager.speak(msg)
+                speakWithFollowUp(msg)
                 clearLiveCaptionSoon(msg)
             } catch (e: CancellationException) {
                 throw e
@@ -1352,7 +1486,7 @@ class JarvisEngineController private constructor(
                     )
                 }
                 showBanner(msg)
-                speechManager.speak(msg)
+                speakWithFollowUp(msg)
                 clearLiveCaptionSoon(msg)
             }
         }
@@ -1387,12 +1521,14 @@ class JarvisEngineController private constructor(
                 val state = _uiState.value
                 val accService = JarvisSystemBridge.getAccessibilityService()
                 val freshLines = accService?.collectVisibleTextTree(45).orEmpty().ifEmpty { state.lastScreenLines }
+                val contactsSummary = deviceExecutor.getContactsSummary(30).joinToString(", ")
                 val plan = universalPlanner.createPlan(
                     command = clean,
                     installedApps = state.installedApps.map { it.label },
                     recentContext = state.memory.contextSteps,
                     activePackage = state.activeScreenPackage,
-                    screenLines = freshLines
+                    screenLines = freshLines,
+                    contactsSummary = contactsSummary
                 )
 
                 if (plan.steps.isEmpty()) {
@@ -1402,7 +1538,7 @@ class JarvisEngineController private constructor(
                             lastSpokenResponse = plan.summary
                         )
                     }
-                    speechManager.speak(plan.summary)
+                    speakWithFollowUp(plan.summary)
                     finishLiveCaption()
                     return@launch
                 }
@@ -1424,7 +1560,8 @@ class JarvisEngineController private constructor(
                     spokenResponse = plan.summary,
                     updatedMemory = _uiState.value.memory,
                     navigateTo = null,
-                    noteSearchQuery = null
+                    noteSearchQuery = null,
+                    useFollowUp = false
                 )
 
                 executePlanFromIndex(startIndex = 0)
@@ -1439,7 +1576,7 @@ class JarvisEngineController private constructor(
                     )
                 }
                 showBanner(msg)
-                speechManager.speak(msg)
+                speakWithFollowUp(msg)
                 clearLiveCaptionSoon(msg)
             } catch (e: CancellationException) {
                 throw e
@@ -1454,7 +1591,7 @@ class JarvisEngineController private constructor(
                     )
                 }
                 showBanner(msg)
-                speechManager.speak(msg)
+                speakWithFollowUp(msg)
                 clearLiveCaptionSoon(msg)
             }
         }
@@ -1464,6 +1601,12 @@ class JarvisEngineController private constructor(
         val currentPlan = _uiState.value.activePlan ?: return
         var idx = startIndex
         var bypassConfirm = bypassConfirmationForFirst
+        val workingTrace = if (startIndex == 0) {
+            mutableListOf<String>()
+        } else {
+            _uiState.value.workingMemoryTrace.toMutableList()
+        }
+        _uiState.update { it.copy(workingMemoryTrace = workingTrace.toList()) }
 
         while (idx < currentPlan.steps.size) {
             val planSnapshot = _uiState.value.activePlan ?: return
@@ -1517,7 +1660,32 @@ class JarvisEngineController private constructor(
                 )
             }
 
-            val outcome = stepExecutor.executeStep(step)
+            // Capture current screen & Accessibility state before executing the step
+            val preAcc = JarvisSystemBridge.getAccessibilityService()
+            preAcc?.collectVisibleTextTree(35)?.let { lines ->
+                if (lines.isNotEmpty()) {
+                    JarvisSystemBridge.updateScreenSnapshot(_uiState.value.activeScreenPackage, lines)
+                }
+            }
+
+            val outcome = stepExecutor.executeStep(step, workingTrace.toList())
+
+            // Capture fresh screenshot & screen snapshot after each step to retain visual memory
+            if (JarvisSystemBridge.screenCaptureReady.value || Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching { visionLocator.captureCurrentScreen() }
+            }
+
+            val stepTraceLine = buildString {
+                append("Step ${step.stepNumber}/${planSnapshot.steps.size} [${step.verb.name}]")
+                if (step.target.isNotBlank()) append(" target='${step.target}'")
+                if (step.value.isNotBlank()) append(" value='${step.value}'")
+                append(" -> ${outcome.message}")
+                if (outcome.capturedScreenSummary.isNotBlank()) {
+                    append(" | screen: ${outcome.capturedScreenSummary.take(120)}")
+                }
+            }
+            workingTrace.add(stepTraceLine)
+            _uiState.update { it.copy(workingMemoryTrace = workingTrace.toList()) }
 
             val contextEntry = ContextStepMemory(
                 stepDescription = step.description,
@@ -1525,11 +1693,16 @@ class JarvisEngineController private constructor(
                 target = step.target,
                 value = step.value,
                 activePackage = _uiState.value.activeScreenPackage,
-                outcome = outcome.message
+                outcome = buildString {
+                    append(outcome.message)
+                    if (outcome.capturedScreenSummary.isNotBlank()) {
+                        append(" [screen: ").append(outcome.capturedScreenSummary.take(100)).append("]")
+                    }
+                }
             )
             val updatedMem = repository.editMemory { mem ->
                 var nextMem = mem.copy(
-                    contextSteps = (mem.contextSteps + contextEntry).takeLast(5)
+                    contextSteps = (mem.contextSteps + contextEntry).takeLast(8)
                 )
                 if (!outcome.createdNoteText.isNullOrBlank()) {
                     val note = JarvisNote(
@@ -1569,7 +1742,7 @@ class JarvisEngineController private constructor(
                         lastSpokenResponse = prompt
                     )
                 }
-                speechManager.speak(prompt)
+                speakWithFollowUp(prompt)
                 return
             }
         }
@@ -1616,7 +1789,7 @@ class JarvisEngineController private constructor(
                 lastSpokenResponse = doneMsg
             )
         }
-        speechManager.speak(doneMsg)
+        speakWithFollowUp(doneMsg)
         SilentSpeechAudioController.playSingleConfirmationTone(
             appContext,
             _uiState.value.memory.settings.voiceMuted
@@ -1806,7 +1979,7 @@ class JarvisEngineController private constructor(
                     lastSpokenResponse = analysis
                 )
             }
-            speechManager.speak(analysis)
+            speakWithFollowUp(analysis)
             finishLiveCaption()
         }
     }
@@ -1819,6 +1992,144 @@ class JarvisEngineController private constructor(
                 neuralLensPreview = null
             )
         }
+    }
+
+    // --- Screen Recording Learned Skills ---
+
+    fun learnCommandFromVideo(
+        videoUri: Uri,
+        triggerCommand: String,
+        extraNotes: String = ""
+    ) {
+        val cleanTrigger = triggerCommand.trim()
+        if (cleanTrigger.isBlank()) {
+            _uiState.update { it.copy(videoLearningError = "Please enter a trigger command name.") }
+            return
+        }
+        scope.launch {
+            _uiState.update {
+                it.copy(
+                    isLearningVideoSkill = true,
+                    videoLearningStatus = "Inspecting screen recording...",
+                    videoLearningError = null
+                )
+            }
+            try {
+                val installedLabels = _uiState.value.installedApps.map { it.label }
+                val skill = videoCommandLearner.learnSkillFromVideo(
+                    videoUri = videoUri,
+                    triggerCommand = cleanTrigger,
+                    extraNotes = extraNotes,
+                    installedApps = installedLabels,
+                    onProgress = { status ->
+                        _uiState.update { it.copy(videoLearningStatus = status) }
+                    }
+                )
+                val updated = repository.editMemory { mem ->
+                    val remaining = mem.learnedCommands.filterNot {
+                        it.triggerCommand.trim().equals(cleanTrigger, ignoreCase = true)
+                    }
+                    mem.copy(learnedCommands = listOf(skill) + remaining)
+                }
+                refreshAfterMemoryChange(updated)
+                val msg = "I learned \"$cleanTrigger\" with ${skill.steps.size} steps from your screen recording. Say \"$cleanTrigger\" anytime to run it."
+                _uiState.update {
+                    it.copy(
+                        isLearningVideoSkill = false,
+                        videoLearningStatus = "",
+                        videoLearningError = null,
+                        lastSpokenResponse = msg
+                    )
+                }
+                showBanner("Saved learned skill: $cleanTrigger (${skill.steps.size} steps)")
+                speakWithFollowUp(msg)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Video skill learning failed", e)
+                val errMsg = e.localizedMessage ?: e.message ?: "Failed to learn workflow from screen recording."
+                _uiState.update {
+                    it.copy(
+                        isLearningVideoSkill = false,
+                        videoLearningStatus = "",
+                        videoLearningError = errMsg
+                    )
+                }
+                showBanner(errMsg)
+            }
+        }
+    }
+
+    fun executeLearnedSkill(skillId: String, source: String = "LEARNED_SKILL") {
+        val skill = _uiState.value.memory.learnedCommands.firstOrNull { it.id == skillId } ?: return
+        if (skill.steps.isEmpty()) {
+            val msg = "The learned skill \"${skill.triggerCommand}\" has no recorded steps."
+            showBanner(msg)
+            speakWithFollowUp(msg)
+            return
+        }
+        planExecutionJob?.cancel()
+        planExecutionJob = scope.launch {
+            val updated = repository.editMemory { mem ->
+                mem.copy(
+                    learnedCommands = mem.learnedCommands.map { item ->
+                        if (item.id == skill.id) item.copy(timesExecuted = item.timesExecuted + 1) else item
+                    }
+                )
+            }
+            refreshAfterMemoryChange(updated)
+
+            val planSteps = skill.steps.mapIndexed { idx, s ->
+                val parsedVerb = runCatching { UniversalVerb.valueOf(s.verb.uppercase()) }
+                    .getOrDefault(UniversalVerb.TAP)
+                UniversalPlanStep(
+                    stepNumber = idx + 1,
+                    verb = parsedVerb,
+                    target = s.target,
+                    value = s.value,
+                    description = s.description
+                )
+            }
+            val plan = UniversalExecutionPlan(
+                rawCommand = skill.triggerCommand,
+                summary = "Running learned workflow for ${skill.triggerCommand}.",
+                steps = planSteps
+            )
+            _uiState.update {
+                it.copy(
+                    aiRoutingState = AiRoutingState.Idle,
+                    activePlan = plan,
+                    currentPlanStepIndex = 0,
+                    isPlanRunning = true,
+                    lastSpokenResponse = plan.summary
+                )
+            }
+            persistCommandResult(
+                rawInput = skill.triggerCommand,
+                source = source,
+                intentName = "LEARNED_SKILL_${planSteps.size}_STEPS",
+                spokenResponse = plan.summary,
+                updatedMemory = _uiState.value.memory,
+                navigateTo = null,
+                noteSearchQuery = null,
+                useFollowUp = false
+            )
+            executePlanFromIndex(startIndex = 0)
+        }
+    }
+
+    fun deleteLearnedSkill(skillId: String) {
+        scope.launch {
+            val updated = repository.editMemory { mem ->
+                mem.copy(learnedCommands = mem.learnedCommands.filterNot { it.id == skillId })
+            }
+            refreshAfterMemoryChange(updated)
+            showBanner("Learned skill deleted.")
+        }
+    }
+
+    fun clearVideoLearningError() {
+        _uiState.update { it.copy(videoLearningError = null) }
     }
 
     private fun updatePlanStep(index: Int, status: PlanStepStatus, note: String) {
@@ -1838,7 +2149,8 @@ class JarvisEngineController private constructor(
         spokenResponse: String,
         updatedMemory: JarvisMemoryData,
         navigateTo: AppSection?,
-        noteSearchQuery: String?
+        noteSearchQuery: String?,
+        useFollowUp: Boolean = true
     ) {
         val entry = ConversationEntry(
             command = rawInput.trim(),
@@ -1861,7 +2173,11 @@ class JarvisEngineController private constructor(
             )
         }
         syncSpeechPreferences()
-        speechManager.speak(spokenResponse)
+        if (useFollowUp) {
+            speakWithFollowUp(spokenResponse)
+        } else {
+            speechManager.speak(spokenResponse)
+        }
     }
 
     private fun executeLocalDeviceAction(action: LocalDeviceAction): DeviceActionOutcome {
@@ -1876,6 +2192,7 @@ class JarvisEngineController private constructor(
             "OPEN_SETTINGS" -> deviceExecutor.openSystemSettings(action.arg1)
             "ACCESSIBILITY_ACTION" -> deviceExecutor.runAccessibilityAction(action.arg1, action.arg2)
             "NOTIFICATION_ACTION" -> deviceExecutor.runNotificationAction(action.arg1)
+            "CALL_OR_DIAL" -> deviceExecutor.callOrDialTarget(action.arg1, preferDirectCall = true)
             else -> DeviceActionOutcome(false, "Unsupported local device action.")
         }
     }
@@ -1916,7 +2233,7 @@ class JarvisEngineController private constructor(
         val out = deviceExecutor.runNotificationAction("read")
         _uiState.update { it.copy(lastSpokenResponse = out.message) }
         showBanner(out.message)
-        speechManager.speak(out.message)
+        speakWithFollowUp(out.message)
         finishLiveCaption()
     }
 

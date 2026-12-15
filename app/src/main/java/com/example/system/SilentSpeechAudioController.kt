@@ -18,6 +18,7 @@ object SilentSpeechAudioController {
 
     private var mutedMusicByUs = false
     private var mutedSystemByUs = false
+    private var mutedNotificationByUs = false
     private var toneGenerator: ToneGenerator? = null
 
     private val unmuteRunnable = Runnable {
@@ -45,6 +46,9 @@ object SilentSpeechAudioController {
             muteStreamIfNeeded(am, AudioManager.STREAM_SYSTEM)?.let { mutedByUs ->
                 if (mutedByUs) mutedSystemByUs = true
             }
+            muteStreamIfNeeded(am, AudioManager.STREAM_NOTIFICATION)?.let { mutedByUs ->
+                if (mutedByUs) mutedNotificationByUs = true
+            }
             mainHandler.postDelayed(unmuteRunnable, durationMs.coerceIn(250L, 1200L))
         }
     }
@@ -70,6 +74,12 @@ object SilentSpeechAudioController {
                     am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_UNMUTE, 0)
                 }
                 mutedSystemByUs = false
+            }
+            if (mutedNotificationByUs) {
+                runCatching {
+                    am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_UNMUTE, 0)
+                }
+                mutedNotificationByUs = false
             }
         }
     }
@@ -101,6 +111,7 @@ object SilentSpeechAudioController {
 
     private fun muteStreamIfNeeded(am: AudioManager, streamType: Int): Boolean? {
         return runCatching {
+            if (am.isVolumeFixed) return@runCatching false
             val alreadyMuted = am.isStreamMute(streamType)
             if (alreadyMuted) {
                 false

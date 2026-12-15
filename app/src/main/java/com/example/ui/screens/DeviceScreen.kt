@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.FlashlightOff
 import androidx.compose.material.icons.filled.FlashlightOn
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SkipNext
@@ -86,6 +87,7 @@ fun DeviceScreen(
     onStopScreenCapture: () -> Unit,
     onToggleFloatingOrb: () -> Unit,
     onRequestStoragePermission: () -> Unit,
+    onRequestPhoneContactsPermission: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var volumeSlider by remember(uiState.mediaVolumeSummary) {
@@ -191,6 +193,18 @@ fun DeviceScreen(
                     },
                     onClick = onToggleFloatingOrb,
                     testTag = "toggle_floating_orb_button"
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                PermissionRow(
+                    title = "Contacts & Direct Phone Calls",
+                    subtitle = "Call saved contacts by name and dial numbers or *number# USSD codes.",
+                    enabled = uiState.hasContactsPermission && uiState.hasCallPhonePermission,
+                    icon = Icons.Filled.Phone,
+                    buttonLabel = if (uiState.hasContactsPermission && uiState.hasCallPhonePermission) "Granted" else "Grant Access",
+                    onClick = onRequestPhoneContactsPermission,
+                    testTag = "grant_contacts_phone_button"
                 )
 
                 Spacer(modifier = Modifier.height(10.dp))

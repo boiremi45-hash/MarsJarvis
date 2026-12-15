@@ -2,6 +2,7 @@ package com.example.ui.viewmodel
 
 import android.app.Application
 import android.graphics.Bitmap
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import com.example.ai.ApiKeyTestResult
 import com.example.ai.ScreenSuggestionOption
@@ -26,6 +27,7 @@ import kotlinx.coroutines.flow.StateFlow
 enum class MemoryTab(val label: String) {
     NOTES("Notes"),
     TASKS("Tasks"),
+    LEARNED("Skills"),
     RESEARCH("Research"),
     SETTINGS("Settings"),
     CONVERSATIONS("Logs"),
@@ -75,6 +77,8 @@ data class JarvisUiState(
     val rmsLevel: Float = 0f,
     val hasAudioPermission: Boolean = false,
     val hasStoragePermission: Boolean = false,
+    val hasContactsPermission: Boolean = false,
+    val hasCallPhonePermission: Boolean = false,
     val isSpeechServiceAvailable: Boolean = true,
     val aiRoutingState: AiRoutingState = AiRoutingState.Idle,
     val lastSpokenResponse: String = "Hello! I am Mars. How may I assist you today?",
@@ -98,6 +102,7 @@ data class JarvisUiState(
     val pendingConfirmationStep: UniversalPlanStep? = null,
     val recoveryStep: UniversalPlanStep? = null,
     val recoveryPromptMessage: String? = null,
+    val workingMemoryTrace: List<String> = emptyList(),
     val latestScreenshot: Bitmap? = null,
     val lastVisionTarget: Pair<Int, Int>? = null,
     val isNeuralLensScanning: Boolean = false,
@@ -132,10 +137,14 @@ data class JarvisUiState(
     val isTestingOpenRouterKey: Boolean = false,
     val openRouterTestResult: ApiKeyTestResult? = null,
     val currentProviderLabel: String = "Using Gemini",
-    // 6. Always-On Wake Word Service & 2-Min Conversation Loop
+    // 6. Always-On Wake Word Service & Gemini-Style Trigger Mode
     val isWakeServiceRunning: Boolean = false,
     val isPassiveListeningActive: Boolean = false,
-    val isConversationModeActive: Boolean = false
+    val isConversationModeActive: Boolean = false,
+    // 7. Learned Screen-Recording Skills
+    val isLearningVideoSkill: Boolean = false,
+    val videoLearningStatus: String = "",
+    val videoLearningError: String? = null
 )
 
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
@@ -249,4 +258,18 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         controller.savePreferredAiProvider(provider)
 
     fun saveOpenRouterModel(model: String) = controller.saveOpenRouterModel(model)
+
+    fun learnCommandFromVideo(
+        videoUri: Uri,
+        triggerCommand: String,
+        extraNotes: String = ""
+    ) = controller.learnCommandFromVideo(videoUri, triggerCommand, extraNotes)
+
+    fun executeLearnedSkill(skillId: String) = controller.executeLearnedSkill(skillId)
+    fun deleteLearnedSkill(skillId: String) = controller.deleteLearnedSkill(skillId)
+    fun clearVideoLearningError() = controller.clearVideoLearningError()
+    fun openLearnedSkillsTab() {
+        controller.navigateTo(AppSection.MEMORY)
+        controller.selectMemoryTab(MemoryTab.LEARNED)
+    }
 }

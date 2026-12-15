@@ -137,6 +137,189 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     /**
+     * Collects main-viewport clickable content cards/rows (e.g., YouTube videos, search results,
+     * songs, posts) ordered strictly top-to-bottom, left-to-right, excluding top headers/filter
+     * chips, bottom navigation bars, and Sponsored/Ad items.
+     */
+    fun collectOrderedContentItems(maxItems: Int = 10): List<ScreenOptionNode> {
+        val root = rootInActiveWindow ?: return emptyList()
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels.coerceAtLeast(480)
+        val screenH = dm.heightPixels.coerceAtLeast(800)
+        val minTopPx = (screenH * 0.14f).toInt()
+        val maxBottomPx = (screenH * 0.89f).toInt()
+        val minCardHeightPx = (38f * dm.density).toInt()
+        val minCardWidthPx = (screenW * 0.34f).toInt()
+
+        val excludedLabels = setOf(
+            "search", "voice search", "more options", "subscribe", "subscribed",
+            "filter", "filters", "all", "shorts", "videos", "unwatched", "watched",
+            "recently uploaded", "live", "home", "subscriptions", "you", "library",
+            "back", "navigate up", "clear", "close", "cast", "notifications", "create"
+        )
+
+        data class CandidateCard(
+            val label: String,
+            val rect: android.graphics.Rect
+        )
+
+        val candidates = mutableListOf<CandidateCard>()
+
+        fun extractNodeSummary(node: AccessibilityNodeInfo): String {
+            val parts = mutableListOf<String>()
+            fun gather(n: AccessibilityNodeInfo, depth: Int) {
+                if (depth > 3 || parts.size >= 4) return
+                val t = n.text?.toString()?.trim().orEmpty()
+                val d = n.contentDescription?.toString()?.trim().orEmpty()
+                val chosen = t.ifBlank { d }
+                if (chosen.isNotBlank() && chosen.length >= 2 && chosen !in parts) {
+                    parts.add(chosen)
+                }
+                for (i in 0 until n.childCount) {
+                    val child = n.getChild(i) ?: continue
+                    gather(child, depth + 1)
+                }
+            }
+            gather(node, 0)
+            return parts.joinToString(" - ").replace(Regex("\\s+"), " ").take(90).trim()
+        }
+
+        fun traverse(node: AccessibilityNodeInfo) {
+            val rect = android.graphics.Rect()
+            node.getBoundsInScreen(rect)
+            val width = rect.width()
+            val height = rect.height()
+
+            val inMainViewport = !rect.isEmpty &&
+                rect.centerY() in minTopPx..maxBottomPx &&
+                height >= minCardHeightPx &&
+                width >= minCardWidthPx
+
+            if (node.isClickable && node.isEnabled && inMainViewport) {
+                val summary = extractNodeSummary(node)
+                val lower = summary.lowercase()
+                val isAd = lower.contains("sponsored") ||
+                    lower.startsWith("ad ") ||
+                    lower.contains(" ad ·") ||
+                    lower.contains("promoted")
+                val isExcluded = summary.isBlank() ||
+                    lower in excludedLabels ||
+                    summary.length < 3
+                if (!isAd && !isExcluded) {
+                    candidates.add(CandidateCard(summary, rect))
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                traverse(child)
+            }
+        }
+
+        traverse(root)
+
+        // Sort top-to-bottom then left-to-right and deduplicate nested/overlapping bounds
+        val sorted = candidates.sortedWith(compareBy<CandidateCard> { it.rect.top / 24 }.thenBy { it.rect.left })
+        val deduped = mutableListOf<ScreenOptionNode>()
+        for (card in sorted) {
+            val overlapsExisting = deduped.any { existing ->
+                kotlin.math.abs(existing.centerY - card.rect.centerY()) < (28f * dm.density) &&
+                    kotlin.math.abs(existing.centerX - card.rect.centerX()) < (screenW * 0.45f)
+            }
+            if (!overlapsExisting) {
+                deduped.add(
+                    ScreenOptionNode(
+                        label = card.label,
+                        centerX = card.rect.centerX(),
+                        centerY = card.rect.centerY()
+                    )
+                )
+                if (deduped.size >= maxItems) break
+            }
+        }
+        return deduped
+    }
+
+    /**
+     * Checks whether the foreground app is still rendering a loading spinner/buffering indicator.
+     */
+    fun hasLoadingIndicator(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val hit = findNodeMatching(root) { node ->
+            val cls = node.className?.toString().orEmpty()
+            if (cls.contains("ProgressBar", ignoreCase = true) && node.isVisibleToUser) {
+                return@findNodeMatching true
+            }
+            val resId = node.viewIdResourceName.orEmpty().lowercase()
+            if ((resId.contains("loading") || resId.contains("spinner") || resId.contains("progress")) &&
+                node.isVisibleToUser &&
+                !cls.contains("SeekBar", ignoreCase = true)
+            ) {
+                return@findNodeMatching true
+            }
+            val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
+            desc == "loading" || desc == "loading..." || desc == "buffering" || desc.contains("please wait")
+        }
+        return hit != null
+    }
+
+    /**
+     * Submits the active search/input field using IME Enter (API 30+), falling back to
+     * visible Search/Go/Submit keyboard or toolbar actions.
+     */
+    fun submitImeOrSearchAction(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val focusedInput = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
+            ?: findNodeMatching(root) { it.isEditable }
+
+        if (focusedInput != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (focusedInput.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
+                return true
+            }
+        }
+
+        val submitLabels = listOf("Search", "Go", "Submit", "Done", "Send")
+        for (label in submitLabels) {
+            val btn = findNodeMatching(root) { node ->
+                if (!node.isClickable || node.isEditable) return@findNodeMatching false
+                val text = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val resId = node.viewIdResourceName.orEmpty().substringAfterLast('/')
+                text.equals(label, ignoreCase = true) ||
+                    desc.equals(label, ignoreCase = true) ||
+                    (label == "Search" && (desc.contains("search", true) || resId.contains("search_btn", true) || resId.contains("submit", true)))
+            }
+            if (btn != null && tryClickUpTree(btn)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * If search stays on an autocomplete suggestion list (e.g., YouTube or Spotify dropdown),
+     * clicks the top suggestion matching [query].
+     */
+    fun clickFirstSearchSuggestion(query: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val dm = resources.displayMetrics
+        val minY = (dm.heightPixels * 0.10f).toInt()
+        val maxY = (dm.heightPixels * 0.55f).toInt()
+        val tokens = query.trim().lowercase().split(Regex("\\s+")).filter { it.length >= 2 }
+
+        val hit = findNodeMatching(root) { node ->
+            if (!node.isClickable || node.isEditable) return@findNodeMatching false
+            val rect = android.graphics.Rect()
+            node.getBoundsInScreen(rect)
+            if (rect.centerY() !in minY..maxY) return@findNodeMatching false
+            val text = node.text?.toString()?.trim().orEmpty().lowercase()
+            val desc = node.contentDescription?.toString()?.trim().orEmpty().lowercase()
+            val combined = "$text $desc"
+            tokens.isNotEmpty() && tokens.any { combined.contains(it) }
+        }
+        return hit != null && tryClickUpTree(hit)
+    }
+
+    /**
      * Hybrid Step C: Tap exact screen coordinates using AccessibilityService dispatchGesture.
      */
     suspend fun tapAtCoordinates(x: Float, y: Float): Boolean = suspendCancellableCoroutine { cont ->

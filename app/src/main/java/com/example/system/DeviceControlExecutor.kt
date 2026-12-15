@@ -1,9 +1,12 @@
 package com.example.system
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
@@ -12,14 +15,22 @@ import android.os.Build
 import android.os.SystemClock
 import android.provider.AlarmClock
 import android.provider.CalendarContract
+import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
 import android.view.KeyEvent
+import androidx.core.content.ContextCompat
+import com.example.voice.PhoneDialHelper
 import kotlin.math.roundToInt
 
 data class InstalledAppInfo(
     val label: String,
     val packageName: String
+)
+
+data class ContactMatch(
+    val displayName: String,
+    val phoneNumber: String
 )
 
 data class DeviceActionOutcome(
@@ -30,6 +41,20 @@ data class DeviceActionOutcome(
 )
 
 class DeviceControlExecutor(private val context: Context) {
+
+    fun hasContactsPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun hasCallPhonePermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CALL_PHONE
+        ) == PackageManager.PERMISSION_GRANTED
+    }
 
     fun getInstalledLauncherApps(): List<InstalledAppInfo> {
         val pm = context.packageManager
@@ -283,19 +308,169 @@ class DeviceControlExecutor(private val context: Context) {
         )
     }
 
-    fun dialPhoneNumber(phoneNumber: String): DeviceActionOutcome {
-        val clean = phoneNumber.trim()
-        if (clean.isBlank()) {
-            return DeviceActionOutcome(false, "Specify a phone number to dial.")
+    @SuppressLint("MissingPermission")
+    fun getContactsSummary(limit: Int = 30): List<String> {
+        if (!hasContactsPermission()) return emptyList()
+        val results = mutableListOf<String>()
+        val seenNames = mutableSetOf<String>()
+        val projection = arrayOf(
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+            ContactsContract.CommonDataKinds.Phone.NUMBER
+        )
+        runCatching {
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                projection,
+                null,
+                null,
+                "${ContactsContract.CommonDataKinds.Phone.STARRED} DESC, ${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
+            )?.use { cursor ->
+                val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                while (cursor.moveToNext() && results.size < limit) {
+                    val name = cursor.getString(nameIdx)?.trim().orEmpty()
+                    val num = cursor.getString(numIdx)?.trim().orEmpty()
+                    if (name.isNotBlank() && num.isNotBlank() && seenNames.add(name.lowercase())) {
+                        results.add(name)
+                    }
+                }
+            }
         }
-        val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(clean)}")).apply {
+        return results
+    }
+
+    @SuppressLint("MissingPermission")
+    fun findBestContactMatch(nameQuery: String): ContactMatch? {
+        if (!hasContactsPermission()) return null
+        val cleanQuery = nameQuery.trim()
+            .replace(Regex("(?i)^(my\\s+|the\\s+)"), "")
+            .trim()
+        if (cleanQuery.isBlank()) return null
+
+        val lowerQuery = cleanQuery.lowercase()
+        val queryTokens = lowerQuery.split(Regex("\\s+")).filter { it.isNotBlank() }
+
+        val projection = arrayOf(
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+            ContactsContract.CommonDataKinds.Phone.NUMBER,
+            ContactsContract.CommonDataKinds.Phone.STARRED,
+            ContactsContract.CommonDataKinds.Phone.IS_SUPER_PRIMARY
+        )
+
+        var bestMatch: ContactMatch? = null
+        var bestScore = Int.MIN_VALUE
+
+        runCatching {
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                projection,
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                val starredIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.STARRED)
+                val primaryIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.IS_SUPER_PRIMARY)
+
+                while (cursor.moveToNext()) {
+                    val displayName = cursor.getString(nameIdx)?.trim().orEmpty()
+                    val number = cursor.getString(numIdx)?.trim().orEmpty()
+                    if (displayName.isBlank() || number.isBlank()) continue
+
+                    val lowerName = displayName.lowercase()
+                    val nameTokens = lowerName.split(Regex("\\s+")).filter { it.isNotBlank() }
+                    var score = when {
+                        lowerName == lowerQuery -> 1000
+                        lowerName.startsWith(lowerQuery) -> 700
+                        nameTokens.any { it == lowerQuery } -> 650
+                        nameTokens.any { it.startsWith(lowerQuery) } -> 500
+                        lowerName.contains(lowerQuery) -> 350
+                        queryTokens.isNotEmpty() && queryTokens.all { qt -> lowerName.contains(qt) } -> 300
+                        else -> 0
+                    }
+
+                    if (score > 0) {
+                        if (starredIdx >= 0 && cursor.getInt(starredIdx) == 1) score += 25
+                        if (primaryIdx >= 0 && cursor.getInt(primaryIdx) == 1) score += 15
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestMatch = ContactMatch(displayName = displayName, phoneNumber = number)
+                        }
+                    }
+                }
+            }
+        }
+        return bestMatch
+    }
+
+    @SuppressLint("MissingPermission")
+    fun callOrDialTarget(rawTarget: String, preferDirectCall: Boolean = true): DeviceActionOutcome {
+        val trimmed = rawTarget.trim()
+        if (trimmed.isBlank()) {
+            return DeviceActionOutcome(false, "Please tell me who to call or which number to dial.")
+        }
+
+        // 1. Check for numeric phone numbers or spoken/raw *number# USSD codes ("star 1 2 3 hash" -> "*123#")
+        val normalizedDial = PhoneDialHelper.normalizeDialTarget(trimmed)
+        if (PhoneDialHelper.isDialableNumberOrCode(normalizedDial)) {
+            return launchTelUri(
+                dialString = normalizedDial,
+                displayLabel = normalizedDial,
+                preferDirectCall = preferDirectCall
+            )
+        }
+
+        // 2. Otherwise look up contact in device Contacts
+        if (!hasContactsPermission()) {
+            JarvisSystemBridge.requestPhoneContactsPermissionFromOverlay()
+            return DeviceActionOutcome(
+                false,
+                "Please allow Contacts and Phone access so I can call \"$trimmed\"."
+            )
+        }
+
+        val cleanName = trimmed
+            .replace(Regex("(?i)^(?:please\\s+)?(?:call|dial|phone|ring)\\s+"), "")
+            .trim()
+        val match = findBestContactMatch(cleanName)
+            ?: return DeviceActionOutcome(
+                false,
+                "I could not find \"$cleanName\" in your contacts."
+            )
+
+        val cleanContactNumber = PhoneDialHelper.normalizeDialTarget(match.phoneNumber)
+            .ifBlank { match.phoneNumber.trim() }
+
+        return launchTelUri(
+            dialString = cleanContactNumber,
+            displayLabel = "${match.displayName} ($cleanContactNumber)",
+            preferDirectCall = preferDirectCall
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun launchTelUri(
+        dialString: String,
+        displayLabel: String,
+        preferDirectCall: Boolean
+    ): DeviceActionOutcome {
+        // Uri.fromParts("tel", "*123#", null) preserves '#' as %23 so USSD codes never truncate!
+        val telUri = Uri.fromParts("tel", dialString, null)
+        val canDirectCall = preferDirectCall && hasCallPhonePermission()
+        val action = if (canDirectCall) Intent.ACTION_CALL else Intent.ACTION_DIAL
+        val intent = Intent(action, telUri).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return startSafeActivity(
             intent = intent,
-            successMsg = "Opening dialer for $clean.",
+            successMsg = if (canDirectCall) "Calling $displayLabel." else "Opening dialer for $displayLabel.",
             failMsg = "No phone dialer app available."
         )
+    }
+
+    fun dialPhoneNumber(phoneNumber: String): DeviceActionOutcome {
+        return callOrDialTarget(phoneNumber, preferDirectCall = true)
     }
 
     fun composeSms(recipient: String, body: String): DeviceActionOutcome {

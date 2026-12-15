@@ -536,12 +536,12 @@ fun SettingsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Always Listen for '${settings.wakeWord}' (Passive)",
+                            text = "Silent Mic Wake Trigger ('${settings.wakeWord}')",
                             color = TextPrimary
                         )
                         Text(
                             text = if (settings.continuousListening) {
-                                "Silently waits in background for '${settings.wakeWord}' with no beeps."
+                                "Silently monitors mic for '${settings.wakeWord}' like 'Hey Google' with zero beeps, then glows edge and listens."
                             } else {
                                 "Manual Mode active — tap Orb or Mic anytime to wake."
                             },

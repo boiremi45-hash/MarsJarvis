@@ -79,6 +79,9 @@ object JarvisSystemBridge {
     private val _requestStoragePermissionFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     val requestStoragePermissionFlow: SharedFlow<Unit> = _requestStoragePermissionFlow.asSharedFlow()
 
+    private val _requestPhoneContactsPermissionFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    val requestPhoneContactsPermissionFlow: SharedFlow<Unit> = _requestPhoneContactsPermissionFlow.asSharedFlow()
+
     private val _wakeServiceRunning = MutableStateFlow(false)
     val wakeServiceRunning: StateFlow<Boolean> = _wakeServiceRunning.asStateFlow()
 
@@ -104,6 +107,10 @@ object JarvisSystemBridge {
         _passiveListeningActive.value = passiveActive
     }
 
+    fun setConversationModeActive(active: Boolean) {
+        _conversationModeActive.value = active
+    }
+
     fun setTtsSpeaking(speaking: Boolean) {
         _ttsSpeaking.value = speaking
     }
@@ -118,6 +125,10 @@ object JarvisSystemBridge {
 
     fun requestStoragePermissionFromOverlay() {
         _requestStoragePermissionFlow.tryEmit(Unit)
+    }
+
+    fun requestPhoneContactsPermissionFromOverlay() {
+        _requestPhoneContactsPermissionFlow.tryEmit(Unit)
     }
 
     fun attachAccessibilityService(service: JarvisAccessibilityService?) {
