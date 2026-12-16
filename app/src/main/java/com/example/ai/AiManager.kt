@@ -166,6 +166,7 @@ class AiManager private constructor(context: Context) {
         installedApps: List<String>,
         recentContext: List<ContextStepMemory>,
         recentConversations: List<ConversationEntry> = emptyList(),
+        conversationMemorySnapshot: ConversationMemorySnapshot? = null,
         activePackage: String,
         screenTextLines: List<String>,
         screenBitmap: Bitmap? = null,
@@ -198,7 +199,9 @@ class AiManager private constructor(context: Context) {
             You are Mars Jarvis, a helpful AI assistant for $operatorName. Answer ANY question, explain anything, chat naturally. If the user asks to do a phone action, return a JSON action + also a spoken reply. If it's just a question, just answer normally.
 
             Always use clear, polite, professional English (no slang, no Pidgin).
-            Remember the Recent Conversation History below! If you previously asked a question and the user is replying now (for example choosing an option or answering yes/no/clarifying), continue naturally from that exact conversation.
+            Remember the Recent Conversation History & Active Entities below!
+            - If the user says "play it", "play that song", "open it", "call him", "call her", "tell me more about that", or refers to an earlier song/video/person/topic, resolve the exact item from Recent Conversation History / Active Entities immediately without asking "What do you mean?" or "Play what?".
+            - When the user says "play [resolved song/video]", emit steps: 1 OPEN target="YouTube", 2 SEARCH target="YouTube" value="<exact song/video title>", 3 PLAY target="first video".
             If returning JSON for a phone action, output ONLY a JSON object with this structure:
             {
               "spokenReply": "Short natural spoken response (or 'Done.' when executing immediate action)",
@@ -232,12 +235,19 @@ class AiManager private constructor(context: Context) {
             }
         }
 
-        val conversationBlock = if (recentConversations.isEmpty()) {
-            "None"
+        val (turnsFormatted, entitiesFormatted) = if (conversationMemorySnapshot != null &&
+            (conversationMemorySnapshot.turns.isNotEmpty() || conversationMemorySnapshot.entities.isNotEmpty())
+        ) {
+            ConversationMemoryHelper.formatContextForAi(conversationMemorySnapshot)
         } else {
-            recentConversations.take(6).reversed().joinToString("\n") { entry ->
-                "User: ${entry.command}\nJarvis: ${entry.response}"
+            val fallbackTurns = if (recentConversations.isEmpty()) {
+                "None"
+            } else {
+                recentConversations.take(20).reversed().joinToString("\n") { entry ->
+                    "User: ${entry.command}\nMars: ${entry.response}"
+                }
             }
+            fallbackTurns to "None"
         }
 
         val screenContextBlock = if (screenTextLines.isEmpty()) {
@@ -255,8 +265,10 @@ class AiManager private constructor(context: Context) {
             User Message: $userMessage
 
             Context:
-            - Recent Conversation History (Remember what we just discussed/asked):
-            $conversationBlock
+            - Active Remembered Entities (Songs, Videos, People, Apps, Topics - Newest First):
+            $entitiesFormatted
+            - Recent Conversation History (Last 20 Turns):
+            $turnsFormatted
             - Active App Package: ${activePackage.ifBlank { "Mars Jarvis" }}
             - Screen Context (Visible Accessibility Text): $screenContextBlock
             - Saved Contacts Sample: ${contactsSummary.ifBlank { "Contacts unavailable or none loaded" }}

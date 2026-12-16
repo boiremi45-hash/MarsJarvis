@@ -89,7 +89,8 @@ class MarsFloatingService : Service() {
         controller = JarvisEngineController.getInstance(applicationContext)
 
         val density = resources.displayMetrics.density
-        expandedSizePx = (92f * density).toInt()
+        val initialOrbDp = controller.uiState.value.orbConfig.orbSizeDp.coerceIn(60, 300).toFloat()
+        expandedSizePx = (initialOrbDp * density).toInt()
         dotSizePx = (40f * density).toInt()
         edgeThresholdPx = (24f * density).toInt()
         touchSlop = ViewConfiguration.get(this).scaledTouchSlop
@@ -415,7 +416,13 @@ class MarsFloatingService : Service() {
         controller.pauseFromMinimizedOrb()
         val state = controller.uiState.value
         val working = isGoldWorking(state)
-        orbView?.updateOrbState(goldActive = working, minimized = true, rms = 0f, alertPulse = false)
+        orbView?.updateOrbState(
+            goldActive = working,
+            minimized = true,
+            rms = 0f,
+            alertPulse = false,
+            config = state.orbConfig
+        )
         renderOverlayCards(state, forceRebuild = true)
     }
 
@@ -448,7 +455,8 @@ class MarsFloatingService : Service() {
             goldActive = isGoldWorking(state),
             minimized = false,
             rms = state.rmsLevel,
-            alertPulse = state.floatingOrbAlertPulse
+            alertPulse = state.floatingOrbAlertPulse,
+            config = state.orbConfig
         )
         renderOverlayCards(state, forceRebuild = true)
     }
@@ -462,9 +470,31 @@ class MarsFloatingService : Service() {
             state.voiceActivationState == VoiceActivationState.SPEAKING
     }
 
+    private fun applyUpdatedOrbSizeIfChanged(newSizeDp: Float) {
+        val density = resources.displayMetrics.density
+        val targetPx = (newSizeDp.coerceIn(60f, 300f) * density).toInt()
+        if (targetPx == expandedSizePx) return
+        expandedSizePx = targetPx
+        if (!isMinimized) {
+            val frame = orbFrame ?: return
+            val root = rootOrbLayout ?: return
+            val params = orbParams ?: return
+            frame.layoutParams = (frame.layoutParams as LinearLayout.LayoutParams).apply {
+                width = expandedSizePx
+                height = expandedSizePx
+            }
+            val screenW = resources.displayMetrics.widthPixels
+            val screenH = resources.displayMetrics.heightPixels
+            params.x = params.x.coerceIn(0, (screenW - expandedSizePx).coerceAtLeast(0))
+            params.y = params.y.coerceIn(0, (screenH - expandedSizePx).coerceAtLeast(0))
+            runCatching { windowManager.updateViewLayout(root, params) }
+        }
+    }
+
     private fun observeEngineState() {
         serviceScope.launch {
             controller.uiState.collect { state ->
+                applyUpdatedOrbSizeIfChanged(state.orbConfig.orbSizeDp.toFloat())
                 if (state.floatingOrbAlertPulse && isMinimized) {
                     expandFromDot()
                 }
@@ -472,7 +502,8 @@ class MarsFloatingService : Service() {
                     goldActive = isGoldWorking(state),
                     minimized = isMinimized,
                     rms = state.rmsLevel,
-                    alertPulse = state.floatingOrbAlertPulse
+                    alertPulse = state.floatingOrbAlertPulse,
+                    config = state.orbConfig
                 )
                 updateCaptionText(state.liveActionCaption)
                 syncStorageScanOverlay(state.isStorageScanning, state.storageScanProgress)
@@ -565,6 +596,9 @@ class MarsFloatingService : Service() {
         val container = cardContainer ?: return
         val signature = buildString {
             append(isOrbMenuOpen).append("|")
+            append(state.autoChatState.isActive).append(":")
+            append(state.autoChatState.contactName).append(":")
+            append(state.autoChatState.messagesSent).append("|")
             append(state.isLiveScreenSharing).append("|")
             append(state.liveScreenObservation).append("|")
             append(state.screenSuggestions.joinToString(",") { "${it.number}:${it.label}" }).append("|")
@@ -579,6 +613,12 @@ class MarsFloatingService : Service() {
         container.removeAllViews()
         var hasContent = false
         val density = resources.displayMetrics.density
+
+        // 0. Persistent Auto Chat Mode Banner (stays until user stops it)
+        if (state.autoChatState.isActive) {
+            hasContent = true
+            container.addView(buildAutoChatBannerView(state.autoChatState, density))
+        }
 
         // 1. Live Screen Share Indicator Pill
         if (state.isLiveScreenSharing) {
@@ -667,6 +707,55 @@ class MarsFloatingService : Service() {
             }
             setOnClickListener { onClick() }
         }
+    }
+
+    private fun buildAutoChatBannerView(autoChat: AutoChatUiState, density: Float): View {
+        val card = buildStyledCard(Color.rgb(255, 215, 0), density)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val dot = View(this).apply {
+            val size = (10f * density).toInt()
+            layoutParams = LinearLayout.LayoutParams(size, size).apply {
+                marginEnd = (8f * density).toInt()
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.rgb(255, 215, 0))
+            }
+        }
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        textCol.addView(TextView(this).apply {
+            text = "MARS AUTO CHAT ON"
+            setTextColor(Color.rgb(255, 215, 0))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        textCol.addView(TextView(this).apply {
+            text = "Chatting ${autoChat.contactName} on ${autoChat.appLabel} • ${autoChat.messagesSent} sent"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        val stopBtn = buildActionButton(
+            label = "Stop",
+            bgColor = Color.rgb(64, 24, 24),
+            textColor = Color.rgb(255, 190, 190),
+            borderColor = Color.rgb(255, 100, 100),
+            density = density
+        ) {
+            controller.stopAutoChat()
+        }
+        row.addView(dot)
+        row.addView(textCol)
+        row.addView(stopBtn)
+        card.addView(row)
+        return card
     }
 
     private fun buildLiveSharePillView(observation: String, density: Float): View {

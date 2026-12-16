@@ -10,11 +10,19 @@ import android.graphics.Shader
 import android.util.AttributeSet
 import android.view.View
 import android.view.animation.LinearInterpolator
+import com.example.data.repository.FloatingOrbBackground
+import com.example.data.repository.OrbBorderColorOption
+import com.example.data.repository.OrbVisualConfig
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
 
+/**
+ * Floating Orb view: renders swirling 3D particles ONLY (NO face inside floating orb).
+ * Honors [OrbVisualConfig] for border visibility/color/thickness and background style
+ * (Transparent, Black, or Blurred), plus Green idle <-> Yellow listening/active state.
+ */
 class MarsFloatingOrbView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null
@@ -46,10 +54,10 @@ class MarsFloatingOrbView @JvmOverloads constructor(
     private var isMinimizedDot = false
     private var isAlertPulsing = false
     private var rmsBoost = 0f
+    private var orbConfig: OrbVisualConfig = OrbVisualConfig()
 
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val backdropPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(205, 6, 12, 8)
         style = Paint.Style.FILL
     }
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -65,21 +73,19 @@ class MarsFloatingOrbView @JvmOverloads constructor(
         goldActive: Boolean,
         minimized: Boolean,
         rms: Float,
-        alertPulse: Boolean = false
+        alertPulse: Boolean = false,
+        config: OrbVisualConfig = orbConfig
     ) {
         val changed = (isGoldActive != goldActive) ||
             (isMinimizedDot != minimized) ||
-            (isAlertPulsing != alertPulse)
+            (isAlertPulsing != alertPulse) ||
+            (orbConfig != config)
         isGoldActive = goldActive
         isMinimizedDot = minimized
         isAlertPulsing = alertPulse
+        orbConfig = config
         rmsBoost = rms.coerceIn(0f, 1f)
         if (changed) {
-            backdropPaint.color = if (goldActive) {
-                Color.argb(220, 22, 16, 2)
-            } else {
-                Color.argb(205, 4, 18, 10)
-            }
             invalidate()
         }
     }
@@ -114,13 +120,13 @@ class MarsFloatingOrbView @JvmOverloads constructor(
         val cx = w / 2f
         val cy = h / 2f
         val maxR = min(w, h) * 0.48f
+        val density = resources.displayMetrics.density
 
-        // Idle: Neon Green #00FF88, Active (Listening/Working): Glowing Gold #FFD700 / #FFC300
-        val primaryColor = if (isGoldActive) Color.rgb(255, 215, 0) else Color.rgb(0, 255, 136)
+        // Idle: Neon Green #00FF88, Active/Listening: Glowing Yellow/Gold #FFE600 / #FFD700
+        val primaryColor = if (isGoldActive) Color.rgb(255, 230, 0) else Color.rgb(0, 255, 136)
         val secondaryColor = if (isGoldActive) Color.rgb(255, 195, 0) else Color.rgb(0, 210, 110)
 
         if (isMinimizedDot) {
-            // Very small ~40dp edge dot: muted paused halo + compact glowing core
             val dotR = maxR * 0.72f
             glowPaint.shader = RadialGradient(
                 cx, cy, maxR,
@@ -133,31 +139,36 @@ class MarsFloatingOrbView @JvmOverloads constructor(
             )
             canvas.drawCircle(cx, cy, maxR, glowPaint)
 
-            backdropPaint.color = Color.argb(230, 18, 18, 18)
-            canvas.drawCircle(cx, cy, dotR, backdropPaint)
+            if (orbConfig.floatingBackground == FloatingOrbBackground.BLACK) {
+                backdropPaint.shader = null
+                backdropPaint.color = Color.argb(230, 14, 14, 14)
+                canvas.drawCircle(cx, cy, dotR, backdropPaint)
+            }
 
-            ringPaint.color = primaryColor
-            ringPaint.alpha = 210
-            ringPaint.strokeWidth = (maxR * 0.14f).coerceAtLeast(3f)
-            canvas.drawCircle(cx, cy, dotR, ringPaint)
+            if (orbConfig.hasVisibleBorder) {
+                ringPaint.color = orbConfig.borderColor.colorArgb
+                ringPaint.alpha = 210
+                ringPaint.strokeWidth = (orbConfig.borderThicknessDp * density).coerceAtLeast(2f)
+                canvas.drawCircle(cx, cy, dotR, ringPaint)
+            }
 
             particlePaint.color = primaryColor
-            particlePaint.alpha = 230
-            canvas.drawCircle(cx, cy, dotR * 0.36f, particlePaint)
+            particlePaint.alpha = 235
+            canvas.drawCircle(cx, cy, dotR * 0.38f, particlePaint)
             return
         }
 
         // Outer volumetric glow halo
         val glowAlpha = when {
-            isAlertPulsing -> 235
+            isAlertPulsing -> 225
             isGoldActive -> 185
-            else -> 145
+            else -> 135
         }
         glowPaint.shader = RadialGradient(
             cx, cy, maxR,
             intArrayOf(
                 Color.argb(glowAlpha, Color.red(primaryColor), Color.green(primaryColor), Color.blue(primaryColor)),
-                Color.argb(75, Color.red(secondaryColor), Color.green(secondaryColor), Color.blue(secondaryColor)),
+                Color.argb(65, Color.red(secondaryColor), Color.green(secondaryColor), Color.blue(secondaryColor)),
                 Color.TRANSPARENT
             ),
             floatArrayOf(0.25f, 0.72f, 1f),
@@ -165,29 +176,57 @@ class MarsFloatingOrbView @JvmOverloads constructor(
         )
         canvas.drawCircle(cx, cy, maxR, glowPaint)
 
-        // Core translucent dark sphere backing so orb remains vivid over white apps
         val sphereR = maxR * (0.74f + if (isGoldActive) rmsBoost * 0.08f else 0f)
-        canvas.drawCircle(cx, cy, sphereR, backdropPaint)
 
-        // Outer glowing orbital border
-        ringPaint.color = primaryColor
-        ringPaint.alpha = if (isGoldActive || isAlertPulsing) 250 else 190
-        ringPaint.strokeWidth = if (isGoldActive || isAlertPulsing) 4.2f else 2.5f
-        canvas.drawCircle(cx, cy, sphereR, ringPaint)
+        // Background mode: Transparent (none), Black circle, or Blurred soft frosted circle
+        when (orbConfig.floatingBackground) {
+            FloatingOrbBackground.TRANSPARENT -> Unit
+            FloatingOrbBackground.BLACK -> {
+                backdropPaint.shader = null
+                backdropPaint.color = Color.argb(232, 8, 8, 8)
+                canvas.drawCircle(cx, cy, sphereR, backdropPaint)
+            }
+            FloatingOrbBackground.BLURRED -> {
+                backdropPaint.shader = RadialGradient(
+                    cx, cy, sphereR,
+                    intArrayOf(
+                        Color.argb(158, 22, 26, 24),
+                        Color.argb(95, 12, 16, 14),
+                        Color.TRANSPARENT
+                    ),
+                    floatArrayOf(0.35f, 0.80f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawCircle(cx, cy, sphereR, backdropPaint)
+                backdropPaint.shader = null
+            }
+        }
 
-        // Ripple wave when listening / working in Gold mode or glowing on message alert
+        // Outer border ring ONLY if Show Border is ON and Border Color != NONE
+        if (orbConfig.hasVisibleBorder) {
+            val configuredColor = when (orbConfig.borderColor) {
+                OrbBorderColorOption.NONE -> primaryColor
+                else -> orbConfig.borderColor.colorArgb
+            }
+            ringPaint.color = configuredColor
+            ringPaint.alpha = if (isGoldActive || isAlertPulsing) 250 else 205
+            ringPaint.strokeWidth = (orbConfig.borderThicknessDp * density).coerceAtLeast(1f)
+            canvas.drawCircle(cx, cy, sphereR, ringPaint)
+        }
+
+        // Ripple wave when listening / working in Yellow mode or glowing on message alert
         if (isGoldActive || isAlertPulsing) {
             val waveProgress = (phase / (2.0 * PI).toFloat()) % 1f
             val waveR = sphereR + (maxR - sphereR) * waveProgress
             ringPaint.color = if (isAlertPulsing && !isGoldActive) Color.rgb(0, 255, 136) else secondaryColor
-            ringPaint.alpha = ((1f - waveProgress) * 210).toInt()
-            ringPaint.strokeWidth = 3.5f
+            ringPaint.alpha = ((1f - waveProgress) * 195).toInt()
+            ringPaint.strokeWidth = 3.2f
             canvas.drawCircle(cx, cy, waveR, ringPaint)
         }
 
-        // Swirling 3D particle cloud (green when idle, gold when listening/working)
-        val density = resources.displayMetrics.density
-        val speedMult = if (isGoldActive) 1.7f else 1f
+        // Swirling 3D particle cloud (scaled proportionally to orb radius)
+        val sizeRatio = (sphereR / (46f * density)).coerceIn(0.65f, 2.2f)
+        val speedMult = if (isGoldActive) 1.75f else 1f
         for (p in particles) {
             val angle = p.thetaOffset + phase * p.speedFactor * speedMult
             val sinPhi = sin(p.phi)
@@ -203,7 +242,7 @@ class MarsFloatingOrbView @JvmOverloads constructor(
 
             particlePaint.color = if (depth > 0.55f) primaryColor else secondaryColor
             particlePaint.alpha = (95 + depth * 160).toInt().coerceIn(70, 255)
-            val dotRadius = density * (1.25f + depth * 1.45f) * p.sizeScale
+            val dotRadius = density * (1.25f + depth * 1.35f) * p.sizeScale * (0.75f + sizeRatio * 0.25f)
             canvas.drawCircle(px, py, dotRadius, particlePaint)
         }
     }

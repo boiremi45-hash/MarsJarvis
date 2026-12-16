@@ -1,6 +1,9 @@
 package com.example
 
 import com.example.ai.AiManager
+import com.example.ai.ConversationMemoryHelper
+import com.example.ai.ConversationMemorySnapshot
+import com.example.ai.RememberedEntityType
 import com.example.ai.UniversalCommandPlanner
 import com.example.ai.UniversalPlanStep
 import com.example.ai.UniversalVerb
@@ -11,6 +14,12 @@ import com.example.data.model.LearnedCommandSkill
 import com.example.data.model.TaskPriority
 import com.example.data.repository.AiProviderPreference
 import com.example.data.repository.ApiKeyRepository
+import com.example.data.repository.FloatingOrbBackground
+import com.example.data.repository.OrbBorderColorOption
+import com.example.data.repository.OrbSizePreset
+import com.example.data.repository.OrbVisualConfig
+import com.example.system.AutoChatCommand
+import com.example.system.AutoChatParser
 import com.example.voice.AppSection
 import com.example.voice.JarvisCommandProcessor
 import com.example.voice.PhoneDialHelper
@@ -389,5 +398,113 @@ class JarvisCommandProcessorTest {
 
         val unmatched = JarvisCommandProcessor.findMatchingLearnedSkill("what is the weather today", skills)
         assertNull(unmatched)
+    }
+
+    @Test
+    fun `orb visual config respects border off, defaults, and clamped ranges`() {
+        val defaultCfg = OrbVisualConfig()
+        assertEquals(200, defaultCfg.orbSizeDp)
+        assertTrue(defaultCfg.showBorder)
+        assertTrue(defaultCfg.hasVisibleBorder)
+        assertEquals(FloatingOrbBackground.TRANSPARENT, defaultCfg.floatingBackground)
+
+        val borderOff = defaultCfg.copy(showBorder = false)
+        assertFalse(borderOff.hasVisibleBorder)
+
+        val borderNone = defaultCfg.copy(showBorder = true, borderColor = OrbBorderColorOption.NONE)
+        assertFalse(borderNone.hasVisibleBorder)
+
+        val clamped = OrbVisualConfig(orbSizeDp = 999, borderThicknessDp = 25f).sanitized()
+        assertEquals(OrbVisualConfig.MAX_ORB_SIZE_DP, clamped.orbSizeDp)
+        assertEquals(OrbVisualConfig.MAX_BORDER_THICKNESS_DP, clamped.borderThicknessDp, 0.01f)
+        assertEquals(80, OrbSizePreset.SMALL.dp)
+        assertEquals(140, OrbSizePreset.MEDIUM.dp)
+        assertEquals(200, OrbSizePreset.LARGE.dp)
+        assertEquals(260, OrbSizePreset.EXTRA_LARGE.dp)
+    }
+
+    @Test
+    fun `conversation memory persists turns, caps history, and resolves pronouns like ok play it`() {
+        var snapshot = ConversationMemorySnapshot()
+        snapshot = ConversationMemoryHelper.appendTurn(
+            snapshot = snapshot,
+            userText = "Has Davido released any new song?",
+            assistantText = "Yes, Davido recently released the song \"With You\" featuring Omah Lay."
+        )
+        assertEquals(1, snapshot.turns.size)
+        assertTrue(snapshot.entities.any { it.type == RememberedEntityType.SONG && it.label.contains("With You") })
+
+        val resolvedPlay = ConversationMemoryHelper.resolveEntityReference("Ok play it", snapshot)
+        assertNotNull(resolvedPlay.directYouTubePlayQuery)
+        assertTrue(resolvedPlay.directYouTubePlayQuery!!.contains("With You"))
+        assertTrue(resolvedPlay.resolvedPrompt.contains("Open YouTube"))
+
+        val roundTrip = ConversationMemoryHelper.deserialize(ConversationMemoryHelper.serialize(snapshot))
+        assertEquals(snapshot.turns.size, roundTrip.turns.size)
+        assertEquals(snapshot.primaryEntityLabel, roundTrip.primaryEntityLabel)
+
+        var bigSnapshot = ConversationMemorySnapshot()
+        for (i in 1..35) {
+            bigSnapshot = ConversationMemoryHelper.appendTurn(
+                bigSnapshot,
+                userText = "Question number $i about Topic$i",
+                assistantText = "Answer $i about Topic$i"
+            )
+        }
+        assertEquals(ConversationMemoryHelper.MAX_TURNS, bigSnapshot.turns.size)
+        assertTrue(bigSnapshot.entities.size <= ConversationMemoryHelper.MAX_ENTITIES)
+        val (turnsBlock, _) = ConversationMemoryHelper.formatContextForAi(bigSnapshot)
+        assertTrue(turnsBlock.contains("Question number 35"))
+        assertFalse(turnsBlock.contains("Question number 5\n"))
+
+        assertTrue(ConversationMemoryHelper.isForgetEverythingCommand("Mars forget everything"))
+        assertTrue(ConversationMemoryHelper.isForgetEverythingCommand("forget everything"))
+        assertFalse(ConversationMemoryHelper.isForgetEverythingCommand("play that song"))
+    }
+
+    @Test
+    fun `auto chat parser handles start, live injection, stop, and chrome filtering`() {
+        assertEquals(
+            AutoChatCommand.StartCurrentScreen,
+            AutoChatParser.parseCommand("Mars, chat this person for me")
+        )
+        assertEquals(
+            AutoChatCommand.StartNamedContact("John", "WhatsApp"),
+            AutoChatParser.parseCommand("Mars, chat John on WhatsApp")
+        )
+        assertEquals(
+            AutoChatCommand.InjectMessage("I dey come"),
+            AutoChatParser.parseCommand("Mars, tell am say I dey come", isAutoChatCurrentlyActive = true)
+        )
+        assertEquals(
+            AutoChatCommand.Stop,
+            AutoChatParser.parseCommand("Mars stop", isAutoChatCurrentlyActive = true)
+        )
+
+        val parsed = AutoChatParser.parseAnalysisJson(
+            """
+            ```json
+            {"contactName":"Tunde","language":"Pidgin","tone":"Casual","styleSummary":"Uses Pidgin slang","reply":"No wahala bro, I dey come!"}
+            ```
+            """.trimIndent()
+        )
+        assertNotNull(parsed)
+        assertEquals("Pidgin", parsed?.language)
+        assertEquals("No wahala bro, I dey come!", parsed?.reply)
+
+        val filtered = AutoChatParser.filterConversationLines(
+            rawLines = listOf("Type a message", "10:42 AM", "How far bro?", "I dey come"),
+            lastSentReplies = setOf("I dey come")
+        )
+        assertEquals(listOf("How far bro?"), filtered)
+    }
+
+    @Test
+    fun `wake word detection supports mars, hey mars, tony, and custom wake word`() {
+        assertTrue(JarvisCommandProcessor.containsAnyWakeTrigger("Mars what time is it", "tony"))
+        assertTrue(JarvisCommandProcessor.containsAnyWakeTrigger("Hey Mars open YouTube", "tony"))
+        assertTrue(JarvisCommandProcessor.containsAnyWakeTrigger("tony open camera", "tony"))
+        assertEquals("what time is it", JarvisCommandProcessor.stripAnyWakeTrigger("Mars, what time is it", "tony"))
+        assertEquals("open YouTube", JarvisCommandProcessor.stripAnyWakeTrigger("Hey Mars open YouTube", "tony"))
     }
 }

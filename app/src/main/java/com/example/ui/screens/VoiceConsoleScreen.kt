@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
@@ -27,8 +28,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -71,6 +74,7 @@ fun VoiceConsoleScreen(
     onExecuteCommand: (String) -> Unit,
     onClearHistory: () -> Unit,
     onRequestAudioPermission: () -> Unit,
+    onStopAutoChat: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var commandText by rememberSaveable { mutableStateOf("") }
@@ -109,7 +113,8 @@ fun VoiceConsoleScreen(
                     OrbitalCoreVisualizer(
                         activationState = effectiveOrbState,
                         rmsLevel = uiState.rmsLevel,
-                        size = 180.dp,
+                        size = uiState.orbConfig.orbSizeDp.coerceIn(80, 220).dp,
+                        orbConfig = uiState.orbConfig,
                         isWorking = isListening || uiState.isPlanRunning,
                         onClick = {
                             if (uiState.voiceActivationState == VoiceActivationState.LISTENING_COMMAND) {
@@ -124,6 +129,71 @@ fun VoiceConsoleScreen(
                         state = effectiveOrbState,
                         wakeWord = settings.wakeWord
                     )
+
+                    val remembered = uiState.rememberedEntityLabel
+                    if (!remembered.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = HudGlassPanel,
+                            border = BorderStroke(1.dp, ArcCyan.copy(alpha = 0.55f)),
+                            modifier = Modifier.testTag("chat_memory_indicator_chip")
+                        ) {
+                            Text(
+                                text = "Remembering: $remembered",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ArcCyan,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+
+                    if (uiState.autoChatState.isActive) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = HudGlassPanel,
+                            border = BorderStroke(1.dp, ArcCyan),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("chat_autochat_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "MARS AUTO CHAT ON",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = ArcCyan
+                                    )
+                                    Text(
+                                        text = "Chatting ${uiState.autoChatState.contactName.ifBlank { "contact" }} on ${uiState.autoChatState.appLabel.ifBlank { "chat" }} • ${uiState.autoChatState.messagesSent} sent",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextPrimary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Button(
+                                    onClick = onStopAutoChat,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = DangerCrimson,
+                                        contentColor = ObsidianVoid
+                                    ),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("chat_stop_autochat_button")
+                                ) {
+                                    Text("Stop Auto Chat", maxLines = 1)
+                                }
+                            }
+                        }
+                    }
 
                     when (val aiState = uiState.aiRoutingState) {
                         AiRoutingState.Processing -> {

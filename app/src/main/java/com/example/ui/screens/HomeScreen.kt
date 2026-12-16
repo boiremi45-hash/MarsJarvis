@@ -128,6 +128,7 @@ fun HomeScreen(
     onUserWillTypeReply: () -> Unit,
     onDismissMessageAlert: () -> Unit,
     onOpenLearnedSkills: () -> Unit = {},
+    onStopAutoChat: () -> Unit = {},
     onOpenDrawer: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -288,7 +289,7 @@ fun HomeScreen(
                             )
                             Text(
                                 text = when {
-                                    uiState.isConversationModeActive -> "Follow-up 15s"
+                                    uiState.isConversationModeActive -> "Follow-up 5s"
                                     uiState.isPassiveListeningActive -> "Listening"
                                     else -> "Manual"
                                 },
@@ -311,6 +312,58 @@ fun HomeScreen(
             }
         }
 
+        // Persistent Auto Chat Mode Banner
+        if (uiState.autoChatState.isActive) {
+            item {
+                HudGlassCard(
+                    borderColor = GoldPrimary,
+                    modifier = Modifier.testTag("home_autochat_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "MARS AUTO CHAT ON",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = GoldPrimary
+                            )
+                            Text(
+                                text = "Chatting ${uiState.autoChatState.contactName.ifBlank { "contact" }} on ${uiState.autoChatState.appLabel.ifBlank { "chat" }} • ${uiState.autoChatState.messagesSent} sent",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = TextPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Language: ${uiState.autoChatState.detectedLanguage} • Say 'Mars stop' or tap Stop",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Button(
+                            onClick = onStopAutoChat,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = GoldPrimary,
+                                contentColor = ObsidianVoid
+                            ),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("home_stop_autochat_button")
+                        ) {
+                            Text("Stop Auto Chat", maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
+
         // 2. Center BIG GLOWING GOLD ORB + Typewriter Caption directly BELOW Orb + Greeting Text
         item {
             Column(
@@ -323,7 +376,8 @@ fun HomeScreen(
                 OrbitalCoreVisualizer(
                     activationState = effectiveOrbState,
                     rmsLevel = uiState.rmsLevel,
-                    size = 212.dp,
+                    size = null,
+                    orbConfig = uiState.orbConfig,
                     isWorking = isWorking,
                     onClick = onPushToTalk
                 )
@@ -335,6 +389,25 @@ fun HomeScreen(
                     state = effectiveOrbState,
                     wakeWord = memory.settings.wakeWord
                 )
+
+                val remembered = uiState.rememberedEntityLabel
+                if (!remembered.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = HudGlassPanelElevated,
+                        border = BorderStroke(1.dp, GoldPrimary.copy(alpha = 0.55f)),
+                        modifier = Modifier.testTag("home_memory_indicator_chip")
+                    ) {
+                        Text(
+                            text = "Remembering: $remembered",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = GoldPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                        )
+                    }
+                }
 
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,

@@ -14,9 +14,13 @@ import com.example.data.model.JarvisSettings
 import com.example.data.model.TaskPriority
 import com.example.data.repository.AiProviderPreference
 import com.example.data.repository.ApiKeyRepository
+import com.example.data.repository.FloatingOrbBackground
 import com.example.data.repository.JarvisMemoryRepository
 import com.example.data.repository.MemoryStorageMeta
+import com.example.data.repository.OrbBorderColorOption
+import com.example.data.repository.OrbVisualConfig
 import com.example.system.ActiveNotificationInfo
+import com.example.system.AutoChatUiState
 import com.example.system.InstalledAppInfo
 import com.example.system.JarvisEngineController
 import com.example.system.StorageScanResult
@@ -144,7 +148,14 @@ data class JarvisUiState(
     // 7. Learned Screen-Recording Skills
     val isLearningVideoSkill: Boolean = false,
     val videoLearningStatus: String = "",
-    val videoLearningError: String? = null
+    val videoLearningError: String? = null,
+    // 8. Orb Visual Settings (Size, Border, Floating Background)
+    val orbConfig: OrbVisualConfig = OrbVisualConfig(),
+    // 9. Auto Chat Mode
+    val autoChatState: AutoChatUiState = AutoChatUiState(),
+    // 10. Persistent Conversation Memory
+    val rememberedEntityLabel: String? = null,
+    val conversationTurnCount: Int = 0
 )
 
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
@@ -272,4 +283,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         controller.navigateTo(AppSection.MEMORY)
         controller.selectMemoryTab(MemoryTab.LEARNED)
     }
+
+    // 8. Orb Visual Settings
+    fun updateOrbSize(sizeDp: Float) = controller.updateOrbSize(sizeDp)
+    fun updateOrbShowBorder(show: Boolean) = controller.updateOrbShowBorder(show)
+    fun updateOrbBorderColor(option: OrbBorderColorOption) = controller.updateOrbBorderColor(option)
+    fun updateOrbBorderThickness(thicknessDp: Float) = controller.updateOrbBorderThickness(thicknessDp)
+    fun updateFloatingOrbBackground(bg: FloatingOrbBackground) = controller.updateFloatingOrbBackground(bg)
+    fun resetOrbDefaults() = controller.resetOrbDefaults()
+
+    // 9. Auto Chat & Memory Actions
+    fun stopAutoChat() = controller.stopAutoChat()
+    fun forgetEverything() = controller.forgetEverything()
 }

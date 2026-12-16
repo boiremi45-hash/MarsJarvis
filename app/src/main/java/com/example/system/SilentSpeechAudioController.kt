@@ -100,6 +100,23 @@ object SilentSpeechAudioController {
         }
     }
 
+    /**
+     * Plays ONE brief soft chime ONCE when wake word is detected or user taps the orb,
+     * signaling transition from Green standby to Yellow listening mode.
+     */
+    fun playWakeChimeOnce(context: Context, voiceMuted: Boolean) {
+        if (voiceMuted) return
+        ensureUnmutedNow(context)
+        runCatching {
+            val tg = synchronized(lock) {
+                toneGenerator ?: ToneGenerator(AudioManager.STREAM_MUSIC, 55).also {
+                    toneGenerator = it
+                }
+            }
+            tg.startTone(ToneGenerator.TONE_PROP_BEEP2, 85)
+        }
+    }
+
     fun release() {
         cachedAppContext?.let { ensureUnmutedNow(it) }
         synchronized(lock) {

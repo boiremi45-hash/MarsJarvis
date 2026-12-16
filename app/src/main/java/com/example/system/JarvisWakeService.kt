@@ -353,9 +353,9 @@ class JarvisWakeService : Service() {
 
             val wakeWord = currentWakeWord
             if (!transcript.isNullOrBlank() &&
-                JarvisCommandProcessor.containsWakeWord(transcript, wakeWord)
+                JarvisCommandProcessor.containsAnyWakeTrigger(transcript, wakeWord)
             ) {
-                val remainder = JarvisCommandProcessor.stripWakeWord(transcript, wakeWord)
+                val remainder = JarvisCommandProcessor.stripAnyWakeTrigger(transcript, wakeWord)
                 showEdgeGlowForDuration(EDGE_GLOW_DURATION_MS)
                 cooldownUntilElapsedMs = SystemClock.elapsedRealtime() + 1_200L
 
@@ -569,7 +569,7 @@ class JarvisWakeService : Service() {
                                 ?.trim()
                                 .orEmpty()
                             if (partial.isNotBlank() &&
-                                JarvisCommandProcessor.containsWakeWord(partial, currentWakeWord)
+                                JarvisCommandProcessor.containsAnyWakeTrigger(partial, currentWakeWord)
                             ) {
                                 finish(WakeVerifyOutcome(partial, backendFailed = false))
                             }
@@ -648,7 +648,7 @@ class JarvisWakeService : Service() {
                             ?.trim()
                             .orEmpty()
                         if (partial.isNotBlank() &&
-                            JarvisCommandProcessor.containsWakeWord(partial, currentWakeWord)
+                            JarvisCommandProcessor.containsAnyWakeTrigger(partial, currentWakeWord)
                         ) {
                             finish(partial)
                         }
@@ -882,7 +882,7 @@ class JarvisWakeService : Service() {
         )
         val title = if (isPassiveMode) "Mars Jarvis Silent Trigger" else "Mars Jarvis Manual Mode"
         val text = if (isPassiveMode) {
-            "Silently waiting for '$displayWake' (no beeps)..."
+            "Silently listening for 'Mars' / '$displayWake' (no beeps)..."
         } else {
             "Manual Mode — Tap Orb or Mic to wake"
         }

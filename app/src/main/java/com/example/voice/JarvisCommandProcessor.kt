@@ -44,10 +44,42 @@ enum class VoiceConfirmationDecision {
 
 object JarvisCommandProcessor {
 
+    fun wakeTriggersFor(wakeWord: String): List<String> {
+        val custom = wakeWord.trim().lowercase().ifBlank { "tony" }
+        return listOf("hey mars", "mars", "tony", custom).distinct()
+    }
+
     fun containsWakeWord(transcript: String, wakeWord: String): Boolean {
         val clean = transcript.trim().lowercase()
         val wake = wakeWord.trim().lowercase().ifBlank { "tony" }
         return Regex("\\b${Regex.escape(wake)}\\b").containsMatchIn(clean)
+    }
+
+    fun containsAnyWakeTrigger(transcript: String, wakeWord: String): Boolean {
+        val clean = transcript.trim().lowercase()
+        if (clean.isBlank()) return false
+        return wakeTriggersFor(wakeWord).any { trigger ->
+            Regex("\\b${Regex.escape(trigger)}\\b").containsMatchIn(clean)
+        }
+    }
+
+    fun stripWakeWord(transcript: String, wakeWord: String): String {
+        val wake = wakeWord.trim().ifBlank { "tony" }
+        val pattern = Regex("(?i).*?\\b${Regex.escape(wake)}\\b[,:\\s]*")
+        return pattern.replaceFirst(transcript.trim(), "").trim()
+    }
+
+    fun stripAnyWakeTrigger(transcript: String, wakeWord: String): String {
+        val trimmed = transcript.trim()
+        val triggers = wakeTriggersFor(wakeWord).sortedByDescending { it.length }
+        for (trigger in triggers) {
+            val regex = Regex("(?i)\\b${Regex.escape(trigger)}\\b")
+            if (regex.containsMatchIn(trimmed.lowercase())) {
+                val pattern = Regex("(?i).*?\\b${Regex.escape(trigger)}\\b[,:\\s]*")
+                return pattern.replaceFirst(trimmed, "").trim()
+            }
+        }
+        return trimmed
     }
 
     fun parseVoiceConfirmationDecision(
@@ -55,8 +87,8 @@ object JarvisCommandProcessor {
         wakeWord: String = "tony"
     ): VoiceConfirmationDecision {
         var clean = rawInput.trim().lowercase()
-        if (containsWakeWord(clean, wakeWord)) {
-            clean = stripWakeWord(clean, wakeWord).lowercase()
+        if (containsAnyWakeTrigger(clean, wakeWord)) {
+            clean = stripAnyWakeTrigger(clean, wakeWord).lowercase()
         }
         clean = clean
             .replace(Regex("[^a-z0-9\\s']"), " ")
@@ -89,16 +121,10 @@ object JarvisCommandProcessor {
         return VoiceConfirmationDecision.UNKNOWN
     }
 
-    fun stripWakeWord(transcript: String, wakeWord: String): String {
-        val wake = wakeWord.trim().ifBlank { "tony" }
-        val pattern = Regex("(?i).*?\\b${Regex.escape(wake)}\\b[,:\\s]*")
-        return pattern.replaceFirst(transcript.trim(), "").trim()
-    }
-
     fun isStopConversationPhrase(rawInput: String, wakeWord: String = "tony"): Boolean {
         var clean = rawInput.trim().lowercase()
-        if (containsWakeWord(clean, wakeWord)) {
-            clean = stripWakeWord(clean, wakeWord).lowercase()
+        if (containsAnyWakeTrigger(clean, wakeWord)) {
+            clean = stripAnyWakeTrigger(clean, wakeWord).lowercase()
         }
         clean = clean
             .replace(Regex("[^a-z0-9\\s']"), " ")

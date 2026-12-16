@@ -14,6 +14,9 @@ import android.provider.Settings
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.ai.AiManager
+import com.example.ai.ConversationMemoryHelper
+import com.example.ai.ConversationMemorySnapshot
+import com.example.ai.ConversationMemoryStore
 import com.example.ai.PlanStepStatus
 import com.example.ai.ScreenSuggestionOption
 import com.example.ai.SuggestedReplyOption
@@ -34,7 +37,10 @@ import com.example.data.model.TaskPriority
 import com.example.data.model.UniversalCommandRun
 import com.example.data.repository.AiProviderPreference
 import com.example.data.repository.ApiKeyRepository
+import com.example.data.repository.FloatingOrbBackground
 import com.example.data.repository.JarvisMemoryRepository
+import com.example.data.repository.OrbBorderColorOption
+import com.example.data.repository.OrbPreferencesRepository
 import com.example.ui.viewmodel.AiRoutingState
 import com.example.ui.viewmodel.IncomingMessageAlert
 import com.example.ui.viewmodel.JarvisUiState
@@ -67,6 +73,8 @@ class JarvisEngineController private constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val repository = JarvisMemoryRepository(appContext)
+    private val orbPreferencesRepository = OrbPreferencesRepository(appContext)
+    private val conversationMemoryStore = ConversationMemoryStore(appContext)
     private val aiManager = AiManager.getInstance(appContext)
     private val apiKeyRepository = aiManager.apiKeyRepository
     private val deviceExecutor = DeviceControlExecutor(appContext)
@@ -75,6 +83,24 @@ class JarvisEngineController private constructor(
     private val universalPlanner = UniversalCommandPlanner(appContext)
     private val videoCommandLearner = VideoCommandLearner(appContext)
     private val stepExecutor = UniversalStepExecutor(appContext, deviceExecutor, visionLocator)
+    private val autoChatManager = AutoChatManager(
+        appContext = appContext,
+        scope = scope,
+        aiManager = aiManager,
+        deviceExecutor = deviceExecutor
+    ) { caption, spoken, playTone ->
+        if (caption.isNotBlank()) updateLiveCaption(caption)
+        if (!spoken.isNullOrBlank()) {
+            _uiState.update { it.copy(lastSpokenResponse = spoken) }
+            speechManager.speak(spoken)
+        }
+        if (playTone) {
+            SilentSpeechAudioController.playSingleConfirmationTone(
+                appContext,
+                _uiState.value.memory.settings.voiceMuted
+            )
+        }
+    }
 
     private var planExecutionJob: Job? = null
     private var captionClearJob: Job? = null
@@ -83,6 +109,7 @@ class JarvisEngineController private constructor(
     private var pendingLiveShareAfterConsent = false
     private var lastAutoScanEpochMs = 0L
     private var lastExternalAppBeforeAction = ""
+    private var latestMemorySnapshot = ConversationMemorySnapshot()
 
     private val _uiState = MutableStateFlow(JarvisUiState())
     val uiState: StateFlow<JarvisUiState> = _uiState.asStateFlow()
@@ -97,18 +124,41 @@ class JarvisEngineController private constructor(
             clearLiveCaptionSoon(message)
         },
         onTapListenNeedsRetry = { retryMsg ->
-            updateLiveCaption(retryMsg)
-            _uiState.update { it.copy(lastSpokenResponse = retryMsg) }
+            if (retryMsg.isBlank()) {
+                _uiState.update { it.copy(liveActionCaption = "", liveCaptionIsDone = false) }
+            } else {
+                updateLiveCaption(retryMsg)
+                _uiState.update { it.copy(lastSpokenResponse = retryMsg) }
+            }
         }
     )
 
     init {
         scope.launch {
+            orbPreferencesRepository.orbConfigFlow.collect { config ->
+                _uiState.update { it.copy(orbConfig = config) }
+            }
+        }
+        scope.launch {
+            conversationMemoryStore.snapshotFlow.collect { snap ->
+                latestMemorySnapshot = snap
+                _uiState.update {
+                    it.copy(
+                        rememberedEntityLabel = snap.primaryEntityLabel,
+                        conversationTurnCount = snap.turns.size
+                    )
+                }
+            }
+        }
+        scope.launch {
+            autoChatManager.stateFlow.collect { acState ->
+                _uiState.update { it.copy(autoChatState = acState) }
+            }
+        }
+        scope.launch {
             speechManager.activationState.collect { state ->
                 _uiState.update { it.copy(voiceActivationState = state) }
-                if (state == VoiceActivationState.LISTENING_COMMAND &&
-                    _uiState.value.liveActionCaption != "I didn't hear you, tap orb and try again"
-                ) {
+                if (state == VoiceActivationState.LISTENING_COMMAND) {
                     updateLiveCaption(
                         if (_uiState.value.pendingConfirmationStep != null) {
                             "Waiting for Yes/No..."
@@ -389,7 +439,7 @@ class JarvisEngineController private constructor(
 
     /**
      * Speaks a question, answer, or action completion message and immediately opens a silent
-     * 15-second follow-up conversation window so the user can reply naturally without waking again.
+     * 5-second follow-up conversation window so the user can reply naturally without waking again.
      */
     private fun speakWithFollowUp(text: String) {
         val clean = text.trim()
@@ -401,10 +451,10 @@ class JarvisEngineController private constructor(
         }
         speechManager.speakAndThen(clean, lockManualMicAfter = true) {
             if (_uiState.value.pendingConfirmationStep != null) return@speakAndThen
-            updateLiveCaption("Listening for reply...")
+            updateLiveCaption("Listening (5s)...")
             speechManager.startFollowUpConversationListening(
                 hasPermission = _uiState.value.hasAudioPermission,
-                timeoutMs = 15_000L,
+                timeoutMs = 5_000L,
                 onTimeout = {
                     if (_uiState.value.voiceActivationState == VoiceActivationState.IDLE) {
                         _uiState.update {
@@ -651,6 +701,7 @@ class JarvisEngineController private constructor(
     // --- 2. Auto Task: Incoming Message Alert ---
 
     private fun handleIncomingMessage(info: ActiveNotificationInfo) {
+        if (autoChatManager.shouldSuppressAlertFor(info)) return
         if (!_uiState.value.memory.settings.autoMessageAlert) return
         val alert = IncomingMessageAlert(
             key = info.key,
@@ -1062,7 +1113,7 @@ class JarvisEngineController private constructor(
                 liveCaptionIsDone = false
             )
         }
-        speechManager.startPushToTalk(_uiState.value.hasAudioPermission)
+        speechManager.startPushToTalk(_uiState.value.hasAudioPermission, playWakeChime = true)
     }
 
     fun handleWakeServicePromptOnly(wakeWord: String) {
@@ -1115,12 +1166,45 @@ class JarvisEngineController private constructor(
     ) {
         val currentMem = _uiState.value.memory
         val currentWake = currentMem.settings.wakeWord.ifBlank { "tony" }
+        val isAutoChatActive = _uiState.value.autoChatState.isActive
+
+        // 0A. Auto Chat Mode Commands (Start / Inject "tell am say ..." / Stop "Mars stop")
+        when (val acCmd = AutoChatParser.parseCommand(rawInput, currentWake, isAutoChatActive)) {
+            AutoChatCommand.Stop -> {
+                if (isAutoChatActive) {
+                    stopAutoChat()
+                    return
+                }
+            }
+            is AutoChatCommand.InjectMessage -> {
+                if (isAutoChatActive) {
+                    autoChatManager.injectUserMessage(acCmd.message)
+                    return
+                }
+            }
+            AutoChatCommand.StartCurrentScreen -> {
+                autoChatManager.startCurrentScreenChat()
+                return
+            }
+            is AutoChatCommand.StartNamedContact -> {
+                autoChatManager.startNamedContactChat(acCmd.contactName, acCmd.appHint)
+                return
+            }
+            null -> Unit
+        }
+
+        // 0B. Persistent Conversation Memory wipe ("Mars forget everything")
+        if (ConversationMemoryHelper.isForgetEverythingCommand(rawInput, currentWake)) {
+            forgetEverything()
+            return
+        }
+
         val inFollowUp = JarvisSystemBridge.conversationModeActive.value
         if ((!requireWakeWord || inFollowUp) &&
             JarvisCommandProcessor.isStopConversationPhrase(rawInput, currentWake)
         ) {
             speechManager.finishFollowUpConversationListening()
-            val farewell = "Okay, listening stopped. Say '$currentWake' whenever you need me."
+            val farewell = "Okay, listening stopped. Say 'Mars' or '$currentWake' whenever you need me."
             _uiState.update {
                 it.copy(
                     aiRoutingState = AiRoutingState.Idle,
@@ -1133,7 +1217,7 @@ class JarvisEngineController private constructor(
                 )
             }
             speechManager.speak(farewell)
-            clearLiveCaptionSoon("Standing by for '$currentWake'")
+            clearLiveCaptionSoon("Standing by")
             return
         }
 
@@ -1237,12 +1321,12 @@ class JarvisEngineController private constructor(
         scope.launch {
             val current = _uiState.value.memory
             val wakeWord = current.settings.wakeWord.ifBlank { "tony" }
-            if (requireWakeWord && !JarvisCommandProcessor.containsWakeWord(rawInput, wakeWord)) {
+            if (requireWakeWord && !JarvisCommandProcessor.containsAnyWakeTrigger(rawInput, wakeWord)) {
                 return@launch
             }
 
-            val cleanPrompt = if (JarvisCommandProcessor.containsWakeWord(rawInput, wakeWord)) {
-                JarvisCommandProcessor.stripWakeWord(rawInput, wakeWord)
+            val cleanPrompt = if (JarvisCommandProcessor.containsAnyWakeTrigger(rawInput, wakeWord)) {
+                JarvisCommandProcessor.stripAnyWakeTrigger(rawInput, wakeWord)
             } else {
                 rawInput.trim()
             }
@@ -1252,7 +1336,22 @@ class JarvisEngineController private constructor(
                 return@launch
             }
 
-            val cleanLower = cleanPrompt.lowercase()
+            // Resolve pronouns & active entity references ("play it", "call him", "open am")
+            val resolvedQuery = ConversationMemoryHelper.resolveEntityReference(
+                rawInput = cleanPrompt,
+                snapshot = latestMemorySnapshot
+            )
+            if (resolvedQuery.directYouTubePlayQuery != null) {
+                executeDirectMemoryYouTubePlay(
+                    userUtterance = cleanPrompt,
+                    mediaQuery = resolvedQuery.directYouTubePlayQuery,
+                    source = source
+                )
+                return@launch
+            }
+            val effectivePrompt = resolvedQuery.resolvedPrompt.ifBlank { cleanPrompt }
+
+            val cleanLower = effectivePrompt.lowercase()
             when {
                 cleanLower in listOf(
                     "i cannot see it", "i can't see it", "cannot see it", "can't see it",
@@ -1281,7 +1380,7 @@ class JarvisEngineController private constructor(
 
             // Replay any learned screen-recording skill matching this spoken or typed command
             val matchedSkill = JarvisCommandProcessor.findMatchingLearnedSkill(
-                rawPrompt = cleanPrompt,
+                rawPrompt = effectivePrompt,
                 skills = current.learnedCommands
             )
             if (matchedSkill != null) {
@@ -1291,12 +1390,13 @@ class JarvisEngineController private constructor(
 
             // Instant local fast-path for phone calls, contacts lookup, and *number# ("star") dialing
             val fastCheck = JarvisCommandProcessor.processCommand(
-                rawCommand = cleanPrompt,
+                rawCommand = effectivePrompt,
                 currentMemory = current,
                 requireWakeWord = false
             )
             if (fastCheck.intentName == "DEVICE_CALL_OR_DIAL" && fastCheck.deviceAction != null) {
                 val out = executeLocalDeviceAction(fastCheck.deviceAction)
+                conversationMemoryStore.recordTurn(cleanPrompt, out.message)
                 persistCommandResult(
                     rawInput = cleanPrompt,
                     source = source,
@@ -1321,9 +1421,69 @@ class JarvisEngineController private constructor(
                 return@launch
             }
 
-            // Route EVERY other user message through General AI Brain (Answer Anything + App Knowledge + Screen Context + Actions)
-            runGeneralAssistantOrAction(cleanPrompt, source = source, switchToTasksTab = false)
+            // Route EVERY other user message through General AI Brain (Answer Anything + Persistent 20-Turn Memory + Screen Context + Actions)
+            runGeneralAssistantOrAction(
+                command = effectivePrompt,
+                displayUserText = cleanPrompt,
+                source = source,
+                switchToTasksTab = false
+            )
         }
+    }
+
+    private suspend fun executeDirectMemoryYouTubePlay(
+        userUtterance: String,
+        mediaQuery: String,
+        source: String
+    ) {
+        val steps = listOf(
+            UniversalPlanStep(
+                stepNumber = 1,
+                verb = UniversalVerb.OPEN,
+                target = "YouTube",
+                description = "Open YouTube"
+            ),
+            UniversalPlanStep(
+                stepNumber = 2,
+                verb = UniversalVerb.SEARCH,
+                target = "YouTube",
+                value = mediaQuery,
+                description = "Search YouTube for $mediaQuery"
+            ),
+            UniversalPlanStep(
+                stepNumber = 3,
+                verb = UniversalVerb.PLAY,
+                target = "first video",
+                description = "Play $mediaQuery on YouTube"
+            )
+        )
+        val summary = "Playing $mediaQuery on YouTube."
+        val plan = UniversalExecutionPlan(
+            rawCommand = userUtterance,
+            summary = summary,
+            steps = steps
+        )
+        conversationMemoryStore.recordTurn(userUtterance, summary)
+        _uiState.update {
+            it.copy(
+                aiRoutingState = AiRoutingState.Idle,
+                activePlan = plan,
+                currentPlanStepIndex = 0,
+                isPlanRunning = true,
+                lastSpokenResponse = summary
+            )
+        }
+        persistCommandResult(
+            rawInput = userUtterance,
+            source = "$source (Memory)",
+            intentName = "MEMORY_PLAY_MEDIA",
+            spokenResponse = summary,
+            updatedMemory = _uiState.value.memory,
+            navigateTo = null,
+            noteSearchQuery = null,
+            useFollowUp = false
+        )
+        executePlanFromIndex(startIndex = 0)
     }
 
     private fun parseSpokenOptionIndex(input: String): Int? {
@@ -1352,6 +1512,7 @@ class JarvisEngineController private constructor(
 
     private fun runGeneralAssistantOrAction(
         command: String,
+        displayUserText: String = command,
         source: String = "TEXT",
         switchToTasksTab: Boolean = false
     ) {
@@ -1397,6 +1558,8 @@ class JarvisEngineController private constructor(
                     userMessage = clean,
                     installedApps = state.installedApps.map { it.label },
                     recentContext = state.memory.contextSteps,
+                    recentConversations = state.memory.conversations.take(20),
+                    conversationMemorySnapshot = latestMemorySnapshot,
                     activePackage = activePkg,
                     screenTextLines = currentScreenLines,
                     screenBitmap = screenBmp,
@@ -1404,11 +1567,11 @@ class JarvisEngineController private constructor(
                     notesSummary = notesPreview,
                     tasksSummary = tasksPreview,
                     contactsSummary = contactsSummary,
-                    recentConversations = state.memory.conversations.take(6),
                     ownerMode = state.memory.settings.ownerMode
                 )
 
                 if (response.steps.isEmpty()) {
+                    conversationMemoryStore.recordTurn(displayUserText, response.spokenReply)
                     _uiState.update {
                         it.copy(
                             aiRoutingState = AiRoutingState.Idle,
@@ -1416,7 +1579,7 @@ class JarvisEngineController private constructor(
                         )
                     }
                     persistCommandResult(
-                        rawInput = clean,
+                        rawInput = displayUserText,
                         source = "$source (${response.providerUsed})",
                         intentName = if (isScreenQuestion) "SCREEN_CONTEXT_QA" else "GENERAL_ASSISTANT",
                         spokenResponse = response.spokenReply,
@@ -1434,10 +1597,11 @@ class JarvisEngineController private constructor(
                 }
 
                 val plan = UniversalExecutionPlan(
-                    rawCommand = clean,
+                    rawCommand = displayUserText,
                     summary = response.spokenReply,
                     steps = response.steps
                 )
+                conversationMemoryStore.recordTurn(displayUserText, plan.summary)
                 _uiState.update {
                     it.copy(
                         aiRoutingState = AiRoutingState.Idle,
@@ -1449,7 +1613,7 @@ class JarvisEngineController private constructor(
                 }
 
                 persistCommandResult(
-                    rawInput = clean,
+                    rawInput = displayUserText,
                     source = "$source (${response.providerUsed})",
                     intentName = "UNIVERSAL_PLAN_${plan.steps.size}_STEPS",
                     spokenResponse = plan.summary,
@@ -2419,12 +2583,60 @@ class JarvisEngineController private constructor(
 
     fun clearConversations() {
         scope.launch {
+            conversationMemoryStore.clearAll()
             val updated = repository.editMemory { mem ->
                 mem.copy(conversations = emptyList())
             }
             refreshAfterMemoryChange(updated)
-            showBanner("Command history cleared.")
+            showBanner("Conversation memory & chat history cleared.")
         }
+    }
+
+    fun forgetEverything() {
+        scope.launch {
+            conversationMemoryStore.clearAll()
+            val updated = repository.editMemory { mem ->
+                mem.copy(conversations = emptyList())
+            }
+            refreshAfterMemoryChange(updated)
+            val reply = "Conversation memory cleared. I have started a fresh context."
+            _uiState.update { it.copy(lastSpokenResponse = reply) }
+            showBanner(reply)
+            speechManager.speak(reply)
+            finishLiveCaption(reply)
+        }
+    }
+
+    fun stopAutoChat() {
+        val summary = autoChatManager.stopAutoChat()
+        _uiState.update { it.copy(lastSpokenResponse = summary) }
+        showBanner(summary)
+        speechManager.speak(summary)
+        finishLiveCaption(summary)
+    }
+
+    fun updateOrbSize(sizeDp: Float) {
+        scope.launch { orbPreferencesRepository.setOrbSizeDp(sizeDp.toInt()) }
+    }
+
+    fun updateOrbShowBorder(show: Boolean) {
+        scope.launch { orbPreferencesRepository.setShowBorder(show) }
+    }
+
+    fun updateOrbBorderColor(option: OrbBorderColorOption) {
+        scope.launch { orbPreferencesRepository.setBorderColor(option) }
+    }
+
+    fun updateOrbBorderThickness(thicknessDp: Float) {
+        scope.launch { orbPreferencesRepository.setBorderThicknessDp(thicknessDp) }
+    }
+
+    fun updateFloatingOrbBackground(bg: FloatingOrbBackground) {
+        scope.launch { orbPreferencesRepository.setFloatingBackground(bg) }
+    }
+
+    fun resetOrbDefaults() {
+        scope.launch { orbPreferencesRepository.resetDefaults() }
     }
 
     fun clearUniversalHistory() {

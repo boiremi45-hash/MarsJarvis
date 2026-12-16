@@ -844,6 +844,7 @@ private fun SecondaryOrbCaptionStrip(
             activationState = effectiveState,
             rmsLevel = uiState.rmsLevel,
             size = 56.dp,
+            orbConfig = uiState.orbConfig,
             isWorking = uiState.isPlanRunning || uiState.isStorageScanning || uiState.isLiveScreenSharing || uiState.isConversationModeActive,
             onClick = onOrbClick
         )
@@ -902,6 +903,7 @@ private fun JarvisSectionContent(
                 onUserWillTypeReply = viewModel::openAppForUserReply,
                 onDismissMessageAlert = viewModel::dismissMessageAlert,
                 onOpenLearnedSkills = viewModel::openLearnedSkillsTab,
+                onStopAutoChat = viewModel::stopAutoChat,
                 onOpenDrawer = onOpenDrawer
             )
 
@@ -974,7 +976,8 @@ private fun JarvisSectionContent(
                 onToggleMute = viewModel::toggleMute,
                 onExecuteCommand = viewModel::executeTextCommand,
                 onClearHistory = viewModel::clearConversations,
-                onRequestAudioPermission = onRequestAudioPermission
+                onRequestAudioPermission = onRequestAudioPermission,
+                onStopAutoChat = viewModel::stopAutoChat
             )
 
             AppSection.SETTINGS -> SettingsScreen(
@@ -994,7 +997,13 @@ private fun JarvisSectionContent(
                 onTestOpenRouterApiKey = viewModel::testUserOpenRouterApiKey,
                 onClearOpenRouterApiKey = viewModel::clearUserOpenRouterApiKey,
                 onSelectPreferredProvider = viewModel::savePreferredAiProvider,
-                onSaveOpenRouterModel = viewModel::saveOpenRouterModel
+                onSaveOpenRouterModel = viewModel::saveOpenRouterModel,
+                onUpdateOrbSize = viewModel::updateOrbSize,
+                onUpdateOrbShowBorder = viewModel::updateOrbShowBorder,
+                onUpdateOrbBorderColor = viewModel::updateOrbBorderColor,
+                onUpdateOrbBorderThickness = viewModel::updateOrbBorderThickness,
+                onUpdateFloatingOrbBackground = viewModel::updateFloatingOrbBackground,
+                onResetOrbDefaults = viewModel::resetOrbDefaults
             )
         }
     }

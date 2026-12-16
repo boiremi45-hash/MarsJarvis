@@ -2,7 +2,9 @@ package com.example.ui.screens
 
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -15,6 +17,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Download
@@ -50,6 +53,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -58,7 +62,12 @@ import androidx.compose.ui.unit.dp
 import com.example.data.model.JarvisSettings
 import com.example.data.repository.AiProviderPreference
 import com.example.data.repository.ApiKeyRepository
+import com.example.data.repository.FloatingOrbBackground
+import com.example.data.repository.OrbBorderColorOption
+import com.example.data.repository.OrbSizePreset
+import com.example.data.repository.OrbVisualConfig
 import com.example.ui.components.HudGlassCard
+import com.example.ui.components.OrbitalCoreVisualizer
 import com.example.ui.theme.ArcCyan
 import com.example.ui.theme.DangerCrimson
 import com.example.ui.theme.DeepSpaceSurface
@@ -77,6 +86,7 @@ import com.example.ui.theme.StatusWarningYellow
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.viewmodel.JarvisUiState
+import com.example.voice.VoiceActivationState
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -101,6 +111,12 @@ fun SettingsScreen(
     onClearOpenRouterApiKey: () -> Unit = {},
     onSelectPreferredProvider: (AiProviderPreference) -> Unit = {},
     onSaveOpenRouterModel: (String) -> Unit = {},
+    onUpdateOrbSize: (Float) -> Unit = {},
+    onUpdateOrbShowBorder: (Boolean) -> Unit = {},
+    onUpdateOrbBorderColor: (OrbBorderColorOption) -> Unit = {},
+    onUpdateOrbBorderThickness: (Float) -> Unit = {},
+    onUpdateFloatingOrbBackground: (FloatingOrbBackground) -> Unit = {},
+    onResetOrbDefaults: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -113,6 +129,7 @@ fun SettingsScreen(
     var operatorDraft by remember(settings.operatorName) { mutableStateOf(settings.operatorName) }
     var wakeWordDraft by remember(settings.wakeWord) { mutableStateOf(settings.wakeWord) }
     var showResetDialog by remember { mutableStateOf(false) }
+    var previewListeningBall by remember { mutableStateOf(false) }
     val dateFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()) }
 
     LazyColumn(
@@ -515,6 +532,224 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Save Identity & Wake Word")
+                }
+            }
+        }
+
+        // Orb Settings (Size, Border, Floating Background, Live Preview)
+        item {
+            val orbConfig = uiState.orbConfig
+            HudGlassCard(borderColor = GoldPrimary.copy(alpha = 0.7f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "ORB SETTINGS",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = GoldPrimary
+                    )
+                    TextButton(
+                        onClick = onResetOrbDefaults,
+                        modifier = Modifier.testTag("orb_reset_defaults_button")
+                    ) {
+                        Text("Reset Defaults", color = GoldAmber)
+                    }
+                }
+
+                // Live Mini Orb Preview
+                Spacer(modifier = Modifier.height(6.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(136.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(ObsidianVoid),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val previewSizeDp = (orbConfig.orbSizeDp * 0.42f).coerceIn(36f, 114f).dp
+                    OrbitalCoreVisualizer(
+                        activationState = if (previewListeningBall) {
+                            VoiceActivationState.LISTENING_COMMAND
+                        } else {
+                            VoiceActivationState.IDLE
+                        },
+                        rmsLevel = if (previewListeningBall) 0.55f else 0.1f,
+                        size = previewSizeDp,
+                        orbConfig = orbConfig,
+                        showFaceWhenEligible = !previewListeningBall,
+                        isWorking = previewListeningBall
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = !previewListeningBall,
+                        onClick = { previewListeningBall = false },
+                        label = { Text("Preview: Green Face") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = SignalEmerald,
+                            selectedLabelColor = ObsidianVoid,
+                            containerColor = HudGlassPanel,
+                            labelColor = TextPrimary
+                        )
+                    )
+                    FilterChip(
+                        selected = previewListeningBall,
+                        onClick = { previewListeningBall = true },
+                        label = { Text("Preview: Yellow Ball") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = GoldPrimary,
+                            selectedLabelColor = ObsidianVoid,
+                            containerColor = HudGlassPanel,
+                            labelColor = TextPrimary
+                        )
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "Orb Size (${orbConfig.orbSizeDp} dp)",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = GoldPrimary
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OrbSizePreset.entries.forEach { preset ->
+                        val selected = orbConfig.orbSizeDp == preset.dp
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onUpdateOrbSize(preset.dp.toFloat()) },
+                            label = { Text("${preset.label} (${preset.dp}dp)") },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = GoldPrimary,
+                                selectedLabelColor = ObsidianVoid,
+                                containerColor = HudGlassPanel,
+                                labelColor = TextPrimary
+                            ),
+                            border = BorderStroke(1.dp, if (selected) GoldPrimary else HudBorderMuted),
+                            modifier = Modifier.testTag("orb_size_preset_${preset.name.lowercase()}")
+                        )
+                    }
+                }
+                Slider(
+                    value = orbConfig.orbSizeDp.toFloat(),
+                    onValueChange = { onUpdateOrbSize(it) },
+                    valueRange = OrbVisualConfig.MIN_ORB_SIZE_DP.toFloat()..OrbVisualConfig.MAX_ORB_SIZE_DP.toFloat(),
+                    colors = SliderDefaults.colors(
+                        thumbColor = GoldPrimary,
+                        activeTrackColor = GoldPrimary
+                    ),
+                    modifier = Modifier.testTag("orb_size_slider")
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Show Border", color = TextPrimary)
+                        Text(
+                            text = if (orbConfig.showBorder) {
+                                "Outer ring enabled on Home and Floating Orb."
+                            } else {
+                                "OFF — All orb borders completely removed."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = orbConfig.showBorder,
+                        onCheckedChange = { onUpdateOrbShowBorder(it) },
+                        modifier = Modifier.testTag("orb_show_border_switch")
+                    )
+                }
+
+                if (orbConfig.showBorder) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Border Color",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = GoldPrimary
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OrbBorderColorOption.entries.forEach { option ->
+                            val selected = orbConfig.borderColor == option
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onUpdateOrbBorderColor(option) },
+                                label = { Text(option.label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = GoldPrimary,
+                                    selectedLabelColor = ObsidianVoid,
+                                    containerColor = HudGlassPanel,
+                                    labelColor = TextPrimary
+                                ),
+                                border = BorderStroke(1.dp, if (selected) GoldPrimary else HudBorderMuted),
+                                modifier = Modifier.testTag("orb_border_color_${option.name.lowercase()}")
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Border Thickness: ${String.format(Locale.US, "%.1f", orbConfig.borderThicknessDp)} dp",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextSecondary
+                    )
+                    Slider(
+                        value = orbConfig.borderThicknessDp,
+                        onValueChange = { onUpdateOrbBorderThickness(it) },
+                        valueRange = OrbVisualConfig.MIN_BORDER_THICKNESS_DP..OrbVisualConfig.MAX_BORDER_THICKNESS_DP,
+                        colors = SliderDefaults.colors(
+                            thumbColor = SignalEmerald,
+                            activeTrackColor = SignalEmerald
+                        ),
+                        modifier = Modifier.testTag("orb_border_thickness_slider")
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Floating Orb Background",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = GoldPrimary
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FloatingOrbBackground.entries.forEach { bg ->
+                        val selected = orbConfig.floatingBackground == bg
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onUpdateFloatingOrbBackground(bg) },
+                            label = { Text(bg.label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = GoldPrimary,
+                                selectedLabelColor = ObsidianVoid,
+                                containerColor = HudGlassPanel,
+                                labelColor = TextPrimary
+                            ),
+                            border = BorderStroke(1.dp, if (selected) GoldPrimary else HudBorderMuted),
+                            modifier = Modifier.testTag("orb_floating_bg_${bg.name.lowercase()}")
+                        )
+                    }
                 }
             }
         }

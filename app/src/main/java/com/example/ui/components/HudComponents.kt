@@ -82,6 +82,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.TaskPriority
+import com.example.data.repository.FloatingOrbBackground
+import com.example.data.repository.OrbBorderColorOption
+import com.example.data.repository.OrbVisualConfig
 import com.example.ui.theme.AlertAmber
 import com.example.ui.theme.AlertAmberContainer
 import com.example.ui.theme.DeepSpaceSurface
@@ -101,8 +104,11 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.voice.AppSection
 import com.example.voice.VoiceActivationState
+import kotlin.math.PI
+import kotlin.math.acos
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 fun sectionIcon(section: AppSection, selected: Boolean): ImageVector {
     return when (section) {
@@ -159,40 +165,57 @@ fun HudGlassCard(
     Column(modifier = baseModifier, content = content)
 }
 
+private data class HomeParticleSpec(
+    val thetaOffset: Float,
+    val phi: Float,
+    val radiusFactor: Float,
+    val sizeScale: Float,
+    val speedFactor: Float
+)
+
+private val HOME_ORB_PARTICLES: List<HomeParticleSpec> by lazy {
+    List(110) { idx ->
+        val t = (idx + 0.5f) / 110f
+        val phi = acos(1f - 2f * t)
+        val theta = (PI * (1 + sqrt(5.0)) * idx).toFloat()
+        HomeParticleSpec(
+            thetaOffset = theta,
+            phi = phi,
+            radiusFactor = 0.48f + ((idx % 7) / 7f) * 0.48f,
+            sizeScale = 0.65f + ((idx % 5) / 5f) * 0.70f,
+            speedFactor = 0.75f + ((idx % 4) / 4f) * 0.55f
+        )
+    }
+}
+
+/**
+ * Dual-mode Mars Orb Visualizer:
+ * - State = GREEN IDLE / STANDBY or SPEAKING (when [showFaceWhenEligible] = true):
+ *   Displays [MarsFaceView] inside a glowing orb (NO particle ball at same time).
+ * - State = LISTENING_COMMAND (Yellow active listening) OR [showFaceWhenEligible] = false:
+ *   Instantly switches to glowing swirling Particle Ball (NO face).
+ * Respects [orbConfig] size, border ON/OFF, border color, border thickness, and background.
+ */
 @Composable
 fun OrbitalCoreVisualizer(
     activationState: VoiceActivationState,
     rmsLevel: Float,
     modifier: Modifier = Modifier,
-    size: Dp = 200.dp,
+    size: Dp? = null,
+    orbConfig: OrbVisualConfig = OrbVisualConfig(),
+    showFaceWhenEligible: Boolean = true,
     isWorking: Boolean = false,
     onClick: (() -> Unit)? = null
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "gold_hud_core")
-    val outerAngle by infiniteTransition.animateFloat(
+    val resolvedSize = size ?: orbConfig.orbSizeDp.dp
+    val infiniteTransition = rememberInfiniteTransition(label = "mars_orb_core")
+    val particlePhase by infiniteTransition.animateFloat(
         initialValue = 0f,
-        targetValue = 360f,
+        targetValue = (2.0 * PI).toFloat(),
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 12000, easing = LinearEasing)
+            animation = tween(durationMillis = 5200, easing = LinearEasing)
         ),
-        label = "outer_angle"
-    )
-    val innerAngle by infiniteTransition.animateFloat(
-        initialValue = 360f,
-        targetValue = 0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 8500, easing = LinearEasing)
-        ),
-        label = "inner_angle"
-    )
-    val pulse by infiniteTransition.animateFloat(
-        initialValue = 0.90f,
-        targetValue = 1.08f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1600, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "core_pulse"
+        label = "particle_phase"
     )
     val ripplePhase by infiniteTransition.animateFloat(
         initialValue = 0f,
@@ -203,36 +226,46 @@ fun OrbitalCoreVisualizer(
         label = "ripple_phase"
     )
 
-    val isActive = isWorking ||
-        activationState == VoiceActivationState.LISTENING_COMMAND ||
-        activationState == VoiceActivationState.SPEAKING
+    val isYellowListening = activationState == VoiceActivationState.LISTENING_COMMAND
+    val isSpeaking = activationState == VoiceActivationState.SPEAKING
+    val shouldShowFace = showFaceWhenEligible && !isYellowListening
+    val isActive = isWorking || isYellowListening || isSpeaking
 
     val reactiveBoost by animateFloatAsState(
         targetValue = when {
-            activationState == VoiceActivationState.LISTENING_COMMAND -> 0.22f + rmsLevel * 0.26f
-            isWorking || activationState == VoiceActivationState.SPEAKING -> 0.24f
-            activationState == VoiceActivationState.STANDBY_WAKE_WORD -> 0.10f
+            isYellowListening -> 0.16f + rmsLevel * 0.22f
+            isSpeaking || isWorking -> 0.18f
+            activationState == VoiceActivationState.STANDBY_WAKE_WORD -> 0.06f
             else -> 0f
         },
         animationSpec = spring(),
         label = "reactive_boost"
     )
 
-    val primaryColor by animateColorAsState(
-        targetValue = if (isActive) Color(0xFFFFEA70) else GoldPrimary,
-        label = "core_gold_color"
+    val yellowOrbColor = Color(0xFFFFE600)
+    val primaryGlowColor by animateColorAsState(
+        targetValue = when {
+            isYellowListening -> yellowOrbColor
+            isWorking && !isSpeaking -> GoldPrimary
+            isSpeaking -> OrbEmerald
+            else -> OrbEmerald
+        },
+        animationSpec = tween(durationMillis = 120),
+        label = "orb_primary_color"
     )
+
+    val secondaryGlowColor = if (isYellowListening) GoldAmber else Color(0xFF00CC6E)
 
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .size(size)
+            .size(resolvedSize)
             .clip(CircleShape)
             .let { mod ->
                 if (onClick != null) {
                     mod
                         .clickable(onClick = onClick)
-                        .semantics { contentDescription = "Mars Jarvis Gold Core Orb" }
+                        .semantics { contentDescription = "Mars Jarvis Core Orb" }
                 } else mod
             }
     ) {
@@ -241,13 +274,14 @@ fun OrbitalCoreVisualizer(
             val h = this.size.height
             val center = Offset(w / 2f, h / 2f)
             val maxR = minOf(w, h) / 2f
+            val sphereR = maxR * (0.76f + reactiveBoost * 0.08f).coerceAtMost(0.92f)
 
-            // Volumetric glowing gold aura
+            // Volumetric radial glow aura
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        primaryColor.copy(alpha = (0.42f + reactiveBoost).coerceAtMost(0.75f)),
-                        GoldAmber.copy(alpha = (0.20f + reactiveBoost * 0.4f).coerceAtMost(0.45f)),
+                        primaryGlowColor.copy(alpha = (0.34f + reactiveBoost).coerceAtMost(0.68f)),
+                        secondaryGlowColor.copy(alpha = (0.14f + reactiveBoost * 0.35f).coerceAtMost(0.40f)),
                         Color.Transparent
                     ),
                     center = center,
@@ -257,118 +291,118 @@ fun OrbitalCoreVisualizer(
                 center = center
             )
 
-            // Active listening/working expanding gold ripples
+            // Expanding ripples when actively listening (yellow) or speaking/working
             if (isActive) {
-                val rWave1 = maxR * (0.45f + ripplePhase * 0.52f)
-                val rWave2 = maxR * (0.45f + ((ripplePhase + 0.5f) % 1f) * 0.52f)
+                val rWave1 = sphereR + (maxR - sphereR) * ripplePhase
+                val phase2 = (ripplePhase + 0.5f) % 1f
+                val rWave2 = sphereR + (maxR - sphereR) * phase2
                 drawCircle(
-                    color = primaryColor.copy(alpha = (1f - ripplePhase) * 0.65f),
+                    color = primaryGlowColor.copy(alpha = (1f - ripplePhase) * 0.55f),
                     radius = rWave1,
                     center = center,
-                    style = Stroke(width = 3.5f)
+                    style = Stroke(width = 3f)
                 )
                 drawCircle(
-                    color = GoldAmber.copy(alpha = (1f - ((ripplePhase + 0.5f) % 1f)) * 0.5f),
+                    color = secondaryGlowColor.copy(alpha = (1f - phase2) * 0.42f),
                     radius = rWave2,
                     center = center,
-                    style = Stroke(width = 2.5f)
+                    style = Stroke(width = 2.2f)
                 )
             }
 
-            // Outer precision ticks
-            val tickRadius = maxR * 0.90f
-            for (i in 0 until 24) {
-                val rad = Math.toRadians((i * 15.0) + outerAngle * 0.25)
-                val innerT = if (i % 3 == 0) tickRadius * 0.91f else tickRadius * 0.955f
-                val start = Offset(
-                    center.x + (cos(rad) * innerT).toFloat(),
-                    center.y + (sin(rad) * innerT).toFloat()
+            // Inner sphere backing (respects transparent/black/blurred when in ball preview, or deep obsidian behind face)
+            if (shouldShowFace) {
+                drawCircle(
+                    color = Color(0xFF04140B).copy(alpha = 0.94f),
+                    radius = sphereR,
+                    center = center
                 )
-                val end = Offset(
-                    center.x + (cos(rad) * tickRadius).toFloat(),
-                    center.y + (sin(rad) * tickRadius).toFloat()
-                )
-                drawLine(
-                    color = primaryColor.copy(alpha = if (i % 3 == 0) 0.85f else 0.32f),
-                    start = start,
-                    end = end,
-                    strokeWidth = if (i % 3 == 0) 2.5f else 1.2f
-                )
-            }
-
-            // Outer rotating gold ring segments
-            val arcR1 = maxR * 0.78f
-            rotate(degrees = outerAngle, pivot = center) {
-                listOf(0f, 120f, 240f).forEach { startDeg ->
-                    drawArc(
-                        color = primaryColor.copy(alpha = 0.92f),
-                        startAngle = startDeg,
-                        sweepAngle = 82f,
-                        useCenter = false,
-                        topLeft = Offset(center.x - arcR1, center.y - arcR1),
-                        size = Size(arcR1 * 2f, arcR1 * 2f),
-                        style = Stroke(width = 5f, cap = StrokeCap.Round)
-                    )
-                }
-            }
-
-            // Counter-rotating amber-gold inner energy arc
-            val arcR2 = maxR * 0.62f
-            rotate(degrees = innerAngle, pivot = center) {
-                listOf(25f, 205f).forEach { startDeg ->
-                    drawArc(
-                        color = GoldAmber.copy(alpha = 0.90f),
-                        startAngle = startDeg,
-                        sweepAngle = 115f,
-                        useCenter = false,
-                        topLeft = Offset(center.x - arcR2, center.y - arcR2),
-                        size = Size(arcR2 * 2f, arcR2 * 2f),
-                        style = Stroke(width = 3.5f, cap = StrokeCap.Round)
-                    )
-                }
-            }
-
-            // Core glowing dark-gold orb center
-            val coreR = maxR * 0.44f * (pulse + reactiveBoost * 0.25f)
-            drawCircle(
-                color = ObsidianVoid.copy(alpha = 0.88f),
-                radius = coreR,
-                center = center
-            )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        primaryColor.copy(alpha = if (isActive) 0.55f else 0.30f),
-                        GoldAmber.copy(alpha = 0.14f),
-                        Color.Transparent
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            primaryGlowColor.copy(alpha = if (isSpeaking) 0.28f else 0.16f),
+                            Color.Transparent
+                        ),
+                        center = center,
+                        radius = sphereR
                     ),
+                    radius = sphereR,
+                    center = center
+                )
+            } else {
+                when (orbConfig.floatingBackground) {
+                    FloatingOrbBackground.TRANSPARENT -> Unit
+                    FloatingOrbBackground.BLACK -> {
+                        drawCircle(
+                            color = Color(0xEC070707),
+                            radius = sphereR,
+                            center = center
+                        )
+                    }
+                    FloatingOrbBackground.BLURRED -> {
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    Color(0x9E141816),
+                                    Color(0x660B0E0D),
+                                    Color.Transparent
+                                ),
+                                center = center,
+                                radius = sphereR
+                            ),
+                            radius = sphereR,
+                            center = center
+                        )
+                    }
+                }
+
+                // Swirling 3D particle cloud (NO face shown in particle ball mode)
+                val speedMult = if (isYellowListening) 1.75f else 1.0f
+                for (p in HOME_ORB_PARTICLES) {
+                    val angle = p.thetaOffset + particlePhase * p.speedFactor * speedMult
+                    val sinPhi = sin(p.phi)
+                    val cosPhi = cos(p.phi)
+                    val x3d = sinPhi * cos(angle)
+                    val y3d = cosPhi
+                    val z3d = sinPhi * sin(angle)
+
+                    val radial = sphereR * 0.88f * p.radiusFactor
+                    val px = center.x + x3d * radial
+                    val py = center.y + y3d * radial
+                    val depth = (z3d + 1f) * 0.5f
+
+                    val dotColor = if (depth > 0.55f) primaryGlowColor else secondaryGlowColor
+                    val dotAlpha = ((90 + depth * 165) / 255f).coerceIn(0.28f, 1f)
+                    val dotRadius = density * (1.25f + depth * 1.45f) * p.sizeScale *
+                        (resolvedSize.value / 140f).coerceIn(0.65f, 1.35f)
+                    drawCircle(
+                        color = dotColor.copy(alpha = dotAlpha),
+                        radius = dotRadius,
+                        center = Offset(px, py)
+                    )
+                }
+            }
+
+            // Border Ring (completely omitted when showBorder == false OR borderColor == NONE)
+            if (orbConfig.hasVisibleBorder) {
+                val chosenBorder = Color(orbConfig.borderColor.colorArgb)
+                val strokePx = (orbConfig.borderThicknessDp * density).coerceAtLeast(1f)
+                drawCircle(
+                    color = chosenBorder.copy(alpha = if (isActive) 0.96f else 0.82f),
+                    radius = sphereR,
                     center = center,
-                    radius = coreR
-                ),
-                radius = coreR,
-                center = center
-            )
-            drawCircle(
-                color = primaryColor,
-                radius = coreR,
-                center = center,
-                style = Stroke(width = if (isActive) 4f else 2.8f)
-            )
+                    style = Stroke(width = strokePx)
+                )
+            }
         }
 
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(
-                text = "MARS",
-                style = MaterialTheme.typography.titleLarge.copy(
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = 3.sp
-                ),
-                color = primaryColor
-            )
-            Text(
-                text = if (isActive) "ACTIVE" else "JARVIS",
-                style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 2.sp),
-                color = TextPrimary
+        if (shouldShowFace) {
+            MarsFaceView(
+                isSpeaking = isSpeaking,
+                isListening = false,
+                rmsLevel = rmsLevel,
+                accentColor = if (isSpeaking) Color(0xFF5CFFB3) else OrbEmerald,
+                modifier = Modifier.size(resolvedSize * 0.64f)
             )
         }
     }
@@ -380,15 +414,17 @@ fun VoiceStatusPill(
     wakeWord: String,
     modifier: Modifier = Modifier
 ) {
+    val yellowColor = Color(0xFFFFE600)
+    val yellowBg = Color(0x2EFFD700)
     val (label, accent, bg) = when (state) {
-        VoiceActivationState.IDLE -> Triple("GOLD CORE READY", GoldPrimary, GoldContainer)
+        VoiceActivationState.IDLE -> Triple("MARS GREEN CORE READY", OrbEmerald, SignalEmeraldContainer)
         VoiceActivationState.STANDBY_WAKE_WORD -> Triple(
-            "WAKE WORD ARMED: \"${wakeWord.uppercase()}\"",
-            GoldAmber,
-            GoldContainer
+            "SILENT WAKE READY: \"MARS\" / \"${wakeWord.uppercase()}\"",
+            OrbEmerald,
+            SignalEmeraldContainer
         )
-        VoiceActivationState.LISTENING_COMMAND -> Triple("LISTENING COMMAND", OrbEmerald, SignalEmeraldContainer)
-        VoiceActivationState.SPEAKING -> Triple("TRANSMITTING VOICE", GoldPrimary, GoldContainer)
+        VoiceActivationState.LISTENING_COMMAND -> Triple("YELLOW ORB LISTENING (5s)", yellowColor, yellowBg)
+        VoiceActivationState.SPEAKING -> Triple("MARS SPEAKING", GoldPrimary, GoldContainer)
     }
 
     Surface(
