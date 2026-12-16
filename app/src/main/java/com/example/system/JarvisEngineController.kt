@@ -26,6 +26,7 @@ import com.example.ai.UniversalPlanStep
 import com.example.ai.UniversalVerb
 import com.example.ai.VideoCommandLearner
 import com.example.ai.VisionLocator
+import com.example.data.model.AssistantVoicePersona
 import com.example.data.model.ContextStepMemory
 import com.example.data.model.ConversationEntry
 import com.example.data.model.JarvisMemoryData
@@ -58,12 +59,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 private const val TAG = "JarvisEngineController"
 
@@ -83,6 +87,7 @@ class JarvisEngineController private constructor(
     private val universalPlanner = UniversalCommandPlanner(appContext)
     private val videoCommandLearner = VideoCommandLearner(appContext)
     private val stepExecutor = UniversalStepExecutor(appContext, deviceExecutor, visionLocator)
+    private val taskCheckpointManager = TaskCheckpointManager(appContext)
     private val autoChatManager = AutoChatManager(
         appContext = appContext,
         scope = scope,
@@ -158,15 +163,31 @@ class JarvisEngineController private constructor(
         scope.launch {
             speechManager.activationState.collect { state ->
                 _uiState.update { it.copy(voiceActivationState = state) }
-                if (state == VoiceActivationState.LISTENING_COMMAND) {
-                    updateLiveCaption(
-                        if (_uiState.value.pendingConfirmationStep != null) {
-                            "Waiting for Yes/No..."
-                        } else {
-                            "Listening..."
+                when (state) {
+                    VoiceActivationState.LISTENING_COMMAND -> {
+                        updateLiveCaption(
+                            if (_uiState.value.pendingConfirmationStep != null) {
+                                "Waiting for Yes/No..."
+                            } else {
+                                "Listening..."
+                            }
+                        )
+                    }
+                    VoiceActivationState.SPEAKING -> {
+                        updateLiveCaption("Speaking...")
+                    }
+                    VoiceActivationState.IDLE -> {
+                        if (_uiState.value.liveActionCaption == "Speaking...") {
+                            _uiState.update { it.copy(liveActionCaption = "", liveCaptionIsDone = false) }
                         }
-                    )
+                    }
+                    else -> Unit
                 }
+            }
+        }
+        scope.launch {
+            speechManager.availableVoices.collect { voices ->
+                _uiState.update { it.copy(availableTtsVoices = voices) }
             }
         }
         scope.launch {
@@ -398,6 +419,11 @@ class JarvisEngineController private constructor(
     }
 
     private fun finishLiveCaption(captionText: String = "Done.") {
+        if (_uiState.value.voiceActivationState == VoiceActivationState.SPEAKING ||
+            JarvisSystemBridge.ttsSpeaking.value
+        ) {
+            return
+        }
         captionClearJob?.cancel()
         _uiState.update {
             it.copy(
@@ -438,18 +464,46 @@ class JarvisEngineController private constructor(
     }
 
     /**
-     * Speaks a question, answer, or action completion message and immediately opens a silent
-     * 5-second follow-up conversation window so the user can reply naturally without waking again.
+     * Speaks a question, answer, or action completion message in full (no cutoff timeout),
+     * then strictly after the final TTS chunk's onDone() opens a silent 5-second Yellow Orb
+     * follow-up conversation window so the user can reply naturally without waking again.
      */
-    private fun speakWithFollowUp(text: String) {
+    private fun speakWithFollowUp(text: String, playConfirmationAfter: Boolean = false) {
         val clean = text.trim()
-        if (clean.isBlank()) return
+        if (clean.isBlank()) {
+            if (playConfirmationAfter) {
+                SilentSpeechAudioController.playSingleConfirmationTone(
+                    appContext,
+                    _uiState.value.memory.settings.voiceMuted
+                )
+            }
+            return
+        }
         val state = _uiState.value
+        if (!state.memory.settings.voiceMuted) {
+            updateLiveCaption("Speaking...")
+        }
         if (!state.hasAudioPermission || !speechManager.isRecognitionAvailable) {
-            speechManager.speak(clean)
+            if (playConfirmationAfter) {
+                speechManager.speakAndThen(clean, lockManualMicAfter = false) {
+                    SilentSpeechAudioController.playSingleConfirmationTone(
+                        appContext,
+                        _uiState.value.memory.settings.voiceMuted
+                    )
+                    finishLiveCaption()
+                }
+            } else {
+                speechManager.speak(clean)
+            }
             return
         }
         speechManager.speakAndThen(clean, lockManualMicAfter = true) {
+            if (playConfirmationAfter) {
+                SilentSpeechAudioController.playSingleConfirmationTone(
+                    appContext,
+                    _uiState.value.memory.settings.voiceMuted
+                )
+            }
             if (_uiState.value.pendingConfirmationStep != null) return@speakAndThen
             updateLiveCaption("Listening (5s)...")
             speechManager.startFollowUpConversationListening(
@@ -579,8 +633,16 @@ class JarvisEngineController private constructor(
             muted = settings.voiceMuted,
             speechRate = settings.speechRate,
             speechPitch = settings.speechPitch,
-            hasPermission = state.hasAudioPermission
+            hasPermission = state.hasAudioPermission,
+            activePersona = AssistantVoicePersona.fromStored(settings.activeVoicePersona),
+            marsVoiceName = settings.marsVoiceName,
+            lunaVoiceName = settings.lunaVoiceName
         )
+    }
+
+    fun testVoice(persona: AssistantVoicePersona) {
+        syncSpeechPreferences()
+        speechManager.testVoice(persona)
     }
 
     fun navigateTo(section: AppSection) {
@@ -816,15 +878,8 @@ class JarvisEngineController private constructor(
             it.copy(
                 incomingMessageAlert = null,
                 suggestedReplies = emptyList(),
-                floatingOrbAlertPulse = false,
-                floatingOrbMinimized = true
+                floatingOrbAlertPulse = false
             )
-        }
-        if (Settings.canDrawOverlays(appContext) && _uiState.value.floatingOrbActive) {
-            val minimizeIntent = Intent(appContext, MarsFloatingService::class.java).apply {
-                action = MarsFloatingService.ACTION_MINIMIZE
-            }
-            runCatching { appContext.startService(minimizeIntent) }
         }
         finishLiveCaption()
     }
@@ -929,14 +984,7 @@ class JarvisEngineController private constructor(
         if (returnPkg.isNotBlank() && returnPkg != appContext.packageName) {
             deviceExecutor.openAppByPackage(returnPkg)
         }
-        if (Settings.canDrawOverlays(appContext) && _uiState.value.floatingOrbActive) {
-            val minimizeIntent = Intent(appContext, MarsFloatingService::class.java).apply {
-                action = MarsFloatingService.ACTION_MINIMIZE
-            }
-            runCatching { appContext.startService(minimizeIntent) }
-        }
         speakWithFollowUp("Storage left unchanged.")
-        finishLiveCaption()
     }
 
     // --- 4. Share Screen Like Gemini — Live Screen Assist ---
@@ -1376,6 +1424,40 @@ class JarvisEngineController private constructor(
                     stopLiveScreenSharing(announce = true)
                     return@launch
                 }
+                cleanLower in listOf("hide orb", "mars hide orb", "hide floating orb", "turn off floating orb", "disable floating orb") -> {
+                    updateSettings { it.copy(floatingOrbEnabled = false) }
+                    runCatching {
+                        val stopIntent = Intent(appContext, MarsFloatingService::class.java).apply {
+                            action = MarsFloatingService.ACTION_STOP
+                        }
+                        appContext.startService(stopIntent)
+                    }
+                    setFloatingOrbState(active = false, minimized = false)
+                    val msg = "Floating orb hidden."
+                    _uiState.update { it.copy(lastSpokenResponse = msg) }
+                    speechManager.speak(msg)
+                    return@launch
+                }
+                cleanLower in listOf("show orb", "mars show orb", "show floating orb", "turn on floating orb", "enable floating orb") -> {
+                    updateSettings { it.copy(floatingOrbEnabled = true) }
+                    if (Settings.canDrawOverlays(appContext)) {
+                        runCatching {
+                            val startIntent = Intent(appContext, MarsFloatingService::class.java).apply {
+                                action = MarsFloatingService.ACTION_EXPAND
+                            }
+                            ContextCompat.startForegroundService(appContext, startIntent)
+                        }
+                        val msg = "Floating orb shown."
+                        _uiState.update { it.copy(lastSpokenResponse = msg) }
+                        speakWithFollowUp(msg)
+                    } else {
+                        val msg = "Please grant display over other apps permission in Settings to show the floating orb."
+                        _uiState.update { it.copy(lastSpokenResponse = msg) }
+                        showBanner(msg)
+                        speechManager.speak(msg)
+                    }
+                    return@launch
+                }
             }
 
             // Replay any learned screen-recording skill matching this spoken or typed command
@@ -1586,13 +1668,9 @@ class JarvisEngineController private constructor(
                         updatedMemory = _uiState.value.memory,
                         navigateTo = null,
                         noteSearchQuery = null,
-                        useFollowUp = true
+                        useFollowUp = true,
+                        playConfirmationAfter = true
                     )
-                    SilentSpeechAudioController.playSingleConfirmationTone(
-                        appContext,
-                        _uiState.value.memory.settings.voiceMuted
-                    )
-                    finishLiveCaption()
                     return@launch
                 }
 
@@ -1763,8 +1841,16 @@ class JarvisEngineController private constructor(
 
     private suspend fun executePlanFromIndex(startIndex: Int, bypassConfirmationForFirst: Boolean = false) {
         val currentPlan = _uiState.value.activePlan ?: return
+        val planId = UUID.randomUUID().toString()
         var idx = startIndex
         var bypassConfirm = bypassConfirmationForFirst
+        val announcedWaitingSteps = mutableSetOf<Int>()
+        var currentTargetApp = currentPlan.steps
+            .take(startIndex.coerceAtLeast(0))
+            .lastOrNull { it.verb == UniversalVerb.OPEN && it.target.isNotBlank() }
+            ?.target
+            ?.trim()
+            .orEmpty()
         val workingTrace = if (startIndex == 0) {
             mutableListOf<String>()
         } else {
@@ -1773,8 +1859,12 @@ class JarvisEngineController private constructor(
         _uiState.update { it.copy(workingMemoryTrace = workingTrace.toList()) }
 
         while (idx < currentPlan.steps.size) {
+            currentCoroutineContext().ensureActive()
             val planSnapshot = _uiState.value.activePlan ?: return
             val step = planSnapshot.steps[idx]
+            if (step.verb == UniversalVerb.OPEN && step.target.isNotBlank()) {
+                currentTargetApp = step.target.trim()
+            }
             val settings = _uiState.value.memory.settings
             val ownerMode = settings.ownerMode
             val strictlyDangerous = AiManager.isStrictlyDangerousAction(step)
@@ -1884,25 +1974,54 @@ class JarvisEngineController private constructor(
             refreshAfterMemoryChange(updatedMem)
 
             if (outcome.success) {
+                announcedWaitingSteps.remove(idx)
                 updatePlanStep(idx, PlanStepStatus.DONE, "${outcome.methodUsed}: ${outcome.message}")
+                // Save progress checkpoint strictly silently (never spoken aloud)
+                taskCheckpointManager.saveSilent(
+                    TaskCheckpointHelper.advanceCheckpoint(
+                        planId = planId,
+                        rawCommand = planSnapshot.rawCommand,
+                        completedStepIndex = idx,
+                        totalSteps = planSnapshot.steps.size,
+                        targetAppName = currentTargetApp
+                    )
+                )
                 idx++
+            } else if (outcome.needsLoadingRetry) {
+                // Retry the CURRENT step only — never fail, never restart from Step 1, never list debug buttons
+                val appLabel = outcome.targetAppHint.ifBlank { currentTargetApp }.ifBlank { "The app" }
+                updatePlanStep(idx, PlanStepStatus.RUNNING, "Waiting for $appLabel to finish loading...")
+                _uiState.update {
+                    it.copy(
+                        currentPlanStepIndex = idx,
+                        isPlanRunning = true,
+                        recoveryStep = null,
+                        recoveryPromptMessage = null,
+                        screenSuggestions = emptyList(),
+                        suggestionPrompt = null
+                    )
+                }
+                if (TaskCheckpointHelper.shouldSpeakCalmWaitingMessage(idx in announcedWaitingSteps)) {
+                    announcedWaitingSteps.add(idx)
+                    val calmMsg = TaskCheckpointHelper.calmWaitingMessage(appLabel)
+                    updateLiveCaption(calmMsg)
+                    _uiState.update { it.copy(lastSpokenResponse = calmMsg) }
+                    speechManager.speak(calmMsg)
+                }
+                delay(TaskCheckpointHelper.BACKGROUND_WAIT_INTERVAL_MS)
             } else {
                 val prompt = outcome.recoveryPrompt
                     ?: "I could not locate ${step.target.ifBlank { step.verb.name }}. Would you like me to try again or skip?"
                 updatePlanStep(idx, PlanStepStatus.RECOVERY_NEEDED, outcome.message)
-                updateLiveCaption("Could not locate target. Choose an option...")
+                updateLiveCaption("Action paused. Waiting for your reply...")
                 _uiState.update {
                     it.copy(
                         currentPlanStepIndex = idx,
                         isPlanRunning = false,
                         recoveryStep = step,
                         recoveryPromptMessage = prompt,
-                        screenSuggestions = outcome.suggestions,
-                        suggestionPrompt = if (outcome.suggestions.isNotEmpty()) {
-                            "Did you mean one of these options?"
-                        } else {
-                            null
-                        },
+                        screenSuggestions = emptyList(),
+                        suggestionPrompt = null,
                         lastSpokenResponse = prompt
                     )
                 }
@@ -1911,6 +2030,7 @@ class JarvisEngineController private constructor(
             }
         }
 
+        taskCheckpointManager.clearSilent()
         val finishedPlan = _uiState.value.activePlan ?: return
         val completedCount = finishedPlan.steps.count { it.status == PlanStepStatus.DONE }
         val runRecord = UniversalCommandRun(
@@ -1953,13 +2073,8 @@ class JarvisEngineController private constructor(
                 lastSpokenResponse = doneMsg
             )
         }
-        speakWithFollowUp(doneMsg)
-        SilentSpeechAudioController.playSingleConfirmationTone(
-            appContext,
-            _uiState.value.memory.settings.voiceMuted
-        )
         refreshDeviceSystemStatus()
-        finishLiveCaption(doneMsg)
+        speakWithFollowUp(doneMsg, playConfirmationAfter = true)
     }
 
     fun confirmPendingStep() {
@@ -2065,6 +2180,7 @@ class JarvisEngineController private constructor(
     fun abortActivePlan() {
         speechManager.finishVoiceConfirmationListening()
         planExecutionJob?.cancel()
+        scope.launch { taskCheckpointManager.clearSilent() }
         val plan = _uiState.value.activePlan
         if (plan != null) {
             scope.launch {
@@ -2314,7 +2430,8 @@ class JarvisEngineController private constructor(
         updatedMemory: JarvisMemoryData,
         navigateTo: AppSection?,
         noteSearchQuery: String?,
-        useFollowUp: Boolean = true
+        useFollowUp: Boolean = true,
+        playConfirmationAfter: Boolean = false
     ) {
         val entry = ConversationEntry(
             command = rawInput.trim(),
@@ -2338,7 +2455,7 @@ class JarvisEngineController private constructor(
         }
         syncSpeechPreferences()
         if (useFollowUp) {
-            speakWithFollowUp(spokenResponse)
+            speakWithFollowUp(spokenResponse, playConfirmationAfter = playConfirmationAfter)
         } else {
             speechManager.speak(spokenResponse)
         }

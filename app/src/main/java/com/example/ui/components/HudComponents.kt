@@ -81,6 +81,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import com.example.data.model.TaskPriority
 import com.example.data.repository.FloatingOrbBackground
 import com.example.data.repository.OrbBorderColorOption
@@ -165,35 +166,12 @@ fun HudGlassCard(
     Column(modifier = baseModifier, content = content)
 }
 
-private data class HomeParticleSpec(
-    val thetaOffset: Float,
-    val phi: Float,
-    val radiusFactor: Float,
-    val sizeScale: Float,
-    val speedFactor: Float
-)
-
-private val HOME_ORB_PARTICLES: List<HomeParticleSpec> by lazy {
-    List(110) { idx ->
-        val t = (idx + 0.5f) / 110f
-        val phi = acos(1f - 2f * t)
-        val theta = (PI * (1 + sqrt(5.0)) * idx).toFloat()
-        HomeParticleSpec(
-            thetaOffset = theta,
-            phi = phi,
-            radiusFactor = 0.48f + ((idx % 7) / 7f) * 0.48f,
-            sizeScale = 0.65f + ((idx % 5) / 5f) * 0.70f,
-            speedFactor = 0.75f + ((idx % 4) / 4f) * 0.55f
-        )
-    }
-}
-
 /**
- * Dual-mode Mars Orb Visualizer:
- * - State = GREEN IDLE / STANDBY or SPEAKING (when [showFaceWhenEligible] = true):
- *   Displays [MarsFaceView] inside a glowing orb (NO particle ball at same time).
- * - State = LISTENING_COMMAND (Yellow active listening) OR [showFaceWhenEligible] = false:
- *   Instantly switches to glowing swirling Particle Ball (NO face).
+ * Shared Mars Orb Visualizer powered by [ParticleFaceView] (identical to the floating overlay):
+ * - GREEN (Idle / Standby / Speaking, when [showFaceWhenEligible] = true):
+ *   Glowing particles form an expressive blinking face; mouth animates while speaking.
+ * - YELLOW (Active Listening / Conversation mode) OR [showFaceWhenEligible] = false:
+ *   Particles smoothly morph/scatter (360ms) into a swirling 3D particle ball.
  * Respects [orbConfig] size, border ON/OFF, border color, border thickness, and background.
  */
 @Composable
@@ -208,57 +186,15 @@ fun OrbitalCoreVisualizer(
     onClick: (() -> Unit)? = null
 ) {
     val resolvedSize = size ?: orbConfig.orbSizeDp.dp
-    val infiniteTransition = rememberInfiniteTransition(label = "mars_orb_core")
-    val particlePhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 5200, easing = LinearEasing)
-        ),
-        label = "particle_phase"
-    )
-    val ripplePhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1400, easing = LinearEasing)
-        ),
-        label = "ripple_phase"
-    )
-
     val isYellowListening = activationState == VoiceActivationState.LISTENING_COMMAND
     val isSpeaking = activationState == VoiceActivationState.SPEAKING
-    val shouldShowFace = showFaceWhenEligible && !isYellowListening
-    val isActive = isWorking || isYellowListening || isSpeaking
-
-    val reactiveBoost by animateFloatAsState(
-        targetValue = when {
-            isYellowListening -> 0.16f + rmsLevel * 0.22f
-            isSpeaking || isWorking -> 0.18f
-            activationState == VoiceActivationState.STANDBY_WAKE_WORD -> 0.06f
-            else -> 0f
-        },
-        animationSpec = spring(),
-        label = "reactive_boost"
-    )
-
-    val yellowOrbColor = Color(0xFFFFE600)
-    val primaryGlowColor by animateColorAsState(
-        targetValue = when {
-            isYellowListening -> yellowOrbColor
-            isWorking && !isSpeaking -> GoldPrimary
-            isSpeaking -> OrbEmerald
-            else -> OrbEmerald
-        },
-        animationSpec = tween(durationMillis = 120),
-        label = "orb_primary_color"
-    )
-
-    val secondaryGlowColor = if (isYellowListening) GoldAmber else Color(0xFF00CC6E)
 
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
+            .let { mod ->
+                if (onClick != null) mod.minimumInteractiveComponentSize() else mod
+            }
             .size(resolvedSize)
             .clip(CircleShape)
             .let { mod ->
@@ -269,142 +205,27 @@ fun OrbitalCoreVisualizer(
                 } else mod
             }
     ) {
-        Canvas(modifier = Modifier.matchParentSize()) {
-            val w = this.size.width
-            val h = this.size.height
-            val center = Offset(w / 2f, h / 2f)
-            val maxR = minOf(w, h) / 2f
-            val sphereR = maxR * (0.76f + reactiveBoost * 0.08f).coerceAtMost(0.92f)
-
-            // Volumetric radial glow aura
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        primaryGlowColor.copy(alpha = (0.34f + reactiveBoost).coerceAtMost(0.68f)),
-                        secondaryGlowColor.copy(alpha = (0.14f + reactiveBoost * 0.35f).coerceAtMost(0.40f)),
-                        Color.Transparent
-                    ),
-                    center = center,
-                    radius = maxR
-                ),
-                radius = maxR,
-                center = center
-            )
-
-            // Expanding ripples when actively listening (yellow) or speaking/working
-            if (isActive) {
-                val rWave1 = sphereR + (maxR - sphereR) * ripplePhase
-                val phase2 = (ripplePhase + 0.5f) % 1f
-                val rWave2 = sphereR + (maxR - sphereR) * phase2
-                drawCircle(
-                    color = primaryGlowColor.copy(alpha = (1f - ripplePhase) * 0.55f),
-                    radius = rWave1,
-                    center = center,
-                    style = Stroke(width = 3f)
-                )
-                drawCircle(
-                    color = secondaryGlowColor.copy(alpha = (1f - phase2) * 0.42f),
-                    radius = rWave2,
-                    center = center,
-                    style = Stroke(width = 2.2f)
-                )
-            }
-
-            // Inner sphere backing (respects transparent/black/blurred when in ball preview, or deep obsidian behind face)
-            if (shouldShowFace) {
-                drawCircle(
-                    color = Color(0xFF04140B).copy(alpha = 0.94f),
-                    radius = sphereR,
-                    center = center
-                )
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            primaryGlowColor.copy(alpha = if (isSpeaking) 0.28f else 0.16f),
-                            Color.Transparent
-                        ),
-                        center = center,
-                        radius = sphereR
-                    ),
-                    radius = sphereR,
-                    center = center
-                )
-            } else {
-                when (orbConfig.floatingBackground) {
-                    FloatingOrbBackground.TRANSPARENT -> Unit
-                    FloatingOrbBackground.BLACK -> {
-                        drawCircle(
-                            color = Color(0xEC070707),
-                            radius = sphereR,
-                            center = center
-                        )
-                    }
-                    FloatingOrbBackground.BLURRED -> {
-                        drawCircle(
-                            brush = Brush.radialGradient(
-                                colors = listOf(
-                                    Color(0x9E141816),
-                                    Color(0x660B0E0D),
-                                    Color.Transparent
-                                ),
-                                center = center,
-                                radius = sphereR
-                            ),
-                            radius = sphereR,
-                            center = center
-                        )
-                    }
+        AndroidView(
+            factory = { ctx ->
+                ParticleFaceView(ctx).apply {
+                    isClickable = false
+                    isFocusable = false
                 }
-
-                // Swirling 3D particle cloud (NO face shown in particle ball mode)
-                val speedMult = if (isYellowListening) 1.75f else 1.0f
-                for (p in HOME_ORB_PARTICLES) {
-                    val angle = p.thetaOffset + particlePhase * p.speedFactor * speedMult
-                    val sinPhi = sin(p.phi)
-                    val cosPhi = cos(p.phi)
-                    val x3d = sinPhi * cos(angle)
-                    val y3d = cosPhi
-                    val z3d = sinPhi * sin(angle)
-
-                    val radial = sphereR * 0.88f * p.radiusFactor
-                    val px = center.x + x3d * radial
-                    val py = center.y + y3d * radial
-                    val depth = (z3d + 1f) * 0.5f
-
-                    val dotColor = if (depth > 0.55f) primaryGlowColor else secondaryGlowColor
-                    val dotAlpha = ((90 + depth * 165) / 255f).coerceIn(0.28f, 1f)
-                    val dotRadius = density * (1.25f + depth * 1.45f) * p.sizeScale *
-                        (resolvedSize.value / 140f).coerceIn(0.65f, 1.35f)
-                    drawCircle(
-                        color = dotColor.copy(alpha = dotAlpha),
-                        radius = dotRadius,
-                        center = Offset(px, py)
-                    )
-                }
-            }
-
-            // Border Ring (completely omitted when showBorder == false OR borderColor == NONE)
-            if (orbConfig.hasVisibleBorder) {
-                val chosenBorder = Color(orbConfig.borderColor.colorArgb)
-                val strokePx = (orbConfig.borderThicknessDp * density).coerceAtLeast(1f)
-                drawCircle(
-                    color = chosenBorder.copy(alpha = if (isActive) 0.96f else 0.82f),
-                    radius = sphereR,
-                    center = center,
-                    style = Stroke(width = strokePx)
+            },
+            update = { view ->
+                view.updateState(
+                    isListeningYellow = isYellowListening,
+                    isSpeaking = isSpeaking,
+                    isWorking = isWorking,
+                    minimized = false,
+                    rms = rmsLevel,
+                    alertPulse = false,
+                    config = orbConfig,
+                    showFaceWhenIdleOrSpeaking = showFaceWhenEligible
                 )
-            }
-        }
-
-        if (shouldShowFace) {
-            MarsFaceView(
-                isSpeaking = isSpeaking,
-                isListening = false,
-                rmsLevel = rmsLevel,
-                accentColor = if (isSpeaking) Color(0xFF5CFFB3) else OrbEmerald,
-                modifier = Modifier.size(resolvedSize * 0.64f)
-            )
-        }
+            },
+            modifier = Modifier.matchParentSize()
+        )
     }
 }
 
@@ -424,7 +245,7 @@ fun VoiceStatusPill(
             SignalEmeraldContainer
         )
         VoiceActivationState.LISTENING_COMMAND -> Triple("YELLOW ORB LISTENING (5s)", yellowColor, yellowBg)
-        VoiceActivationState.SPEAKING -> Triple("MARS SPEAKING", GoldPrimary, GoldContainer)
+        VoiceActivationState.SPEAKING -> Triple("Speaking...", OrbEmerald, SignalEmeraldContainer)
     }
 
     Surface(

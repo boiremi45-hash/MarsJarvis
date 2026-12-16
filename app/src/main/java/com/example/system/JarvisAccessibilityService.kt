@@ -85,6 +85,34 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     fun clickNodeByText(targetText: String): Boolean = clickNodeByTarget(targetText)
 
+    /**
+     * Checks whether any visible accessibility node currently matches [targetText] or its synonyms
+     * without clicking it (used while polling a loading screen).
+     */
+    fun hasNodeMatchingTarget(targetText: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val candidates = buildSearchCandidates(targetText).filter { it.isNotBlank() }
+        if (candidates.isEmpty()) return false
+
+        for (candidate in candidates) {
+            if (root.findAccessibilityNodeInfosByText(candidate).isNotEmpty()) {
+                return true
+            }
+        }
+        for (candidate in candidates) {
+            val hit = findNodeMatching(root) { node ->
+                val text = node.text?.toString().orEmpty()
+                val desc = node.contentDescription?.toString().orEmpty()
+                val resId = node.viewIdResourceName.orEmpty().substringAfterLast('/')
+                text.contains(candidate, ignoreCase = true) ||
+                    desc.contains(candidate, ignoreCase = true) ||
+                    resId.contains(candidate, ignoreCase = true)
+            }
+            if (hit != null) return true
+        }
+        return false
+    }
+
     data class ScreenOptionNode(
         val label: String,
         val centerX: Int,
@@ -388,6 +416,47 @@ class JarvisAccessibilityService : AccessibilityService() {
         if (!dispatched && cont.isActive) {
             cont.resume(false)
         }
+    }
+
+    /**
+     * Gentle small downward scroll used as a loading-retry fallback when an element is just below the fold.
+     */
+    suspend fun scrollDownSmall(): Boolean = suspendCancellableCoroutine { cont ->
+        val dm = resources.displayMetrics
+        val w = dm.widthPixels.toFloat().coerceAtLeast(480f)
+        val h = dm.heightPixels.toFloat().coerceAtLeast(800f)
+        val path = Path().apply {
+            moveTo(w * 0.5f, h * 0.62f)
+            lineTo(w * 0.5f, h * 0.42f)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 240L)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        val dispatched = dispatchGesture(
+            gesture,
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    if (cont.isActive) cont.resume(true)
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    if (cont.isActive) cont.resume(false)
+                }
+            },
+            null
+        )
+        if (!dispatched && cont.isActive) {
+            cont.resume(false)
+        }
+    }
+
+    /**
+     * Taps the center of the active display to dismiss transient loading overlays or splash popups.
+     */
+    suspend fun tapScreenCenter(): Boolean {
+        val dm = resources.displayMetrics
+        val w = dm.widthPixels.toFloat().coerceAtLeast(480f)
+        val h = dm.heightPixels.toFloat().coerceAtLeast(800f)
+        return tapAtCoordinates(w * 0.5f, h * 0.5f)
     }
 
     /**

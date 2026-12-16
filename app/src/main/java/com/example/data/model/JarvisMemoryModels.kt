@@ -54,14 +54,28 @@ data class ResearchItem(
     val createdAt: Long = System.currentTimeMillis()
 )
 
+enum class AssistantVoicePersona(val label: String) {
+    MARS("Mars - Deep Male"),
+    LUNA("Luna - Soft Female");
+
+    companion object {
+        fun fromStored(value: String?): AssistantVoicePersona {
+            return entries.firstOrNull { it.name.equals(value?.trim(), ignoreCase = true) } ?: MARS
+        }
+    }
+}
+
 @JsonClass(generateAdapter = true)
 data class JarvisSettings(
     val operatorName: String = "Tony",
     val wakeWord: String = "tony",
     val continuousListening: Boolean = true,
     val voiceMuted: Boolean = false,
-    val speechRate: Float = 1.05f,
-    val speechPitch: Float = 0.95f,
+    val speechRate: Float = 0.95f,
+    val speechPitch: Float = 1.0f,
+    val activeVoicePersona: String = AssistantVoicePersona.MARS.name,
+    val marsVoiceName: String = "",
+    val lunaVoiceName: String = "",
     val autoConfirmSafeActions: Boolean = true,
     val ownerMode: Boolean = true,
     val floatingOrbEnabled: Boolean = true,

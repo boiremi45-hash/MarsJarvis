@@ -9,6 +9,7 @@ import com.example.ai.ScreenSuggestionOption
 import com.example.ai.SuggestedReplyOption
 import com.example.ai.UniversalExecutionPlan
 import com.example.ai.UniversalPlanStep
+import com.example.data.model.AssistantVoicePersona
 import com.example.data.model.JarvisMemoryData
 import com.example.data.model.JarvisSettings
 import com.example.data.model.TaskPriority
@@ -25,6 +26,7 @@ import com.example.system.InstalledAppInfo
 import com.example.system.JarvisEngineController
 import com.example.system.StorageScanResult
 import com.example.voice.AppSection
+import com.example.voice.TtsVoiceOption
 import com.example.voice.VoiceActivationState
 import kotlinx.coroutines.flow.StateFlow
 
@@ -155,7 +157,9 @@ data class JarvisUiState(
     val autoChatState: AutoChatUiState = AutoChatUiState(),
     // 10. Persistent Conversation Memory
     val rememberedEntityLabel: String? = null,
-    val conversationTurnCount: Int = 0
+    val conversationTurnCount: Int = 0,
+    // 11. Available Android TTS Voices (for Mars & Luna voice pickers)
+    val availableTtsVoices: List<TtsVoiceOption> = emptyList()
 )
 
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
@@ -179,6 +183,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun toggleContinuousListening() = controller.toggleContinuousListening()
     fun syncWakeServiceWithCurrentSettings() = controller.syncWakeServiceWithCurrentSettings()
     fun toggleMute() = controller.toggleMute()
+    fun testVoice(persona: AssistantVoicePersona) = controller.testVoice(persona)
     fun executeTextCommand(command: String) = controller.executeTextCommand(command)
 
     fun runUniversalMultiCommand(

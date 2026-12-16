@@ -16,7 +16,9 @@ data class HybridStepExecutionResult(
     val createdTaskTitle: String? = null,
     val recoveryPrompt: String? = null,
     val suggestions: List<ScreenSuggestionOption> = emptyList(),
-    val capturedScreenSummary: String = ""
+    val capturedScreenSummary: String = "",
+    val needsLoadingRetry: Boolean = false,
+    val targetAppHint: String = ""
 )
 
 class UniversalStepExecutor(
@@ -269,27 +271,34 @@ class UniversalStepExecutor(
             UniversalVerb.TYPE -> {
                 val textToType = value.ifBlank { target }
                 if (accService != null) {
-                    if (target.isNotBlank() && value.isNotBlank()) {
-                        if (!accService.clickNodeByTarget(target)) {
-                            val visionHit = visionLocator.findElementOnScreen(target, "TYPE", traceSummary)
+                    val hint = target.takeIf { value.isNotBlank() }.orEmpty()
+                    waitForTargetOrContentReady(hint, accService)
+                    var typedOk = false
+                    for (attempt in 0..TaskCheckpointHelper.MAX_STEP_RETRIES) {
+                        if (hint.isNotBlank() && !accService.clickNodeByTarget(hint) && (attempt == 0 || attempt == 3)) {
+                            val visionHit = visionLocator.findElementOnScreen(hint, "TYPE", traceSummary)
                             if (visionHit.found) {
                                 accService.tapAtCoordinates(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
                                 delay(350L)
                             }
                         }
+                        if (accService.typeIntoField(textToType, hint.takeIf { it.isNotBlank() })) {
+                            typedOk = true
+                            break
+                        }
+                        if (attempt < TaskCheckpointHelper.MAX_STEP_RETRIES) {
+                            delay(TaskCheckpointHelper.RETRY_DELAY_MS)
+                        }
                     }
-                    val ok = accService.typeIntoField(textToType, target.takeIf { value.isNotBlank() })
-                    if (ok) {
+                    if (!typedOk) {
+                        runLoadingFallbackGestures(accService)
+                        if (hint.isNotBlank()) accService.clickNodeByTarget(hint)
+                        typedOk = accService.typeIntoField(textToType, hint.takeIf { it.isNotBlank() })
+                    }
+                    if (typedOk) {
                         HybridStepExecutionResult(true, "Typed \"$textToType\".", "ACCESSIBILITY_TYPE")
                     } else {
-                        val options = visionLocator.extractScreenOptions(5)
-                        HybridStepExecutionResult(
-                            success = false,
-                            message = "No active text input field was found.",
-                            methodUsed = "NONE",
-                            recoveryPrompt = "I could not find where to type \"$textToType\". Would you like me to try again or skip?",
-                            suggestions = options
-                        )
+                        loadingRetryResult(hint.ifBlank { "text field" })
                     }
                 } else {
                     HybridStepExecutionResult(
@@ -309,7 +318,7 @@ class UniversalStepExecutor(
                 val tapped = executeHybridTap(target.ifBlank { "Send" }, "SEND", accService, traceSummary)
                 if (tapped.success) {
                     tapped
-                } else if (target.isNotBlank() && value.isNotBlank()) {
+                } else if (!tapped.needsLoadingRetry && target.isNotBlank() && value.isNotBlank()) {
                     val out = deviceExecutor.composeSms(target, value)
                     HybridStepExecutionResult(out.success, out.message, "SMS_INTENT")
                 } else {
@@ -446,84 +455,120 @@ class UniversalStepExecutor(
         return outcome.copy(capturedScreenSummary = capturedSummary)
     }
 
+    private fun friendlyActiveAppName(fallback: String = ""): String {
+        if (fallback.isNotBlank()) return fallback.trim()
+        val pkg = JarvisSystemBridge.activeScreenPackage.value.trim()
+        if (pkg.isBlank() || pkg == context.packageName) return "The app"
+        return runCatching {
+            val pm = context.packageManager
+            pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString().trim()
+        }.getOrNull().orEmpty().ifBlank { "The app" }
+    }
+
+    private fun loadingRetryResult(targetDescription: String, appHint: String = ""): HybridStepExecutionResult {
+        return HybridStepExecutionResult(
+            success = false,
+            message = "Waiting for $targetDescription to load.",
+            methodUsed = "LOADING_RETRY",
+            recoveryPrompt = null,
+            suggestions = emptyList(),
+            needsLoadingRetry = true,
+            targetAppHint = friendlyActiveAppName(appHint)
+        )
+    }
+
+    private suspend fun runLoadingFallbackGestures(accService: JarvisAccessibilityService) {
+        accService.scrollDownSmall()
+        delay(600L)
+        accService.tapScreenCenter()
+        delay(TaskCheckpointHelper.FALLBACK_EXTRA_WAIT_MS)
+    }
+
     /**
-     * Waits up to 4.2s for a newly launched app to come into foreground and finish initial UI loading.
+     * Waits up to 10s (polling every 500ms) for a newly launched app to enter the foreground
+     * and finish its initial loading screen.
      */
     private suspend fun waitForAppLaunchReady(
         appName: String,
         accService: JarvisAccessibilityService?
     ): Boolean {
         if (accService == null) {
-            delay(1_100L)
+            delay(1_200L)
             return false
         }
         val expectedLower = appName.lowercase().trim()
         val start = System.currentTimeMillis()
-        while (System.currentTimeMillis() - start < 4_200L) {
+        while (System.currentTimeMillis() - start < TaskCheckpointHelper.LOAD_POLL_TIMEOUT_MS) {
             val activePkg = JarvisSystemBridge.activeScreenPackage.value.lowercase()
             val lines = accService.collectVisibleTextTree(12)
             val leftJarvis = activePkg.isNotBlank() && activePkg != context.packageName
             val isLoading = accService.hasLoadingIndicator()
-            val pkgMatches = activePkg.contains(expectedLower.replace(" ", ""))
+            val pkgMatches = expectedLower.isNotBlank() && activePkg.contains(expectedLower.replace(" ", ""))
             if ((leftJarvis || pkgMatches) && lines.size >= 3 && !isLoading) {
-                delay(350L)
+                delay(400L)
                 return true
             }
-            delay(350L)
+            delay(TaskCheckpointHelper.LOAD_POLL_INTERVAL_MS)
         }
         return false
     }
 
     /**
-     * Searches inside the active app, actually submits via IME Enter / Search / Autocomplete,
-     * and waits until loading indicators clear and search results appear.
+     * Polls the screen every 500ms for up to 10 seconds until [target] appears in the node tree
+     * (or until loading clears when [target] is blank).
+     */
+    private suspend fun waitForTargetOrContentReady(
+        target: String,
+        accService: JarvisAccessibilityService,
+        timeoutMs: Long = TaskCheckpointHelper.LOAD_POLL_TIMEOUT_MS
+    ): Boolean {
+        val start = System.currentTimeMillis()
+        while (System.currentTimeMillis() - start < timeoutMs) {
+            if (target.isNotBlank() && accService.hasNodeMatchingTarget(target)) {
+                return true
+            }
+            val loading = accService.hasLoadingIndicator()
+            if (target.isBlank() && !loading) {
+                val lines = accService.collectVisibleTextTree(8)
+                if (lines.size >= 2) return true
+            }
+            delay(TaskCheckpointHelper.LOAD_POLL_INTERVAL_MS)
+        }
+        return target.isNotBlank() && accService.hasNodeMatchingTarget(target)
+    }
+
+    /**
+     * Searches inside the active app with 10s load poll + 5x 1s retries + fallback gestures,
+     * submits via IME Enter / Search / Autocomplete, and waits until search results finish loading.
      */
     private suspend fun executeInAppSearchAndAwaitLoad(
         query: String,
         accService: JarvisAccessibilityService,
         traceSummary: String
     ): HybridStepExecutionResult {
-        waitForContentReady(accService, timeoutMs = 2_000L)
+        waitForTargetOrContentReady("Search", accService)
 
-        // Focus search bar or tap search icon if no editable field is currently open
-        var typed = accService.typeIntoField(query, "search")
-        if (!typed) {
-            val focusedByNode = accService.clickNodeByTarget("Search") ||
-                accService.clickNodeByTarget("Find")
-            if (!focusedByNode) {
-                val visionHit = visionLocator.findElementOnScreen(
-                    "Search icon, magnifying glass, or search bar",
-                    "SEARCH",
-                    traceSummary
-                )
-                if (visionHit.found) {
-                    accService.tapAtCoordinates(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
-                }
-            }
-
-            // Wait up to 2.2s for editable search field to appear
-            val waitStart = System.currentTimeMillis()
-            while (System.currentTimeMillis() - waitStart < 2_200L) {
-                delay(280L)
-                typed = accService.typeIntoField(query, "search") ||
-                    accService.typeIntoFocusedField(query)
-                if (typed) break
+        var typed = false
+        for (attempt in 0..TaskCheckpointHelper.MAX_STEP_RETRIES) {
+            typed = attemptTypeIntoSearchBar(
+                query = query,
+                accService = accService,
+                traceSummary = traceSummary,
+                allowVision = attempt == 0 || attempt == 3
+            )
+            if (typed) break
+            if (attempt < TaskCheckpointHelper.MAX_STEP_RETRIES) {
+                delay(TaskCheckpointHelper.RETRY_DELAY_MS)
             }
         }
 
         if (!typed) {
-            val options = visionLocator.extractScreenOptions(5)
-            return HybridStepExecutionResult(
-                success = false,
-                message = "Could not locate an editable search field for \"$query\".",
-                methodUsed = "NONE",
-                recoveryPrompt = if (options.isNotEmpty()) {
-                    "I could not find the search bar for \"$query\". I can see ${options.size} options on screen. Which one did you mean?"
-                } else {
-                    "I could not find the search bar for \"$query\". Would you like me to try again or skip?"
-                },
-                suggestions = options
-            )
+            runLoadingFallbackGestures(accService)
+            typed = attemptTypeIntoSearchBar(query, accService, traceSummary, allowVision = true)
+        }
+
+        if (!typed) {
+            return loadingRetryResult("search bar")
         }
 
         delay(300L)
@@ -532,7 +577,6 @@ class UniversalStepExecutor(
             accService.clickFirstSearchSuggestion(query)
         }
 
-        // Wait until results finish loading (handles slow network/video buffering)
         val loadedCount = waitForSearchResultsLoaded(query, accService)
         visionLocator.captureCurrentScreen()
         return HybridStepExecutionResult(
@@ -546,22 +590,52 @@ class UniversalStepExecutor(
         )
     }
 
+    private suspend fun attemptTypeIntoSearchBar(
+        query: String,
+        accService: JarvisAccessibilityService,
+        traceSummary: String,
+        allowVision: Boolean
+    ): Boolean {
+        if (accService.typeIntoField(query, "search")) return true
+
+        val focusedByNode = accService.clickNodeByTarget("Search") ||
+            accService.clickNodeByTarget("Find")
+        if (!focusedByNode && allowVision) {
+            val visionHit = visionLocator.findElementOnScreen(
+                "Search icon, magnifying glass, or search bar",
+                "SEARCH",
+                traceSummary
+            )
+            if (visionHit.found) {
+                accService.tapAtCoordinates(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
+            }
+        }
+
+        val waitStart = System.currentTimeMillis()
+        while (System.currentTimeMillis() - waitStart < 2_000L) {
+            delay(350L)
+            if (accService.typeIntoField(query, "search") || accService.typeIntoFocusedField(query)) {
+                return true
+            }
+        }
+        return false
+    }
+
     private suspend fun waitForSearchResultsLoaded(
         query: String,
         accService: JarvisAccessibilityService
     ): Int {
         val start = System.currentTimeMillis()
         var tappedSuggestionFallback = false
-        while (System.currentTimeMillis() - start < 4_600L) {
-            delay(400L)
+        while (System.currentTimeMillis() - start < TaskCheckpointHelper.LOAD_POLL_TIMEOUT_MS) {
+            delay(TaskCheckpointHelper.LOAD_POLL_INTERVAL_MS)
             val loading = accService.hasLoadingIndicator()
             val items = accService.collectOrderedContentItems(8)
             if (!loading && items.size >= 2) {
-                delay(250L)
+                delay(300L)
                 return items.size
             }
-            // If after 1.6s no results appeared (likely still sitting on search suggestion dropdown), tap first suggestion
-            if (!tappedSuggestionFallback && System.currentTimeMillis() - start > 1_600L && items.isEmpty()) {
+            if (!tappedSuggestionFallback && System.currentTimeMillis() - start > 2_000L && items.isEmpty()) {
                 tappedSuggestionFallback = true
                 accService.clickFirstSearchSuggestion(query)
             }
@@ -571,7 +645,7 @@ class UniversalStepExecutor(
 
     private suspend fun waitForContentReady(
         accService: JarvisAccessibilityService,
-        timeoutMs: Long = 4_200L
+        timeoutMs: Long = TaskCheckpointHelper.LOAD_POLL_TIMEOUT_MS
     ) {
         val start = System.currentTimeMillis()
         while (System.currentTimeMillis() - start < timeoutMs) {
@@ -580,14 +654,14 @@ class UniversalStepExecutor(
             if (!loading && items.isNotEmpty()) {
                 return
             }
-            delay(380L)
+            delay(TaskCheckpointHelper.LOAD_POLL_INTERVAL_MS)
         }
     }
 
     /**
      * Resolves positional selection such as "first video", "play the second video", "3rd result":
-     * waits while results/video list are loading, inspects ordered Accessibility cards,
-     * and falls back cleanly to Gemini/OpenRouter Vision with full working memory trace.
+     * waits up to 10s (500ms poll), retries up to 5 times (1s interval), runs fallback gestures,
+     * and signals [loadingRetryResult] silently instead of failing or listing debug buttons.
      */
     private suspend fun executePositionalTap(
         ordinal: Int,
@@ -605,67 +679,68 @@ class UniversalStepExecutor(
             )
         }
 
-        // Wait up to 4.5s if the screen is still loading results or thumbnails
-        waitForContentReady(accService, timeoutMs = 4_500L)
+        waitForContentReady(accService, timeoutMs = TaskCheckpointHelper.LOAD_POLL_TIMEOUT_MS)
 
-        // If user asked for a position > visible items, scroll down once to reveal more items
-        var orderedItems = accService.collectOrderedContentItems(maxItems = 10)
-        if (orderedItems.size < ordinal) {
-            accService.swipeDirection("down")
-            delay(750L)
-            waitForContentReady(accService, timeoutMs = 2_000L)
-            orderedItems = accService.collectOrderedContentItems(maxItems = 10)
+        suspend fun attemptPick(allowVision: Boolean): HybridStepExecutionResult? {
+            var orderedItems = accService.collectOrderedContentItems(maxItems = 10)
+            if (orderedItems.size < ordinal && !accService.hasLoadingIndicator()) {
+                accService.scrollDownSmall()
+                delay(700L)
+                orderedItems = accService.collectOrderedContentItems(maxItems = 10)
+            }
+
+            val pickedNode = orderedItems.getOrNull(ordinal - 1)
+            if (pickedNode != null) {
+                val tapped = accService.tapAtCoordinates(
+                    pickedNode.centerX.toFloat(),
+                    pickedNode.centerY.toFloat()
+                ) || accService.clickNodeByTarget(pickedNode.label)
+                if (tapped) {
+                    delay(750L)
+                    visionLocator.captureCurrentScreen()
+                    return HybridStepExecutionResult(
+                        success = true,
+                        message = "Selected item #$ordinal: \"${pickedNode.label}\".",
+                        methodUsed = "POSITIONAL_ACCESSIBILITY_CARD"
+                    )
+                }
+            }
+
+            if (allowVision) {
+                val activePkg = JarvisSystemBridge.activeScreenPackage.value
+                val visionHit = visionLocator.findPositionalElementOnScreen(
+                    ordinal = ordinal,
+                    itemDescription = targetDescription,
+                    activePackage = activePkg,
+                    executionTrace = traceSummary
+                )
+                if (visionHit.found) {
+                    val tapped = accService.tapAtCoordinates(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
+                    if (tapped) {
+                        delay(750L)
+                        return HybridStepExecutionResult(
+                            success = true,
+                            message = "Vision selected #$ordinal (${visionHit.labelSeen}) at (${visionHit.xPx}, ${visionHit.yPx}).",
+                            methodUsed = "POSITIONAL_VISION_TAP"
+                        )
+                    }
+                }
+            }
+            return null
         }
 
-        val pickedNode = orderedItems.getOrNull(ordinal - 1)
-        if (pickedNode != null) {
-            val tapped = accService.tapAtCoordinates(
-                pickedNode.centerX.toFloat(),
-                pickedNode.centerY.toFloat()
-            ) || accService.clickNodeByTarget(pickedNode.label)
-            if (tapped) {
-                delay(750L)
-                visionLocator.captureCurrentScreen()
-                return HybridStepExecutionResult(
-                    success = true,
-                    message = "Selected item #$ordinal: \"${pickedNode.label}\".",
-                    methodUsed = "POSITIONAL_ACCESSIBILITY_CARD"
-                )
+        for (attempt in 0..TaskCheckpointHelper.MAX_STEP_RETRIES) {
+            val hit = attemptPick(allowVision = attempt == 0 || attempt == 3)
+            if (hit != null) return hit
+            if (attempt < TaskCheckpointHelper.MAX_STEP_RETRIES) {
+                delay(TaskCheckpointHelper.RETRY_DELAY_MS)
             }
         }
 
-        // Vision fallback with full working memory context & explicit ordinal instructions
-        val activePkg = JarvisSystemBridge.activeScreenPackage.value
-        val visionHit = visionLocator.findPositionalElementOnScreen(
-            ordinal = ordinal,
-            itemDescription = targetDescription,
-            activePackage = activePkg,
-            executionTrace = traceSummary
-        )
-        if (visionHit.found) {
-            val tapped = accService.tapAtCoordinates(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
-            if (tapped) {
-                delay(750L)
-                return HybridStepExecutionResult(
-                    success = true,
-                    message = "Vision selected #$ordinal (${visionHit.labelSeen}) at (${visionHit.xPx}, ${visionHit.yPx}).",
-                    methodUsed = "POSITIONAL_VISION_TAP"
-                )
-            }
-        }
+        runLoadingFallbackGestures(accService)
+        attemptPick(allowVision = true)?.let { return it }
 
-        val options = visionLocator.extractScreenOptions(5)
-        return HybridStepExecutionResult(
-            success = false,
-            message = "Could not locate $targetDescription on screen yet.",
-            methodUsed = "POSITIONAL_FAILED",
-            recoveryPrompt = if (options.isNotEmpty()) {
-                "The list may still be loading or I could not locate \"$targetDescription\". I can see ${options.size} items on screen. Which one did you mean?"
-            } else {
-                "I could not locate \"$targetDescription\". Would you like me to try again or skip?"
-            },
-            suggestions = options
-        )
+        return loadingRetryResult(targetDescription)
     }
 
     private fun isUninstallStep(step: UniversalPlanStep): Boolean {
@@ -673,6 +748,11 @@ class UniversalStepExecutor(
         return combined.contains("uninstall") || step.value.equals("uninstall", ignoreCase = true)
     }
 
+    /**
+     * Polls every 500ms up to 10s for [targetDescription], retries up to 5 times (1s wait),
+     * performs gentle fallback gestures (small scroll down + center tap + 2s wait), and
+     * returns [loadingRetryResult] (no failure, no debug button list) if the app is still loading.
+     */
     private suspend fun executeHybridTap(
         targetDescription: String,
         actionVerb: String,
@@ -688,37 +768,34 @@ class UniversalStepExecutor(
             )
         }
 
-        waitForContentReady(accService, timeoutMs = 2_000L)
+        waitForTargetOrContentReady(targetDescription, accService)
 
-        val startMs = System.currentTimeMillis()
-        val firstTry = tryNodeThenVisionTap(targetDescription, actionVerb, accService, traceSummary)
-        if (firstTry != null) return firstTry
-
-        // Scroll down once and retry if within 5s window
-        if (System.currentTimeMillis() - startMs < 5_000L) {
-            accService.swipeDirection("down")
-            delay(700L)
-            val secondTry = tryNodeThenVisionTap(targetDescription, actionVerb, accService, traceSummary)
-            if (secondTry != null) {
-                return secondTry.copy(message = "${secondTry.message} (after scrolling)")
+        for (attempt in 0..TaskCheckpointHelper.MAX_STEP_RETRIES) {
+            val hit = if (attempt == 0 || attempt == 3) {
+                tryNodeThenVisionTap(targetDescription, actionVerb, accService, traceSummary)
+            } else {
+                if (accService.clickNodeByTarget(targetDescription)) {
+                    delay(500L)
+                    HybridStepExecutionResult(
+                        success = true,
+                        message = "Tapped \"$targetDescription\" via Accessibility Node.",
+                        methodUsed = "ACCESSIBILITY_NODE"
+                    )
+                } else {
+                    null
+                }
+            }
+            if (hit != null) return hit
+            if (attempt < TaskCheckpointHelper.MAX_STEP_RETRIES) {
+                delay(TaskCheckpointHelper.RETRY_DELAY_MS)
             }
         }
 
-        // Smart Suggestions: scan visible interactive buttons/options
-        val options = visionLocator.extractScreenOptions(5)
-        val prompt = if (options.isNotEmpty()) {
-            "I could not locate \"$targetDescription\". I can see ${options.size} options on screen. Which one did you mean?"
-        } else {
-            "I could not locate the \"$targetDescription\" button. Would you like me to try again or skip?"
-        }
+        // Fallback: small scroll down, tap center to dismiss popup, wait 2s more, check again
+        runLoadingFallbackGestures(accService)
+        tryNodeThenVisionTap(targetDescription, actionVerb, accService, traceSummary)?.let { return it }
 
-        return HybridStepExecutionResult(
-            success = false,
-            message = "Could not locate \"$targetDescription\" via Accessibility or Vision.",
-            methodUsed = "HYBRID_FAILED",
-            recoveryPrompt = prompt,
-            suggestions = options
-        )
+        return loadingRetryResult(targetDescription)
     }
 
     private suspend fun tryNodeThenVisionTap(

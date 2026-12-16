@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,11 +15,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Key
@@ -41,6 +46,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
@@ -58,7 +65,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.model.AssistantVoicePersona
 import com.example.data.model.JarvisSettings
 import com.example.data.repository.AiProviderPreference
 import com.example.data.repository.ApiKeyRepository
@@ -117,6 +126,7 @@ fun SettingsScreen(
     onUpdateOrbBorderThickness: (Float) -> Unit = {},
     onUpdateFloatingOrbBackground: (FloatingOrbBackground) -> Unit = {},
     onResetOrbDefaults: () -> Unit = {},
+    onTestVoice: (AssistantVoicePersona) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -130,6 +140,7 @@ fun SettingsScreen(
     var wakeWordDraft by remember(settings.wakeWord) { mutableStateOf(settings.wakeWord) }
     var showResetDialog by remember { mutableStateOf(false) }
     var previewListeningBall by remember { mutableStateOf(false) }
+    var voicePickerPersona by remember { mutableStateOf<AssistantVoicePersona?>(null) }
     val dateFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()) }
 
     LazyColumn(
@@ -812,14 +823,104 @@ fun SettingsScreen(
                     )
                 }
 
+                val activePersona = AssistantVoicePersona.fromStored(settings.activeVoicePersona)
+                val marsVoiceLabel = settings.marsVoiceName
+                    .takeIf { it.isNotBlank() }
+                    ?.let { name -> uiState.availableTtsVoices.firstOrNull { it.name == name }?.displayLabel ?: name }
+                    ?: "Auto (Best High-Quality)"
+                val lunaVoiceLabel = settings.lunaVoiceName
+                    .takeIf { it.isNotBlank() }
+                    ?.let { name -> uiState.availableTtsVoices.firstOrNull { it.name == name }?.displayLabel ?: name }
+                    ?: "Auto (Best High-Quality)"
+
+                Spacer(modifier = Modifier.height(12.dp))
+                HorizontalDivider(color = HudBorderMuted.copy(alpha = 0.5f))
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
-                    text = "Speech Rate: ${String.format(Locale.US, "%.2fx", settings.speechRate)}",
+                    text = "Active Voice Profile (Default: Clear English)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = GoldPrimary
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AssistantVoicePersona.entries.forEach { persona ->
+                        val selected = activePersona == persona
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                onUpdateSettings { it.copy(activeVoicePersona = persona.name) }
+                            },
+                            label = { Text(persona.label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = GoldPrimary,
+                                selectedLabelColor = ObsidianVoid,
+                                containerColor = HudGlassPanel,
+                                labelColor = TextPrimary
+                            ),
+                            border = BorderStroke(1.dp, if (selected) GoldPrimary else HudBorderMuted),
+                            modifier = Modifier.testTag("voice_persona_${persona.name.lowercase()}")
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = { voicePickerPersona = AssistantVoicePersona.MARS },
+                    border = BorderStroke(1.dp, HudBorderMuted),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pick_mars_voice_button")
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "Mars Voice (Deep Male)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = GoldPrimary
+                        )
+                        Text(
+                            text = marsVoiceLabel,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = { voicePickerPersona = AssistantVoicePersona.LUNA },
+                    border = BorderStroke(1.dp, HudBorderMuted),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pick_luna_voice_button")
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "Luna Voice (Soft Female)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SignalEmerald
+                        )
+                        Text(
+                            text = lunaVoiceLabel,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "Speed: ${String.format(Locale.US, "%.2fx", settings.speechRate)}",
                     style = MaterialTheme.typography.labelMedium,
                     color = TextSecondary
                 )
                 Slider(
-                    value = settings.speechRate,
+                    value = settings.speechRate.coerceIn(0.7f, 1.5f),
                     onValueChange = { rate ->
                         onUpdateSettings { it.copy(speechRate = rate) }
                     },
@@ -827,16 +928,17 @@ fun SettingsScreen(
                     colors = SliderDefaults.colors(
                         thumbColor = ArcCyan,
                         activeTrackColor = ArcCyan
-                    )
+                    ),
+                    modifier = Modifier.testTag("voice_speed_slider")
                 )
 
                 Text(
-                    text = "Voice Pitch: ${String.format(Locale.US, "%.2f", settings.speechPitch)}",
+                    text = "Pitch: ${String.format(Locale.US, "%.2f", settings.speechPitch)}",
                     style = MaterialTheme.typography.labelMedium,
                     color = TextSecondary
                 )
                 Slider(
-                    value = settings.speechPitch,
+                    value = settings.speechPitch.coerceIn(0.7f, 1.4f),
                     onValueChange = { pitch ->
                         onUpdateSettings { it.copy(speechPitch = pitch) }
                     },
@@ -844,7 +946,53 @@ fun SettingsScreen(
                     colors = SliderDefaults.colors(
                         thumbColor = MarsEmber,
                         activeTrackColor = MarsEmber
-                    )
+                    ),
+                    modifier = Modifier.testTag("voice_pitch_slider")
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { onTestVoice(AssistantVoicePersona.MARS) },
+                        border = BorderStroke(1.dp, GoldPrimary),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("test_mars_voice_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = "Test Mars voice",
+                            tint = GoldPrimary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text("Test Mars", color = GoldPrimary, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { onTestVoice(AssistantVoicePersona.LUNA) },
+                        border = BorderStroke(1.dp, SignalEmerald),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("test_luna_voice_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = "Test Luna voice",
+                            tint = SignalEmerald,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text("Test Luna", color = SignalEmerald, maxLines = 1)
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Special symbols, markdown, URLs, and emojis are cleaned automatically before speaking.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
                 )
             }
         }
@@ -1098,6 +1246,94 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    voicePickerPersona?.let { persona ->
+        val currentSelection = when (persona) {
+            AssistantVoicePersona.MARS -> settings.marsVoiceName
+            AssistantVoicePersona.LUNA -> settings.lunaVoiceName
+        }
+        val selectVoice: (String) -> Unit = { chosenName ->
+            onUpdateSettings { current ->
+                when (persona) {
+                    AssistantVoicePersona.MARS -> current.copy(marsVoiceName = chosenName)
+                    AssistantVoicePersona.LUNA -> current.copy(lunaVoiceName = chosenName)
+                }
+            }
+            voicePickerPersona = null
+        }
+
+        AlertDialog(
+            onDismissRequest = { voicePickerPersona = null },
+            containerColor = DeepSpaceSurface,
+            titleContentColor = GoldPrimary,
+            title = { Text("Select ${persona.label}") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clickable { selectVoice("") }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = currentSelection.isBlank(),
+                            onClick = { selectVoice("") },
+                            colors = RadioButtonDefaults.colors(selectedColor = GoldPrimary)
+                        )
+                        Text(
+                            text = "Auto (Best High-Quality English)",
+                            color = TextPrimary,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                    if (uiState.availableTtsVoices.isEmpty()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "No extra English voices detected yet. Android's default offline English voice will be used.",
+                            color = TextSecondary,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    } else {
+                        uiState.availableTtsVoices.forEach { option ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clickable { selectVoice(option.name) }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = currentSelection == option.name,
+                                    onClick = { selectVoice(option.name) },
+                                    colors = RadioButtonDefaults.colors(selectedColor = GoldPrimary)
+                                )
+                                Text(
+                                    text = option.displayLabel,
+                                    color = TextPrimary,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { voicePickerPersona = null }) {
+                    Text("Close", color = GoldPrimary)
+                }
+            }
+        )
     }
 
     if (showResetDialog) {

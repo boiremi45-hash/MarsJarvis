@@ -20,11 +20,16 @@ import com.example.data.repository.OrbSizePreset
 import com.example.data.repository.OrbVisualConfig
 import com.example.system.AutoChatCommand
 import com.example.system.AutoChatParser
+import com.example.system.TaskCheckpointHelper
 import com.example.voice.AppSection
 import com.example.voice.JarvisCommandProcessor
 import com.example.voice.PhoneDialHelper
+import com.example.voice.TtsCleaner
+import com.example.voice.TtsVoiceOption
+import com.example.voice.TtsVoiceSelector
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -506,5 +511,119 @@ class JarvisCommandProcessorTest {
         assertTrue(JarvisCommandProcessor.containsAnyWakeTrigger("tony open camera", "tony"))
         assertEquals("what time is it", JarvisCommandProcessor.stripAnyWakeTrigger("Mars, what time is it", "tony"))
         assertEquals("open YouTube", JarvisCommandProcessor.stripAnyWakeTrigger("Hey Mars open YouTube", "tony"))
+    }
+
+    @Test
+    fun `tts cleaner strips emojis, urls, markdown, and special symbols without dropping words`() {
+        val raw = """
+            ## Hello Tony! 😊🚀
+            I don't think it's hard — e.g. **plants** make food... check [this guide](https://example.com/bio) or www.demo.org!
+            Use water/sunlight: step 1; step 2 *important* #science @mars `val x = 1`
+            ```kotlin
+            println("hidden")
+            ```
+            Symbols: _ | \ < > [ ] { } ~ ^ = + "quoted"
+        """.trimIndent()
+
+        val cleaned = TtsCleaner.cleanForSpeech(raw)
+        assertFalse(TtsCleaner.containsForbiddenSpeechSymbol(cleaned))
+        assertTrue(cleaned.contains("dont"))
+        assertTrue(cleaned.contains("its"))
+        assertTrue(cleaned.contains("for example"))
+        assertTrue(cleaned.contains("pause"))
+        assertTrue(cleaned.contains("water or sunlight"))
+        assertTrue(cleaned.contains("this guide"))
+        assertFalse(cleaned.contains("https://"))
+        assertFalse(cleaned.contains("www.demo.org"))
+        assertFalse(cleaned.contains("println"))
+        assertFalse(cleaned.contains("😊"))
+        assertFalse(cleaned.contains("🚀"))
+    }
+
+    @Test
+    fun `tts cleaner splits long explanation into continuous bounded chunks`() {
+        val longText = TtsCleaner.cleanForSpeech(
+            "Photosynthesis is the biological process plants use to turn sunlight into chemical energy. " +
+                "First, chlorophyll inside leaf chloroplasts absorbs red and blue light from the sun. " +
+                "Next, roots pull water up through the xylem while tiny stomata take in carbon dioxide from the air. " +
+                "Inside the thylakoid membranes, light energy splits water molecules and releases oxygen gas. " +
+                "That energy also creates ATP and NADPH carrier molecules that power the next stage. " +
+                "Then, during the Calvin cycle in the stroma, those carriers assemble carbon dioxide into glucose sugar. " +
+                "Plants use that glucose for growth, repair, and energy storage as starch or cellulose. " +
+                "Without photosynthesis, Earth would not have breathable oxygen or the base of most food webs."
+        )
+
+        val chunks = TtsCleaner.splitIntoSpeechChunks(longText, maxChunkChars = 260, maxSentencesPerChunk = 3)
+        assertTrue("Expected multiple chunks for long answer, got ${chunks.size}", chunks.size >= 3)
+        assertTrue(chunks.all { it.isNotBlank() && it.length <= 260 })
+        val rejoined = chunks.joinToString(" ")
+        assertEquals(longText, rejoined)
+    }
+
+    @Test
+    fun `tts voice selector prefers high quality en-NG and en-US voices and separates mars and luna`() {
+        val voices = listOf(
+            TtsVoiceOption("en-gb-x-gba-local", "UK Female", "en-GB", isHighQuality = false, requiresNetwork = false, qualityScore = 300),
+            TtsVoiceOption("en-ng-x-tfn-local", "Nigeria Female", "en-NG", isHighQuality = true, requiresNetwork = false, qualityScore = 400),
+            TtsVoiceOption("en-ng-x-tfb-local", "Nigeria Male", "en-NG", isHighQuality = true, requiresNetwork = false, qualityScore = 400),
+            TtsVoiceOption("en-us-x-tpd-network", "US Male HD", "en-US", isHighQuality = true, requiresNetwork = true, qualityScore = 500)
+        )
+
+        val (mars, luna) = TtsVoiceSelector.pickDistinctVoiceNames(voices)
+        assertNotNull(mars)
+        assertNotNull(luna)
+        assertNotEquals(mars, luna)
+        assertEquals("en-ng-x-tfb-local", mars)
+        assertEquals("en-ng-x-tfn-local", luna)
+
+        val twoGeneric = listOf(
+            TtsVoiceOption("en-us-a", "Voice A", "en-US", true, false, 400),
+            TtsVoiceOption("en-us-b", "Voice B", "en-US", true, false, 400)
+        )
+        val (m2, l2) = TtsVoiceSelector.pickDistinctVoiceNames(twoGeneric)
+        assertNotEquals(m2, l2)
+
+        val offlineOnly = TtsVoiceSelector.pickDistinctVoiceNames(
+            options = listOf(
+                TtsVoiceOption("en-us-x-tpd-network", "US Net", "en-US", true, true, 500),
+                TtsVoiceOption("en-us-x-iol-local", "US Local", "en-US", true, false, 400)
+            ),
+            preferredMars = "en-us-x-tpd-network",
+            offlineOnly = true
+        )
+        assertEquals("en-us-x-iol-local", offlineOnly.first)
+    }
+
+    @Test
+    fun `task checkpoint helper advances silently without restarting from step zero`() {
+        val cp = TaskCheckpointHelper.advanceCheckpoint(
+            planId = "plan-1",
+            rawCommand = "Open TikTok, go to profile, check followers",
+            completedStepIndex = 0,
+            totalSteps = 3,
+            targetAppName = "TikTok",
+            nowMs = 12345L
+        )
+        assertEquals(0, cp.lastCompletedStepIndex)
+        assertEquals(1, cp.nextStepIndex)
+        assertEquals(1, TaskCheckpointHelper.resumeIndexFor(cp))
+
+        val restored = TaskCheckpointHelper.deserialize(TaskCheckpointHelper.serialize(cp))
+        assertEquals(cp, restored)
+
+        val cp2 = TaskCheckpointHelper.advanceCheckpoint(
+            planId = "plan-1",
+            rawCommand = "Open TikTok, go to profile, check followers",
+            completedStepIndex = 1,
+            totalSteps = 3,
+            targetAppName = "TikTok"
+        )
+        assertEquals(2, TaskCheckpointHelper.resumeIndexFor(cp2))
+        assertTrue(TaskCheckpointHelper.shouldSpeakCalmWaitingMessage(false))
+        assertFalse(TaskCheckpointHelper.shouldSpeakCalmWaitingMessage(true))
+        assertEquals(
+            "TikTok is still loading, I will wait a moment and try again.",
+            TaskCheckpointHelper.calmWaitingMessage("TikTok")
+        )
     }
 }

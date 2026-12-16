@@ -69,6 +69,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -348,17 +349,21 @@ fun MarsJarvisApp(
         }
     }
 
+    val latestIsLoading by rememberUpdatedState(uiState.isLoading)
+    val latestOrbEnabled by rememberUpdatedState(uiState.memory.settings.floatingOrbEnabled)
+    val latestOrbActive by rememberUpdatedState(uiState.floatingOrbActive)
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     isActivityResumed = true
                     viewModel.refreshDeviceSystemStatus()
-                    if (!uiState.isLoading) {
+                    if (!latestIsLoading) {
                         viewModel.syncWakeServiceWithCurrentSettings()
-                    }
-                    if (Settings.canDrawOverlays(context) && uiState.memory.settings.floatingOrbEnabled && !uiState.floatingOrbActive) {
-                        startFloatingOrbIfPermitted()
+                        if (Settings.canDrawOverlays(context) && latestOrbEnabled && !latestOrbActive) {
+                            startFloatingOrbIfPermitted()
+                        }
                     }
                 }
                 Lifecycle.Event.ON_PAUSE -> {
@@ -1003,7 +1008,8 @@ private fun JarvisSectionContent(
                 onUpdateOrbBorderColor = viewModel::updateOrbBorderColor,
                 onUpdateOrbBorderThickness = viewModel::updateOrbBorderThickness,
                 onUpdateFloatingOrbBackground = viewModel::updateFloatingOrbBackground,
-                onResetOrbDefaults = viewModel::resetOrbDefaults
+                onResetOrbDefaults = viewModel::resetOrbDefaults,
+                onTestVoice = viewModel::testVoice
             )
         }
     }
