@@ -113,6 +113,115 @@ class JarvisAccessibilityService : AccessibilityService() {
         return false
     }
 
+    data class VisibleTextBlock(
+        val text: String,
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int
+    )
+
+    /**
+     * Finds the on-screen bounding box of the first visible node matching [targetText]
+     * without clicking it (used to glide the visual mouse pointer before tapping).
+     */
+    fun findNodeBoundsByTarget(targetText: String): android.graphics.Rect? {
+        val root = rootInActiveWindow ?: return null
+        val candidates = buildSearchCandidates(targetText).filter { it.isNotBlank() }
+        if (candidates.isEmpty()) return null
+
+        for (candidate in candidates) {
+            val byText = root.findAccessibilityNodeInfosByText(candidate)
+            for (node in byText) {
+                val rect = android.graphics.Rect()
+                node.getBoundsInScreen(rect)
+                if (!rect.isEmpty && rect.width() > 2 && rect.height() > 2) return rect
+            }
+        }
+        for (candidate in candidates) {
+            val hit = findNodeMatching(root) { node ->
+                val text = node.text?.toString().orEmpty()
+                val desc = node.contentDescription?.toString().orEmpty()
+                val resId = node.viewIdResourceName.orEmpty().substringAfterLast('/')
+                text.contains(candidate, ignoreCase = true) ||
+                    desc.contains(candidate, ignoreCase = true) ||
+                    resId.contains(candidate, ignoreCase = true)
+            }
+            if (hit != null) {
+                val rect = android.graphics.Rect()
+                hit.getBoundsInScreen(rect)
+                if (!rect.isEmpty && rect.width() > 2 && rect.height() > 2) return rect
+            }
+        }
+        return null
+    }
+
+    /**
+     * Collects readable main-viewport text blocks ordered top-to-bottom for Explain Mode
+     * light-blue drag highlighting, skipping tiny nav chrome and off-screen nodes.
+     */
+    fun collectVisibleTextBlocks(maxItems: Int = 14): List<VisibleTextBlock> {
+        val root = rootInActiveWindow ?: return emptyList()
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels.coerceAtLeast(480)
+        val screenH = dm.heightPixels.coerceAtLeast(800)
+        val minTopPx = (screenH * 0.14f).toInt()
+        val maxBottomPx = (screenH * 0.88f).toInt()
+        val minHeightPx = (18f * dm.density).toInt()
+        val minWidthPx = (screenW * 0.28f).toInt()
+
+        val raw = mutableListOf<VisibleTextBlock>()
+        val seenText = mutableSetOf<String>()
+
+        fun traverse(node: AccessibilityNodeInfo) {
+            val label = node.text?.toString()?.trim().orEmpty()
+                .ifBlank { node.contentDescription?.toString()?.trim().orEmpty() }
+            if (label.length >= 16 && !node.isEditable && node.isVisibleToUser) {
+                val normalized = label.replace(Regex("\\s+"), " ")
+                val key = normalized.lowercase().take(60)
+                val rect = android.graphics.Rect()
+                node.getBoundsInScreen(rect)
+                val inViewport = !rect.isEmpty &&
+                    rect.top >= minTopPx &&
+                    rect.bottom <= maxBottomPx &&
+                    rect.height() >= minHeightPx &&
+                    rect.width() >= minWidthPx
+                if (inViewport && seenText.add(key)) {
+                    raw.add(
+                        VisibleTextBlock(
+                            text = normalized.take(260),
+                            left = rect.left.coerceIn(0, screenW),
+                            top = rect.top.coerceIn(0, screenH),
+                            right = rect.right.coerceIn(0, screenW),
+                            bottom = rect.bottom.coerceIn(0, screenH)
+                        )
+                    )
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                traverse(child)
+            }
+        }
+
+        traverse(root)
+
+        val sorted = raw.sortedWith(compareBy<VisibleTextBlock> { it.top / 16 }.thenBy { it.left })
+        val deduped = mutableListOf<VisibleTextBlock>()
+        val overlapPad = (18f * dm.density).toInt()
+        for (block in sorted) {
+            val overlaps = deduped.any { existing ->
+                kotlin.math.abs(existing.top - block.top) < overlapPad &&
+                    kotlin.math.abs(existing.bottom - block.bottom) < overlapPad
+            }
+            if (!overlaps) {
+                deduped.add(block)
+                if (deduped.size >= maxItems) break
+            }
+        }
+        return deduped
+    }
+
     data class ScreenOptionNode(
         val label: String,
         val centerX: Int,

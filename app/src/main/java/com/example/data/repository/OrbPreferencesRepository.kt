@@ -55,7 +55,8 @@ data class OrbVisualConfig(
     val showBorder: Boolean = true,
     val borderColor: OrbBorderColorOption = OrbBorderColorOption.GREEN,
     val borderThicknessDp: Float = 3f,
-    val floatingBackground: FloatingOrbBackground = FloatingOrbBackground.TRANSPARENT
+    val floatingBackground: FloatingOrbBackground = FloatingOrbBackground.TRANSPARENT,
+    val showOrbOnLockScreen: Boolean = true
 ) {
     val hasVisibleBorder: Boolean
         get() = showBorder && borderColor != OrbBorderColorOption.NONE && borderThicknessDp > 0.1f
@@ -103,7 +104,8 @@ class OrbPreferencesRepository(private val context: Context) {
                 OrbVisualConfig.MIN_BORDER_THICKNESS_DP,
                 OrbVisualConfig.MAX_BORDER_THICKNESS_DP
             ),
-            floatingBackground = bg
+            floatingBackground = bg,
+            showOrbOnLockScreen = prefs[KEY_SHOW_ORB_ON_LOCK_SCREEN] ?: true
         )
     }
 
@@ -147,6 +149,12 @@ class OrbPreferencesRepository(private val context: Context) {
         }
     }
 
+    suspend fun setShowOrbOnLockScreen(enabled: Boolean) {
+        context.orbPrefsDataStore.edit { prefs ->
+            prefs[KEY_SHOW_ORB_ON_LOCK_SCREEN] = enabled
+        }
+    }
+
     suspend fun resetDefaults() {
         context.orbPrefsDataStore.edit { prefs ->
             prefs.clear()
@@ -159,5 +167,6 @@ class OrbPreferencesRepository(private val context: Context) {
         val KEY_BORDER_COLOR = stringPreferencesKey("orb_border_color")
         val KEY_BORDER_THICKNESS_DP = floatPreferencesKey("orb_border_thickness_dp")
         val KEY_FLOATING_BACKGROUND = stringPreferencesKey("floating_orb_background")
+        val KEY_SHOW_ORB_ON_LOCK_SCREEN = booleanPreferencesKey("show_orb_on_lock_screen")
     }
 }

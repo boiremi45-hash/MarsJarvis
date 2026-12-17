@@ -35,6 +35,25 @@ data class NotificationReplyHandle(
     val remoteInputs: Array<RemoteInput>?
 )
 
+sealed interface VisualGuideCommand {
+    data class MoveAndTap(
+        val x: Float,
+        val y: Float,
+        val showPointer: Boolean = true
+    ) : VisualGuideCommand
+
+    data class DragHighlight(
+        val startX: Float,
+        val startY: Float,
+        val endX: Float,
+        val endY: Float,
+        val showPointer: Boolean = true,
+        val showHighlight: Boolean = true
+    ) : VisualGuideCommand
+
+    data object HideAll : VisualGuideCommand
+}
+
 object JarvisSystemBridge {
 
     private var accessibilityServiceRef: WeakReference<JarvisAccessibilityService>? = null
@@ -97,6 +116,12 @@ object JarvisSystemBridge {
     private val _manualListeningActive = MutableStateFlow(false)
     val manualListeningActive: StateFlow<Boolean> = _manualListeningActive.asStateFlow()
 
+    private val _visualGuideEvents = MutableSharedFlow<VisualGuideCommand>(extraBufferCapacity = 32)
+    val visualGuideEvents: SharedFlow<VisualGuideCommand> = _visualGuideEvents.asSharedFlow()
+
+    private val _unlockResultEvents = MutableSharedFlow<Boolean>(extraBufferCapacity = 8)
+    val unlockResultEvents: SharedFlow<Boolean> = _unlockResultEvents.asSharedFlow()
+
     fun setWakeServiceState(
         running: Boolean,
         conversationActive: Boolean,
@@ -117,6 +142,14 @@ object JarvisSystemBridge {
 
     fun setManualListeningActive(active: Boolean) {
         _manualListeningActive.value = active
+    }
+
+    fun emitVisualGuide(command: VisualGuideCommand) {
+        _visualGuideEvents.tryEmit(command)
+    }
+
+    fun notifyUnlockResult(unlocked: Boolean) {
+        _unlockResultEvents.tryEmit(unlocked)
     }
 
     fun requestMediaProjectionFromOverlay() {

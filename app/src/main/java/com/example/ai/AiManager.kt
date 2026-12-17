@@ -8,24 +8,38 @@ import com.example.data.model.ConversationEntry
 import com.example.data.repository.AiProviderPreference
 import com.example.data.repository.ApiKeyRepository
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "AiManager"
+private const val FIRST_ATTEMPT_TIMEOUT_MS = 4_000L
+private const val RETRY_STREAM_FIRST_TOKEN_TIMEOUT_MS = 12_000L
+private const val RETRY_NON_STREAM_TIMEOUT_MS = 16_000L
+
+private class FirstTokenTimeoutException : Exception("AI did not respond within 4 seconds.")
 
 data class AssistantBrainResponse(
     val spokenReply: String,
     val steps: List<UniversalPlanStep> = emptyList(),
-    val providerUsed: String = "Gemini"
+    val providerUsed: String = "Gemini",
+    val fromCache: Boolean = false
 )
 
 class AiManager private constructor(context: Context) {
 
     private val appContext = context.applicationContext
     val apiKeyRepository = ApiKeyRepository(appContext)
+    val responseCache = AiResponseCache()
 
     private val _activeProviderStatus = MutableStateFlow("Using Gemini")
     val activeProviderStatus: StateFlow<String> = _activeProviderStatus.asStateFlow()
@@ -161,6 +175,177 @@ class AiManager private constructor(context: Context) {
         throw IllegalStateException("No Gemini API key configured. Add your Gemini or OpenRouter key in System Settings.")
     }
 
+    private suspend fun executeNonStreamWithSilentRetry(
+        block: suspend () -> String
+    ): String {
+        return try {
+            withTimeout(FIRST_ATTEMPT_TIMEOUT_MS) { block() }
+        } catch (firstErr: Exception) {
+            if (firstErr is CancellationException && firstErr !is TimeoutCancellationException) {
+                throw firstErr
+            }
+            Log.w(TAG, "AI attempt 1 slow/failed (${firstErr.message}); retrying once silently.")
+            withTimeout(RETRY_NON_STREAM_TIMEOUT_MS) { block() }
+        }
+    }
+
+    private suspend fun executeStreamingWithFirstTokenTimeout(
+        firstTokenTimeoutMs: Long,
+        onToken: (String) -> Unit,
+        block: suspend (emit: (String) -> Unit) -> String
+    ): String = coroutineScope {
+        val receivedAny = AtomicBoolean(false)
+        val timedOut = AtomicBoolean(false)
+        val worker = async {
+            block { delta ->
+                if (delta.isNotEmpty()) {
+                    receivedAny.set(true)
+                    onToken(delta)
+                }
+            }
+        }
+        val watchdog = launch {
+            delay(firstTokenTimeoutMs)
+            if (!receivedAny.get() && worker.isActive) {
+                timedOut.set(true)
+                worker.cancel(CancellationException("First-token timeout"))
+            }
+        }
+        try {
+            worker.await()
+        } catch (e: CancellationException) {
+            if (timedOut.get()) throw FirstTokenTimeoutException()
+            throw e
+        } finally {
+            watchdog.cancel()
+        }
+    }
+
+    private suspend fun streamWithSingleRetry(
+        onToken: (String) -> Unit,
+        onResetStream: () -> Unit,
+        onRetrying: () -> Unit,
+        block: suspend (emit: (String) -> Unit) -> String
+    ): String {
+        val emitted = AtomicBoolean(false)
+        val partialBuffer = StringBuilder()
+        val wrappedEmit: (String) -> Unit = { delta ->
+            if (delta.isNotEmpty()) {
+                emitted.set(true)
+                synchronized(partialBuffer) { partialBuffer.append(delta) }
+                onToken(delta)
+            }
+        }
+        return try {
+            executeStreamingWithFirstTokenTimeout(
+                firstTokenTimeoutMs = FIRST_ATTEMPT_TIMEOUT_MS,
+                onToken = wrappedEmit,
+                block = block
+            )
+        } catch (firstErr: Exception) {
+            if (firstErr is CancellationException && firstErr !is TimeoutCancellationException) {
+                throw firstErr
+            }
+            if (emitted.get()) {
+                val salvaged = synchronized(partialBuffer) { partialBuffer.toString().trim() }
+                if (salvaged.length >= 16) return salvaged
+                throw firstErr
+            }
+            Log.w(TAG, "Stream attempt 1 exceeded 4s or failed (${firstErr.message}); retrying once silently.")
+            onResetStream()
+            onRetrying()
+            executeStreamingWithFirstTokenTimeout(
+                firstTokenTimeoutMs = RETRY_STREAM_FIRST_TOKEN_TIMEOUT_MS,
+                onToken = wrappedEmit,
+                block = block
+            )
+        }
+    }
+
+    private suspend fun streamWithProviderRouting(
+        systemPrompt: String?,
+        userMessage: String,
+        imageBitmap: Bitmap? = null,
+        maxTokens: Int = 2048,
+        onToken: (String) -> Unit,
+        onResetStream: () -> Unit,
+        onRetrying: () -> Unit,
+        firebaseBuiltInFallback: (suspend () -> String)? = null
+    ): String {
+        val creds = apiKeyRepository.getCredentialsSnapshot()
+        suspend fun runGeminiStream(): String {
+            val gKey = creds.effectiveGeminiKey
+            if (!gKey.isNullOrBlank()) {
+                val out = streamWithSingleRetry(
+                    onToken = onToken,
+                    onResetStream = onResetStream,
+                    onRetrying = onRetrying
+                ) { emit ->
+                    DirectGeminiClient.streamGenerateContentWithKey(
+                        apiKey = gKey,
+                        systemInstruction = systemPrompt,
+                        userText = userMessage,
+                        imageBitmap = imageBitmap,
+                        maxOutputTokens = maxTokens,
+                        onToken = emit
+                    )
+                }
+                _activeProviderStatus.value = "Using Gemini"
+                return out
+            }
+            if (firebaseBuiltInFallback != null) {
+                val out = executeNonStreamWithSilentRetry { firebaseBuiltInFallback() }
+                _activeProviderStatus.value = "Using Gemini"
+                if (out.isNotEmpty()) onToken(out)
+                return out
+            }
+            throw IllegalStateException("No Gemini API key configured. Add your Gemini or OpenRouter key in System Settings.")
+        }
+
+        suspend fun runOpenRouterStream(statusLabel: String): String {
+            val orKey = creds.userOpenRouterKey
+                ?: throw IllegalStateException("OpenRouter API key is not set. Add your OpenRouter key in System Settings.")
+            val out = streamWithSingleRetry(
+                onToken = onToken,
+                onResetStream = onResetStream,
+                onRetrying = onRetrying
+            ) { emit ->
+                OpenRouterClient.streamCompletion(
+                    apiKey = orKey,
+                    model = creds.openRouterModel,
+                    systemPrompt = systemPrompt,
+                    userMessage = userMessage,
+                    imageBitmap = imageBitmap,
+                    maxTokens = maxTokens,
+                    onToken = emit
+                )
+            }
+            _activeProviderStatus.value = statusLabel
+            return out
+        }
+
+        return when (creds.preferredProvider) {
+            AiProviderPreference.GEMINI -> runGeminiStream()
+            AiProviderPreference.OPENROUTER -> runOpenRouterStream("Using OpenRouter")
+            AiProviderPreference.AUTO -> {
+                try {
+                    runGeminiStream()
+                } catch (geminiErr: Exception) {
+                    if (geminiErr is CancellationException) throw geminiErr
+                    if (creds.userOpenRouterKey.isNullOrBlank()) {
+                        throw IllegalStateException(
+                            geminiErr.localizedMessage ?: geminiErr.message ?: "Gemini request failed."
+                        )
+                    }
+                    Log.w(TAG, "Gemini stream failed (${geminiErr.message}); falling back to OpenRouter")
+                    onResetStream()
+                    onRetrying()
+                    runOpenRouterStream("Using OpenRouter (Fallback)")
+                }
+            }
+        }
+    }
+
     suspend fun askGeneralAssistant(
         userMessage: String,
         installedApps: List<String>,
@@ -177,6 +362,67 @@ class AiManager private constructor(context: Context) {
         ownerMode: Boolean = true,
         firebaseBuiltInFallback: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null
     ): AssistantBrainResponse {
+        return askGeneralAssistantStreaming(
+            userMessage = userMessage,
+            installedApps = installedApps,
+            recentContext = recentContext,
+            recentConversations = recentConversations,
+            conversationMemorySnapshot = conversationMemorySnapshot,
+            activePackage = activePackage,
+            screenTextLines = screenTextLines,
+            screenBitmap = screenBitmap,
+            operatorName = operatorName,
+            notesSummary = notesSummary,
+            tasksSummary = tasksSummary,
+            contactsSummary = contactsSummary,
+            ownerMode = ownerMode,
+            isScreenQuestion = false,
+            hasPronounReference = false,
+            onStreamDelta = {},
+            onResetStream = {},
+            onRetrying = {},
+            firebaseBuiltInFallback = firebaseBuiltInFallback
+        )
+    }
+
+    suspend fun askGeneralAssistantStreaming(
+        userMessage: String,
+        installedApps: List<String>,
+        recentContext: List<ContextStepMemory>,
+        recentConversations: List<ConversationEntry> = emptyList(),
+        conversationMemorySnapshot: ConversationMemorySnapshot? = null,
+        activePackage: String,
+        screenTextLines: List<String>,
+        screenBitmap: Bitmap? = null,
+        operatorName: String = "Tony",
+        notesSummary: String = "",
+        tasksSummary: String = "",
+        contactsSummary: String = "",
+        ownerMode: Boolean = true,
+        isScreenQuestion: Boolean = false,
+        hasPronounReference: Boolean = false,
+        onStreamDelta: (String) -> Unit,
+        onResetStream: () -> Unit = {},
+        onRetrying: () -> Unit = {},
+        firebaseBuiltInFallback: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null
+    ): AssistantBrainResponse {
+        val bypassCache = AiResponseCacheHelper.shouldBypassCache(
+            rawPrompt = userMessage,
+            isScreenQuestion = isScreenQuestion || screenBitmap != null,
+            hasPronounReference = hasPronounReference
+        )
+        if (!bypassCache) {
+            val cached = responseCache.get(userMessage)
+            if (cached != null) {
+                return AssistantBrainResponse(
+                    spokenReply = cached.answer,
+                    steps = emptyList(),
+                    providerUsed = "${cached.providerUsed} (Cached)",
+                    fromCache = true
+                )
+            }
+        }
+
         val ownerDirective = if (ownerMode) {
             """
             OWNER MODE IS ON FOR $operatorName:
@@ -224,7 +470,7 @@ class AiManager private constructor(context: Context) {
               3: PLAY target="second video" (KEEP the exact ordinal word like "first video", "second video", "third video" in target so the executor waits for loading and picks that position).
             - Never skip waiting or merge search + play into one step; keep OPEN -> SEARCH -> PLAY separate sequential steps.
             $ownerDirective
-            If the user is asking a general question, asking about what is on their screen, chatting, or asking for an explanation, just answer normally in plain text (or JSON with "actions": []).
+            If the user is asking a general question, asking about what is on their screen, chatting, or asking for an explanation, answer immediately in plain natural text — do NOT wrap plain questions in JSON.
         """.trimIndent()
 
         val contextBlock = if (recentContext.isEmpty()) {
@@ -243,7 +489,7 @@ class AiManager private constructor(context: Context) {
             val fallbackTurns = if (recentConversations.isEmpty()) {
                 "None"
             } else {
-                recentConversations.take(20).reversed().joinToString("\n") { entry ->
+                recentConversations.take(30).reversed().joinToString("\n") { entry ->
                     "User: ${entry.command}\nMars: ${entry.response}"
                 }
             }
@@ -267,7 +513,7 @@ class AiManager private constructor(context: Context) {
             Context:
             - Active Remembered Entities (Songs, Videos, People, Apps, Topics - Newest First):
             $entitiesFormatted
-            - Recent Conversation History (Last 20 Turns):
+            - Recent Conversation History (Last 30 Turns):
             $turnsFormatted
             - Active App Package: ${activePackage.ifBlank { "Mars Jarvis" }}
             - Screen Context (Visible Accessibility Text): $screenContextBlock
@@ -278,17 +524,65 @@ class AiManager private constructor(context: Context) {
             $contextBlock
         """.trimIndent()
 
-        val rawResponse = generateWithProviderRouting(
+        val rawResponse = streamWithProviderRouting(
             systemPrompt = systemPrompt,
             userMessage = enrichedUserMessage,
             imageBitmap = screenBitmap,
             maxTokens = 2048,
+            onToken = onStreamDelta,
+            onResetStream = onResetStream,
+            onRetrying = onRetrying,
             firebaseBuiltInFallback = firebaseBuiltInFallback?.let { fb ->
                 { fb(systemPrompt, enrichedUserMessage) }
             }
         )
 
-        return parseAssistantResponse(rawResponse, _activeProviderStatus.value)
+        val parsed = parseAssistantResponse(rawResponse, _activeProviderStatus.value)
+        if (!bypassCache && parsed.steps.isEmpty() && parsed.spokenReply.isNotBlank()) {
+            responseCache.put(userMessage, parsed.spokenReply, parsed.providerUsed)
+        }
+        return parsed
+    }
+
+    suspend fun askExplainScreenContent(
+        screenTextLines: List<String>,
+        screenBitmap: Bitmap? = null,
+        topicHint: String? = null,
+        operatorName: String = "Tony",
+        firebaseBuiltInFallback: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null
+    ): String {
+        val systemPrompt = """
+            You are Mars Jarvis explaining search results or an on-screen page aloud to $operatorName.
+            Speak in clear, natural English by default. Do not use Pidgin or slang unless the user used Pidgin first.
+            Return plain natural spoken text only — no JSON, no markdown bullets, no asterisks, no headings, and no emojis.
+            Organize your explanation into 4 to 6 short, clear, easy-to-follow sentences that walk through the key facts from top to bottom.
+        """.trimIndent()
+
+        val visibleBlock = if (screenTextLines.isEmpty()) {
+            "No visible text captured from the browser."
+        } else {
+            screenTextLines.take(35).joinToString("\n")
+        }
+        val topicLine = if (!topicHint.isNullOrBlank()) "Topic searched: $topicHint\n\n" else ""
+        val userPrompt = """
+            ${topicLine}Visible text on screen:
+            $visibleBlock
+
+            Explain this clearly and thoroughly for $operatorName.
+        """.trimIndent()
+
+        val raw = executeNonStreamWithSilentRetry {
+            generateWithProviderRouting(
+                systemPrompt = systemPrompt,
+                userMessage = userPrompt,
+                imageBitmap = screenBitmap,
+                maxTokens = 1200,
+                firebaseBuiltInFallback = firebaseBuiltInFallback?.let { fb ->
+                    { fb(systemPrompt, userPrompt) }
+                }
+            )
+        }
+        return raw.replace(Regex("```[\\s\\S]*?```"), "").trim()
     }
 
     fun parseAssistantResponse(rawText: String, providerUsed: String): AssistantBrainResponse {

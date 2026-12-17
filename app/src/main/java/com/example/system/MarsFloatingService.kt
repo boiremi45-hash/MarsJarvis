@@ -1,5 +1,6 @@
 package com.example.system
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -71,11 +72,15 @@ class MarsFloatingService : Service() {
     // Window 3: Full-screen Green Laser Storage Scan Animation
     private var scanOverlayView: MarsFloatingScanOverlayView? = null
 
+    // Window 4: Full-screen Non-Touchable Mouse Pointer & Explain Mode Drag Highlight
+    private var visualGuideView: MarsVisualGuideOverlayView? = null
+
     private var isMinimized = false
     private var isOrbMenuOpen = false
     private var userRequestedStop = false
     private var receiverRegistered = false
     private var isObservingState = false
+    private var lastAppliedLockScreenFlag: Boolean? = null
     private var expandedSizePx = 0
     private var dotSizePx = 0
     private var touchSlop = 12
@@ -84,8 +89,13 @@ class MarsFloatingService : Service() {
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val action = intent?.action ?: return
-            if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_USER_PRESENT) {
-                ensureOrbAttachedAndVisible()
+            when (action) {
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                    ensureOrbAttachedAndVisible()
+                }
+                Intent.ACTION_SCREEN_OFF -> {
+                    syncOrbLockScreenVisibility()
+                }
             }
         }
     }
@@ -190,6 +200,7 @@ class MarsFloatingService : Service() {
         if (receiverRegistered) return
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_USER_PRESENT)
         }
         runCatching {
@@ -203,6 +214,46 @@ class MarsFloatingService : Service() {
         }
     }
 
+    private fun isKeyguardCurrentlyLocked(): Boolean {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        return km?.isKeyguardLocked == true
+    }
+
+    private fun syncOrbLockScreenVisibility() {
+        val root = rootOrbLayout ?: return
+        val allowOnLockScreen = controller.uiState.value.orbConfig.showOrbOnLockScreen
+        val locked = isKeyguardCurrentlyLocked()
+        val desiredVisibility = if (locked && !allowOnLockScreen) View.GONE else View.VISIBLE
+        if (root.visibility != desiredVisibility) {
+            root.visibility = desiredVisibility
+        }
+        if (locked && !allowOnLockScreen) {
+            cardContainer?.visibility = View.GONE
+        }
+    }
+
+    private fun applyLockScreenWindowFlags(showOnLockScreen: Boolean) {
+        if (lastAppliedLockScreenFlag == showOnLockScreen) return
+        lastAppliedLockScreenFlag = showOnLockScreen
+        @Suppress("DEPRECATION")
+        val lockFlags = WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+
+        orbParams?.let { params ->
+            params.flags = if (showOnLockScreen) params.flags or lockFlags else params.flags and lockFlags.inv()
+            rootOrbLayout?.let { root ->
+                if (root.isAttachedToWindow) runCatching { windowManager.updateViewLayout(root, params) }
+            }
+        }
+        cardParams?.let { params ->
+            params.flags = if (showOnLockScreen) params.flags or lockFlags else params.flags and lockFlags.inv()
+            cardContainer?.let { cards ->
+                if (cards.isAttachedToWindow) runCatching { windowManager.updateViewLayout(cards, params) }
+            }
+        }
+        syncOrbLockScreenVisibility()
+    }
+
     private fun ensureOrbAttachedAndVisible() {
         if (readUserRequestedStop() || !Settings.canDrawOverlays(this)) return
         val root = rootOrbLayout
@@ -212,9 +263,7 @@ class MarsFloatingService : Service() {
             observeEngineState()
             return
         }
-        if (root.visibility != View.VISIBLE) {
-            root.visibility = View.VISIBLE
-        }
+        syncOrbLockScreenVisibility()
         clampOrbPositionToScreen()
         controller.setFloatingOrbState(active = true, minimized = isMinimized)
     }
@@ -275,12 +324,23 @@ class MarsFloatingService : Service() {
         val density = dm.density
         val type = overlayWindowType()
 
+        val showOnLockScreen = controller.uiState.value.orbConfig.showOrbOnLockScreen
+        @Suppress("DEPRECATION")
+        val initialLockFlags = if (showOnLockScreen) {
+            WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+        } else {
+            0
+        }
+        lastAppliedLockScreenFlag = showOnLockScreen
+
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                initialLockFlags,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -481,7 +541,7 @@ class MarsFloatingService : Service() {
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             type,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or initialLockFlags,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
@@ -501,6 +561,7 @@ class MarsFloatingService : Service() {
         runCatching {
             windowManager.addView(rootColumn, params)
             windowManager.addView(cardsLayout, cParams)
+            syncOrbLockScreenVisibility()
             controller.setFloatingOrbState(active = true, minimized = false)
         }.onFailure {
             stopSelf()
@@ -603,10 +664,59 @@ class MarsFloatingService : Service() {
         serviceScope.launch {
             controller.uiState.collect { state ->
                 applyUpdatedOrbSizeIfChanged(state.orbConfig.orbSizeDp.toFloat())
+                applyLockScreenWindowFlags(state.orbConfig.showOrbOnLockScreen)
                 pushOrbVisualState(state, minimized = isMinimized)
                 updateCaptionText(state.liveActionCaption)
                 syncStorageScanOverlay(state.isStorageScanning, state.storageScanProgress)
                 renderOverlayCards(state, forceRebuild = false)
+            }
+        }
+        serviceScope.launch {
+            JarvisSystemBridge.visualGuideEvents.collect { command ->
+                handleVisualGuideCommand(command)
+            }
+        }
+    }
+
+    private fun ensureVisualGuideView(): MarsVisualGuideOverlayView? {
+        visualGuideView?.let { if (it.isAttachedToWindow) return it }
+        if (!Settings.canDrawOverlays(this)) return null
+        val view = MarsVisualGuideOverlayView(this)
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+        return runCatching {
+            windowManager.addView(view, params)
+            visualGuideView = view
+            view
+        }.getOrNull()
+    }
+
+    private fun handleVisualGuideCommand(command: VisualGuideCommand) {
+        when (command) {
+            is VisualGuideCommand.MoveAndTap -> {
+                if (!command.showPointer) return
+                ensureVisualGuideView()?.moveAndTap(command.x, command.y, showPointer = true)
+            }
+            is VisualGuideCommand.DragHighlight -> {
+                if (!command.showPointer && !command.showHighlight) return
+                ensureVisualGuideView()?.dragHighlight(
+                    startX = command.startX,
+                    startY = command.startY,
+                    endX = command.endX,
+                    endY = command.endY,
+                    showPointer = command.showPointer,
+                    showHighlight = command.showHighlight
+                )
+            }
+            VisualGuideCommand.HideAll -> {
+                visualGuideView?.hideAll()
             }
         }
     }
@@ -1229,6 +1339,11 @@ class MarsFloatingService : Service() {
             runCatching { unregisterReceiver(screenStateReceiver) }
             receiverRegistered = false
         }
+        visualGuideView?.let { view ->
+            view.hideAll()
+            if (view.isAttachedToWindow) runCatching { windowManager.removeView(view) }
+        }
+        visualGuideView = null
         scanOverlayView?.let { view ->
             if (view.isAttachedToWindow) runCatching { windowManager.removeView(view) }
         }

@@ -295,6 +295,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun updateOrbBorderColor(option: OrbBorderColorOption) = controller.updateOrbBorderColor(option)
     fun updateOrbBorderThickness(thicknessDp: Float) = controller.updateOrbBorderThickness(thicknessDp)
     fun updateFloatingOrbBackground(bg: FloatingOrbBackground) = controller.updateFloatingOrbBackground(bg)
+    fun updateShowOrbOnLockScreen(enabled: Boolean) = controller.updateShowOrbOnLockScreen(enabled)
     fun resetOrbDefaults() = controller.resetOrbDefaults()
 
     // 9. Auto Chat & Memory Actions

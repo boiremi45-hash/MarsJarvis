@@ -3,7 +3,11 @@ package com.example.ai
 import android.graphics.Bitmap
 import android.util.Base64
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -36,6 +40,15 @@ object DirectGeminiClient {
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)
             .callTimeout(35, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val streamHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.MILLISECONDS)
             .build()
     }
 
@@ -198,6 +211,123 @@ object DirectGeminiClient {
         }
 
         throw lastError ?: IllegalStateException("Gemini API request failed.")
+    }
+
+    suspend fun streamGenerateContentWithKey(
+        apiKey: String,
+        systemInstruction: String? = null,
+        userText: String,
+        imageBitmap: Bitmap? = null,
+        imageBitmaps: List<Bitmap> = emptyList(),
+        maxOutputTokens: Int = 2048,
+        onToken: (String) -> Unit
+    ): String = withContext(Dispatchers.IO) {
+        val parts = JSONArray()
+        val allBitmaps = buildList {
+            if (imageBitmap != null) add(imageBitmap)
+            addAll(imageBitmaps)
+        }
+        allBitmaps.forEach { bmp ->
+            val encoded = encodeBitmapJpegBase64(bmp, maxDim = if (allBitmaps.size > 1) 768 else 1280)
+            parts.put(
+                JSONObject().put(
+                    "inline_data",
+                    JSONObject().apply {
+                        put("mime_type", "image/jpeg")
+                        put("data", encoded)
+                    }
+                )
+            )
+        }
+        parts.put(JSONObject().put("text", userText))
+
+        val payload = JSONObject().apply {
+            if (!systemInstruction.isNullOrBlank()) {
+                put(
+                    "system_instruction",
+                    JSONObject().put(
+                        "parts",
+                        JSONArray().put(JSONObject().put("text", systemInstruction))
+                    )
+                )
+            }
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put("parts", parts)
+                    }
+                )
+            )
+            put(
+                "generationConfig",
+                JSONObject().put("maxOutputTokens", maxOutputTokens)
+            )
+        }
+
+        val modelsToTry = listOf(PRIMARY_REST_MODEL, FALLBACK_REST_MODEL)
+        var lastError: Exception? = null
+        val payloadBytes = payload.toString()
+
+        for ((idx, modelName) in modelsToTry.withIndex()) {
+            val request = Request.Builder()
+                .url("$GEMINI_BASE_URL/$modelName:streamGenerateContent?alt=sse")
+                .header("x-goog-api-key", apiKey.trim())
+                .header("Accept", "text/event-stream")
+                .post(payloadBytes.toRequestBody(jsonMediaType))
+                .build()
+            val call = streamHttpClient.newCall(request)
+            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
+                if (it != null) runCatching { call.cancel() }
+            }
+            val accumulated = StringBuilder()
+            try {
+                call.execute().use { response ->
+                    if (!response.isSuccessful) {
+                        val rawBody = response.body?.string().orEmpty()
+                        val googleErr = extractGoogleError(rawBody, response.code, response.message)
+                        val transient = response.code == 429 || response.code == 503 || response.code == 504
+                        if (transient && idx < modelsToTry.lastIndex) {
+                            Log.w(TAG, "Stream model $modelName returned HTTP ${response.code}; falling back")
+                            return@use
+                        }
+                        throw IllegalStateException(googleErr)
+                    }
+                    val source = response.body?.charStream()?.buffered()
+                        ?: throw IllegalStateException("Empty Gemini stream body.")
+                    while (isActive) {
+                        val line = source.readLine() ?: break
+                        val trimmed = line.trim()
+                        if (!trimmed.startsWith("data:")) continue
+                        val data = trimmed.removePrefix("data:").trim()
+                        if (data.isEmpty() || data == "[DONE]") continue
+                        val delta = runCatching { extractTextFromResponse(data) }.getOrNull().orEmpty()
+                        if (delta.isNotEmpty()) {
+                            accumulated.append(delta)
+                            onToken(delta)
+                        }
+                    }
+                    if (!isActive) throw CancellationException("Gemini stream cancelled")
+                    val full = accumulated.toString()
+                    if (full.isNotBlank()) return@withContext full
+                    throw IllegalStateException("Gemini stream returned empty response.")
+                }
+            } catch (e: CancellationException) {
+                runCatching { call.cancel() }
+                throw e
+            } catch (e: Exception) {
+                if (!isActive) throw CancellationException("Gemini stream cancelled", e)
+                lastError = e
+                // If tokens were already emitted, return partial/rethrow without restarting silently mid-sentence
+                if (accumulated.isNotEmpty()) throw e
+                if (idx == modelsToTry.lastIndex) throw e
+                Log.w(TAG, "Stream model $modelName failed; trying fallback", e)
+            } finally {
+                cancelHandle?.dispose()
+            }
+        }
+        throw lastError ?: IllegalStateException("Gemini streaming request failed.")
     }
 
     private fun encodeBitmapJpegBase64(bitmap: Bitmap, maxDim: Int = 1280): String {

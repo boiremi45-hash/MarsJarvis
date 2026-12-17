@@ -54,7 +54,7 @@ data class ResolvedMemoryQuery(
 object ConversationMemoryHelper {
 
     const val MAX_TURNS = 30
-    const val AI_CONTEXT_TURNS = 20
+    const val AI_CONTEXT_TURNS = 30
     const val MAX_ENTITIES = 10
 
     private val moshi: Moshi = Moshi.Builder()

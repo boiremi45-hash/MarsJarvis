@@ -81,7 +81,10 @@ data class JarvisSettings(
     val floatingOrbEnabled: Boolean = true,
     val hasPromptedOverlayPermission: Boolean = false,
     val autoMessageAlert: Boolean = true,
-    val autoStorageScan: Boolean = false
+    val autoStorageScan: Boolean = false,
+    val showMousePointer: Boolean = true,
+    val showExplainHighlight: Boolean = true,
+    val explainAutoScroll: Boolean = true
 )
 
 @JsonClass(generateAdapter = true)

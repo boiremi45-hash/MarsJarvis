@@ -26,6 +26,25 @@ class UniversalStepExecutor(
     private val deviceExecutor: DeviceControlExecutor,
     private val visionLocator: VisionLocator
 ) {
+    @Volatile
+    var showMousePointerProvider: () -> Boolean = { true }
+
+    private suspend fun animatePointerIfEnabled(x: Float, y: Float) {
+        if (!showMousePointerProvider()) return
+        JarvisSystemBridge.emitVisualGuide(
+            VisualGuideCommand.MoveAndTap(x = x, y = y, showPointer = true)
+        )
+        delay(340L)
+    }
+
+    private suspend fun animatePointerToNodeIfEnabled(
+        accService: JarvisAccessibilityService,
+        target: String
+    ) {
+        if (!showMousePointerProvider() || target.isBlank()) return
+        val bounds = accService.findNodeBoundsByTarget(target) ?: return
+        animatePointerIfEnabled(bounds.exactCenterX(), bounds.exactCenterY())
+    }
 
     suspend fun executeStep(
         step: UniversalPlanStep,
@@ -275,11 +294,15 @@ class UniversalStepExecutor(
                     waitForTargetOrContentReady(hint, accService)
                     var typedOk = false
                     for (attempt in 0..TaskCheckpointHelper.MAX_STEP_RETRIES) {
-                        if (hint.isNotBlank() && !accService.clickNodeByTarget(hint) && (attempt == 0 || attempt == 3)) {
-                            val visionHit = visionLocator.findElementOnScreen(hint, "TYPE", traceSummary)
-                            if (visionHit.found) {
-                                accService.tapAtCoordinates(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
-                                delay(350L)
+                        if (hint.isNotBlank()) {
+                            animatePointerToNodeIfEnabled(accService, hint)
+                            if (!accService.clickNodeByTarget(hint) && (attempt == 0 || attempt == 3)) {
+                                val visionHit = visionLocator.findElementOnScreen(hint, "TYPE", traceSummary)
+                                if (visionHit.found) {
+                                    animatePointerIfEnabled(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
+                                    accService.tapAtCoordinates(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
+                                    delay(350L)
+                                }
                             }
                         }
                         if (accService.typeIntoField(textToType, hint.takeIf { it.isNotBlank() })) {
@@ -596,6 +619,7 @@ class UniversalStepExecutor(
         traceSummary: String,
         allowVision: Boolean
     ): Boolean {
+        animatePointerToNodeIfEnabled(accService, "Search")
         if (accService.typeIntoField(query, "search")) return true
 
         val focusedByNode = accService.clickNodeByTarget("Search") ||
@@ -607,6 +631,7 @@ class UniversalStepExecutor(
                 traceSummary
             )
             if (visionHit.found) {
+                animatePointerIfEnabled(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
                 accService.tapAtCoordinates(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
             }
         }
@@ -691,6 +716,7 @@ class UniversalStepExecutor(
 
             val pickedNode = orderedItems.getOrNull(ordinal - 1)
             if (pickedNode != null) {
+                animatePointerIfEnabled(pickedNode.centerX.toFloat(), pickedNode.centerY.toFloat())
                 val tapped = accService.tapAtCoordinates(
                     pickedNode.centerX.toFloat(),
                     pickedNode.centerY.toFloat()
@@ -715,6 +741,7 @@ class UniversalStepExecutor(
                     executionTrace = traceSummary
                 )
                 if (visionHit.found) {
+                    animatePointerIfEnabled(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
                     val tapped = accService.tapAtCoordinates(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
                     if (tapped) {
                         delay(750L)
@@ -774,6 +801,7 @@ class UniversalStepExecutor(
             val hit = if (attempt == 0 || attempt == 3) {
                 tryNodeThenVisionTap(targetDescription, actionVerb, accService, traceSummary)
             } else {
+                animatePointerToNodeIfEnabled(accService, targetDescription)
                 if (accService.clickNodeByTarget(targetDescription)) {
                     delay(500L)
                     HybridStepExecutionResult(
@@ -804,6 +832,7 @@ class UniversalStepExecutor(
         accService: JarvisAccessibilityService,
         traceSummary: String
     ): HybridStepExecutionResult? {
+        animatePointerToNodeIfEnabled(accService, targetDescription)
         if (accService.clickNodeByTarget(targetDescription)) {
             delay(500L)
             return HybridStepExecutionResult(
@@ -815,6 +844,7 @@ class UniversalStepExecutor(
 
         val visionHit = visionLocator.findElementOnScreen(targetDescription, actionVerb, traceSummary)
         if (visionHit.found) {
+            animatePointerIfEnabled(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
             val tapped = accService.tapAtCoordinates(
                 visionHit.xPx.toFloat(),
                 visionHit.yPx.toFloat()

@@ -125,6 +125,7 @@ fun SettingsScreen(
     onUpdateOrbBorderColor: (OrbBorderColorOption) -> Unit = {},
     onUpdateOrbBorderThickness: (Float) -> Unit = {},
     onUpdateFloatingOrbBackground: (FloatingOrbBackground) -> Unit = {},
+    onUpdateShowOrbOnLockScreen: (Boolean) -> Unit = {},
     onResetOrbDefaults: () -> Unit = {},
     onTestVoice: (AssistantVoicePersona) -> Unit = {},
     modifier: Modifier = Modifier
@@ -761,6 +762,111 @@ fun SettingsScreen(
                             modifier = Modifier.testTag("orb_floating_bg_${bg.name.lowercase()}")
                         )
                     }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Show Orb on Lock Screen", color = TextPrimary)
+                        Text(
+                            text = if (orbConfig.showOrbOnLockScreen) {
+                                "ON — Ask voice questions while locked. Actions still ask for your system unlock."
+                            } else {
+                                "OFF — Floating orb hides automatically on the lock screen."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = orbConfig.showOrbOnLockScreen,
+                        onCheckedChange = { onUpdateShowOrbOnLockScreen(it) },
+                        modifier = Modifier.testTag("orb_show_lockscreen_switch")
+                    )
+                }
+            }
+        }
+
+        // Visual Guide (Mouse Pointer & Explain Mode Highlight)
+        item {
+            HudGlassCard(borderColor = HudBorderCyan) {
+                Text(
+                    text = "VISUAL GUIDE",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = GoldPrimary
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Show Mouse Pointer", color = TextPrimary)
+                        Text(
+                            text = "Glide a smooth pointer to each button before Mars taps it. Hidden for voice-only answers.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = settings.showMousePointer,
+                        onCheckedChange = { enabled ->
+                            onUpdateSettings { it.copy(showMousePointer = enabled) }
+                        },
+                        modifier = Modifier.testTag("visual_guide_pointer_switch")
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Show Explain Highlight", color = TextPrimary)
+                        Text(
+                            text = "Draw a light-blue drag highlight over each section during Explain Mode.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = settings.showExplainHighlight,
+                        onCheckedChange = { enabled ->
+                            onUpdateSettings { it.copy(showExplainHighlight = enabled) }
+                        },
+                        modifier = Modifier.testTag("visual_guide_highlight_switch")
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Explain Auto-Scroll", color = TextPrimary)
+                        Text(
+                            text = "Gently scroll down to reveal more content while explaining a page.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = settings.explainAutoScroll,
+                        onCheckedChange = { enabled ->
+                            onUpdateSettings { it.copy(explainAutoScroll = enabled) }
+                        },
+                        modifier = Modifier.testTag("visual_guide_autoscroll_switch")
+                    )
                 }
             }
         }

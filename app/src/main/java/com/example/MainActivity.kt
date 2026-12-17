@@ -87,6 +87,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ai.configureAppCheck
+import com.example.system.JarvisEngineController
 import com.example.system.JarvisScreenCaptureService
 import com.example.system.JarvisSystemBridge
 import com.example.system.MarsFloatingService
@@ -128,6 +129,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         configureAppCheck(this, intent)
+        JarvisEngineController.getInstance(applicationContext).warmupTtsEngine()
 
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(AndroidColor.BLACK),
@@ -325,6 +327,20 @@ fun MarsJarvisApp(
         viewModel.setAudioPermissionGranted(granted)
     }
 
+    LaunchedEffect(uiState.orbConfig.showOrbOnLockScreen) {
+        val enabled = uiState.orbConfig.showOrbOnLockScreen
+        val activity = context as? ComponentActivity ?: return@LaunchedEffect
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            activity.setShowWhenLocked(enabled)
+            activity.setTurnScreenOn(enabled)
+        } else {
+            @Suppress("DEPRECATION")
+            val flags = android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            if (enabled) activity.window.addFlags(flags) else activity.window.clearFlags(flags)
+        }
+    }
+
     LaunchedEffect(
         uiState.isLoading,
         uiState.memory.settings.continuousListening,
@@ -358,6 +374,7 @@ fun MarsJarvisApp(
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     isActivityResumed = true
+                    JarvisEngineController.getInstance(context.applicationContext).warmupTtsEngine()
                     viewModel.refreshDeviceSystemStatus()
                     if (!latestIsLoading) {
                         viewModel.syncWakeServiceWithCurrentSettings()
@@ -1008,6 +1025,7 @@ private fun JarvisSectionContent(
                 onUpdateOrbBorderColor = viewModel::updateOrbBorderColor,
                 onUpdateOrbBorderThickness = viewModel::updateOrbBorderThickness,
                 onUpdateFloatingOrbBackground = viewModel::updateFloatingOrbBackground,
+                onUpdateShowOrbOnLockScreen = viewModel::updateShowOrbOnLockScreen,
                 onResetOrbDefaults = viewModel::resetOrbDefaults,
                 onTestVoice = viewModel::testVoice
             )

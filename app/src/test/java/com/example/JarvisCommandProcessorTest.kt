@@ -1,13 +1,18 @@
 package com.example
 
 import com.example.ai.AiManager
+import com.example.ai.AiResponseCache
+import com.example.ai.AiResponseCacheHelper
 import com.example.ai.ConversationMemoryHelper
 import com.example.ai.ConversationMemorySnapshot
+import com.example.ai.ExplainModeHelper
 import com.example.ai.RememberedEntityType
+import com.example.ai.StreamSpeechBuffer
 import com.example.ai.UniversalCommandPlanner
 import com.example.ai.UniversalPlanStep
 import com.example.ai.UniversalVerb
 import com.example.ai.VideoCommandLearner
+import com.example.data.model.JarvisSettings
 import com.example.data.model.JarvisMemoryData
 import com.example.data.model.LearnedActionStep
 import com.example.data.model.LearnedCommandSkill
@@ -625,5 +630,132 @@ class JarvisCommandProcessorTest {
             "TikTok is still loading, I will wait a moment and try again.",
             TaskCheckpointHelper.calmWaitingMessage("TikTok")
         )
+    }
+
+    @Test
+    fun `ai response cache hits exact and similar questions within 1 hour, expires after 1 hour, and bypasses live or screen queries`() {
+        val cache = AiResponseCache(ttlMs = AiResponseCacheHelper.DEFAULT_TTL_MS, maxEntries = 10)
+        val t0 = 1_000_000L
+        cache.put(
+            rawPrompt = "Mars, can you explain how photosynthesis works in green plants?",
+            answer = "Photosynthesis converts sunlight, water, and carbon dioxide into glucose and oxygen.",
+            providerUsed = "Using Gemini",
+            nowMs = t0
+        )
+
+        val exact = cache.get("how photosynthesis works in green plants", nowMs = t0 + 60_000L)
+        assertNotNull(exact)
+        assertTrue(exact!!.answer.contains("sunlight"))
+
+        val similar = cache.get("please tell me how photosynthesis works in green plants!", nowMs = t0 + 1_800_000L)
+        assertNotNull(similar)
+
+        val expired = cache.get("how photosynthesis works in green plants", nowMs = t0 + 3_600_001L)
+        assertNull(expired)
+
+        assertTrue(AiResponseCacheHelper.shouldBypassCache("What time is it right now?"))
+        assertTrue(AiResponseCacheHelper.shouldBypassCache("What is on my screen?", isScreenQuestion = true))
+        assertTrue(AiResponseCacheHelper.shouldBypassCache("Tell me more about it", hasPronounReference = true))
+        assertTrue(AiResponseCacheHelper.shouldBypassCache("Open TikTok"))
+        assertFalse(AiResponseCacheHelper.shouldBypassCache("What is photosynthesis?"))
+    }
+
+    @Test
+    fun `stream speech buffer emits plain text early and holds json action plans quietly`() {
+        val plain = StreamSpeechBuffer()
+        val first = plain.append("Photosynthesis is the process plants use, ")
+        assertEquals(StreamSpeechBuffer.Mode.PLAIN_STREAM, plain.mode)
+        assertTrue("Expected early first-clause emission for fast TTS, got $first", first.isNotEmpty())
+        val mid = plain.append("turning sunlight into chemical energy. ")
+        assertTrue(mid.isNotEmpty())
+        val tail = plain.append("It also releases oxygen.") + plain.flushRemaining()
+        assertTrue(tail.joinToString(" ").contains("oxygen"))
+
+        val jsonBuf = StreamSpeechBuffer()
+        assertTrue(jsonBuf.append("  {\"spokenReply\":\"Opening TikTok.\",").isEmpty())
+        assertEquals(StreamSpeechBuffer.Mode.JSON_HOLD, jsonBuf.mode)
+        assertTrue(jsonBuf.append("\"actions\":[{\"verb\":\"OPEN\",\"target\":\"TikTok\"}]}").isEmpty())
+        assertTrue(jsonBuf.flushRemaining().isEmpty())
+
+        val fencedBuf = StreamSpeechBuffer()
+        assertTrue(fencedBuf.append("```json\n{\"spokenReply\":\"Done.\"}\n```").isEmpty())
+        assertEquals(StreamSpeechBuffer.Mode.JSON_HOLD, fencedBuf.mode)
+    }
+
+    @Test
+    fun `conversation memory uses 30 turns with no 30 second expiry`() {
+        assertEquals(30, ConversationMemoryHelper.MAX_TURNS)
+        assertEquals(30, ConversationMemoryHelper.AI_CONTEXT_TURNS)
+
+        var snap = ConversationMemorySnapshot()
+        val veryOldBase = 10_000L
+        for (i in 1..30) {
+            snap = ConversationMemoryHelper.appendTurn(
+                snapshot = snap,
+                userText = "Turn $i question",
+                assistantText = "Turn $i reply",
+                timestamp = veryOldBase + i * 1_000L
+            )
+        }
+        assertEquals(30, snap.turns.size)
+        val (formatted, _) = ConversationMemoryHelper.formatContextForAi(snap)
+        assertTrue(formatted.contains("Turn 1 question"))
+        assertTrue(formatted.contains("Turn 30 question"))
+    }
+
+    @Test
+    fun `explain mode helper matches only search-and-explain or explain-this and lock screen gate uses system unlock wording`() {
+        val req1 = ExplainModeHelper.parseExplainRequest("Search for photosynthesis and explain it")
+        assertNotNull(req1)
+        assertEquals("photosynthesis", req1!!.searchQuery)
+        assertFalse(req1.explainCurrentScreen)
+
+        val req2 = ExplainModeHelper.parseExplainRequest("explain this")
+        assertNotNull(req2)
+        assertNull(req2!!.searchQuery)
+        assertTrue(req2.explainCurrentScreen)
+
+        assertNull(ExplainModeHelper.parseExplainRequest("What is photosynthesis?"))
+        assertNull(ExplainModeHelper.parseExplainRequest("Explain photosynthesis"))
+        assertNull(ExplainModeHelper.parseExplainRequest("Search for Davido"))
+        assertNull(ExplainModeHelper.parseExplainRequest("Open TikTok and go to my profile"))
+
+        assertFalse(ExplainModeHelper.planRequiresUnlock(emptyList()))
+        assertFalse(
+            ExplainModeHelper.planRequiresUnlock(
+                listOf(UniversalPlanStep(stepNumber = 1, verb = UniversalVerb.TURN_ON, target = "flashlight", description = "Turn on flashlight"))
+            )
+        )
+        assertFalse(
+            ExplainModeHelper.planRequiresUnlock(
+                listOf(UniversalPlanStep(stepNumber = 1, verb = UniversalVerb.INCREASE, target = "volume", description = "Increase volume"))
+            )
+        )
+        assertTrue(
+            ExplainModeHelper.planRequiresUnlock(
+                listOf(UniversalPlanStep(stepNumber = 1, verb = UniversalVerb.OPEN, target = "TikTok", description = "Open TikTok"))
+            )
+        )
+        assertTrue(
+            ExplainModeHelper.planRequiresUnlock(
+                listOf(UniversalPlanStep(stepNumber = 1, verb = UniversalVerb.TAP, target = "profile", description = "Tap profile"))
+            )
+        )
+
+        assertEquals(
+            "This needs your phone unlocked first. Please use your fingerprint to unlock.",
+            ExplainModeHelper.unlockPromptMessage(hasBiometric = true)
+        )
+        assertEquals(
+            "This needs your phone unlocked first. Please enter your PIN or pattern.",
+            ExplainModeHelper.unlockPromptMessage(hasBiometric = false)
+        )
+
+        // Default ON settings for lock screen orb and visual guide
+        assertTrue(OrbVisualConfig().showOrbOnLockScreen)
+        val defaultSettings = JarvisSettings()
+        assertTrue(defaultSettings.showMousePointer)
+        assertTrue(defaultSettings.showExplainHighlight)
+        assertTrue(defaultSettings.explainAutoScroll)
     }
 }

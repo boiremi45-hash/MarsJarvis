@@ -24,6 +24,7 @@ import java.util.UUID
 
 private const val SPEECH_TAG = "JarvisSpeechManager"
 private const val CODE_11_SERVER_DISCONNECTED = 11
+private const val WARMUP_UTTERANCE_ID = "mars_tts_warmup_silent"
 
 enum class VoiceActivationState {
     IDLE,
@@ -161,10 +162,13 @@ class JarvisSpeechManager(
     // Chunked TTS session state (ZERO speaking timeout / watchdog — always waits for final onDone)
     @Volatile
     private var isSpeakingSessionActive = false
+    @Volatile
+    private var isStreamingSpeechOpen = false
+    private var streamChunksQueued = 0
     private var activeSpeechSessionId: String? = null
     private val activeSpeechChunkIds = LinkedHashSet<String>()
-    private var activeSessionOrderedIds: List<String> = emptyList()
-    private var activeChunkTextById: Map<String, String> = emptyMap()
+    private var activeSessionOrderedIds: MutableList<String> = mutableListOf()
+    private var activeChunkTextById: MutableMap<String, String> = mutableMapOf()
     private var activeFinalUtteranceId: String? = null
     private var activeSessionPersona: AssistantVoicePersona = AssistantVoicePersona.MARS
     private var activeVoiceRequiresNetwork: Boolean = false
@@ -253,6 +257,20 @@ class JarvisSpeechManager(
                 refreshAvailableVoices()
                 applyPersonaVoice(activeVoicePersona, offlineOnly = false)
                 ttsReady = true
+                warmUpEngine()
+            }
+        }
+    }
+
+    /**
+     * Preloads and keeps the TTS voice engine warm using an inaudible 1ms silent utterance.
+     * Ignored by UtteranceProgressListener because WARMUP_UTTERANCE_ID is not tracked as active speech.
+     */
+    fun warmUpEngine() {
+        mainHandler.post {
+            if (!ttsReady || isSpeakingSessionActive || isStreamingSpeechOpen) return@post
+            runCatching {
+                textToSpeech?.playSilentUtterance(1L, TextToSpeech.QUEUE_ADD, WARMUP_UTTERANCE_ID)
             }
         }
     }
@@ -329,7 +347,7 @@ class JarvisSpeechManager(
     private fun handleTtsChunkDone(utteranceId: String?) {
         if (utteranceId == null || utteranceId !in activeSpeechChunkIds) return
         activeSpeechChunkIds.remove(utteranceId)
-        if (utteranceId == activeFinalUtteranceId) {
+        if (!isStreamingSpeechOpen && (utteranceId == activeFinalUtteranceId || activeSpeechChunkIds.isEmpty())) {
             finishActiveSpeechSession(invokeCallback = true)
         }
     }
@@ -349,6 +367,7 @@ class JarvisSpeechManager(
                 val callback = pendingUtteranceCallback
                 val lockMic = pendingUtteranceLockMic
                 val persona = activeSessionPersona
+                val wasStreaming = isStreamingSpeechOpen
                 activeSessionRetriedOffline = true
                 applyPersonaVoice(persona, offlineOnly = true)
                 queueSpeechChunks(
@@ -358,12 +377,16 @@ class JarvisSpeechManager(
                     retriedOffline = true,
                     onComplete = callback
                 )
+                if (wasStreaming) {
+                    isStreamingSpeechOpen = true
+                    streamChunksQueued = remainingChunks.size
+                }
                 return
             }
         }
 
         activeSpeechChunkIds.remove(utteranceId)
-        if (utteranceId == activeFinalUtteranceId || activeSpeechChunkIds.isEmpty()) {
+        if (!isStreamingSpeechOpen && (utteranceId == activeFinalUtteranceId || activeSpeechChunkIds.isEmpty())) {
             finishActiveSpeechSession(invokeCallback = true)
         }
     }
@@ -391,10 +414,12 @@ class JarvisSpeechManager(
 
     private fun clearActiveSpeechSessionState() {
         isSpeakingSessionActive = false
+        isStreamingSpeechOpen = false
+        streamChunksQueued = 0
         activeSpeechSessionId = null
         activeSpeechChunkIds.clear()
-        activeSessionOrderedIds = emptyList()
-        activeChunkTextById = emptyMap()
+        activeSessionOrderedIds.clear()
+        activeChunkTextById.clear()
         activeFinalUtteranceId = null
         activeSessionRetriedOffline = false
         pendingUtteranceCallback = null
@@ -410,6 +435,9 @@ class JarvisSpeechManager(
         marsVoiceName: String = preferredMarsVoiceName,
         lunaVoiceName: String = preferredLunaVoiceName
     ) {
+        val voiceChanged = activePersona != activeVoicePersona ||
+            marsVoiceName != preferredMarsVoiceName ||
+            lunaVoiceName != preferredLunaVoiceName
         isMuted = muted
         currentSpeechRate = speechRate.coerceIn(0.65f, 1.60f)
         currentSpeechPitch = speechPitch.coerceIn(0.65f, 1.50f)
@@ -420,6 +448,9 @@ class JarvisSpeechManager(
 
         if (ttsReady && !isSpeakingSessionActive) {
             applyPersonaVoice(activeVoicePersona, offlineOnly = false)
+            if (voiceChanged) {
+                warmUpEngine()
+            }
         }
         if (muted) {
             mainHandler.post {
@@ -833,6 +864,96 @@ class JarvisSpeechManager(
         }
     }
 
+    fun beginStreamingSpeech(
+        lockManualMicAfter: Boolean = true,
+        personaOverride: AssistantVoicePersona? = null
+    ) {
+        mainHandler.post {
+            cancelAllListeningBeforeSpeaking(releaseManualMic = false)
+            clearActiveSpeechSessionState()
+            isStreamingSpeechOpen = true
+            pendingUtteranceLockMic = lockManualMicAfter
+            if (lockManualMicAfter) {
+                JarvisSystemBridge.setManualListeningActive(true)
+            }
+            if (isMuted || !ttsReady) {
+                JarvisSystemBridge.setTtsSpeaking(false)
+                return@post
+            }
+            val persona = personaOverride ?: activeVoicePersona
+            activeSessionPersona = persona
+            activeSpeechSessionId = UUID.randomUUID().toString()
+            applyPersonaVoice(persona, offlineOnly = false)
+            SilentSpeechAudioController.ensureUnmutedNow(context)
+            isSpeakingSessionActive = true
+            JarvisSystemBridge.setTtsSpeaking(true)
+            _activationState.value = VoiceActivationState.SPEAKING
+        }
+    }
+
+    fun appendStreamingSpeechChunk(rawChunk: String) {
+        if (rawChunk.isBlank()) return
+        val cleaned = TtsCleaner.cleanForSpeech(rawChunk)
+        if (cleaned.isBlank()) return
+        val subChunks = TtsCleaner.splitIntoSpeechChunks(cleaned, maxChunkChars = 360)
+        if (subChunks.isEmpty()) return
+
+        mainHandler.post {
+            if (!isStreamingSpeechOpen || isMuted || !ttsReady) return@post
+            val tts = textToSpeech ?: return@post
+            val sessionId = activeSpeechSessionId ?: UUID.randomUUID().toString().also {
+                activeSpeechSessionId = it
+            }
+            isSpeakingSessionActive = true
+            JarvisSystemBridge.setTtsSpeaking(true)
+            _activationState.value = VoiceActivationState.SPEAKING
+
+            for (piece in subChunks) {
+                val id = "${sessionId}_s${streamChunksQueued}"
+                val mode = if (streamChunksQueued == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                activeSpeechChunkIds.add(id)
+                activeSessionOrderedIds.add(id)
+                activeChunkTextById[id] = piece
+                activeFinalUtteranceId = id
+                val result = runCatching {
+                    tts.speak(piece, mode, null, id)
+                }.getOrDefault(TextToSpeech.ERROR)
+                if (result == TextToSpeech.SUCCESS) {
+                    streamChunksQueued++
+                } else {
+                    activeSpeechChunkIds.remove(id)
+                    Log.w(SPEECH_TAG, "Streaming TTS speak() returned ERROR for piece=$id")
+                }
+            }
+        }
+    }
+
+    fun finishStreamingSpeech(onComplete: () -> Unit) {
+        mainHandler.post {
+            if (!isStreamingSpeechOpen) {
+                // Already interrupted/cancelled by user (e.g. orb tap) — do not hijack mic
+                return@post
+            }
+            isStreamingSpeechOpen = false
+            pendingUtteranceCallback = onComplete
+            if (activeSpeechChunkIds.isEmpty()) {
+                finishActiveSpeechSession(invokeCallback = true)
+            }
+        }
+    }
+
+    fun cancelStreamingSpeech() {
+        mainHandler.post {
+            if (!isStreamingSpeechOpen && !isSpeakingSessionActive) return@post
+            clearActiveSpeechSessionState()
+            runCatching { textToSpeech?.stop() }
+            JarvisSystemBridge.setTtsSpeaking(false)
+            if (!isTapSessionActive && !isFollowUpSessionActive && !isConfirmationListenActive) {
+                _activationState.value = VoiceActivationState.IDLE
+            }
+        }
+    }
+
     private fun cancelAllListeningBeforeSpeaking(releaseManualMic: Boolean) {
         mainHandler.removeCallbacksAndMessages(null)
         activeListenTimeoutRunnable?.let { confirmationHandler.removeCallbacks(it) }
@@ -879,8 +1000,8 @@ class JarvisSpeechManager(
 
         activeSpeechSessionId = sessionId
         activeSpeechChunkIds.addAll(orderedIds)
-        activeSessionOrderedIds = orderedIds
-        activeChunkTextById = textMap
+        activeSessionOrderedIds = orderedIds.toMutableList()
+        activeChunkTextById = textMap.toMutableMap()
         activeFinalUtteranceId = orderedIds.last()
         activeSessionPersona = persona
         activeSessionRetriedOffline = retriedOffline

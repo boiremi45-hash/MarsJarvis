@@ -4,7 +4,11 @@ import android.graphics.Bitmap
 import android.util.Base64
 import android.util.Log
 import com.example.data.repository.ApiKeyRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -28,6 +32,15 @@ object OpenRouterClient {
             .readTimeout(35, TimeUnit.SECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)
             .callTimeout(40, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val streamHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.MILLISECONDS)
             .build()
     }
 
@@ -167,6 +180,111 @@ object OpenRouterClient {
                 val err = extractOpenRouterError(rawBody, response.code, response.message)
                 throw IllegalStateException(err)
             }
+        }
+    }
+
+    suspend fun streamCompletion(
+        apiKey: String,
+        model: String,
+        systemPrompt: String?,
+        userMessage: String,
+        imageBitmap: Bitmap? = null,
+        imageBitmaps: List<Bitmap> = emptyList(),
+        maxTokens: Int = 2048,
+        onToken: (String) -> Unit
+    ): String = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        val safeModel = ApiKeyRepository.sanitizeFreeOpenRouterModel(model)
+
+        val messages = JSONArray()
+        if (!systemPrompt.isNullOrBlank()) {
+            messages.put(JSONObject().put("role", "system").put("content", systemPrompt))
+        }
+        val allBitmaps = buildList {
+            if (imageBitmap != null) add(imageBitmap)
+            addAll(imageBitmaps)
+        }
+        if (allBitmaps.isNotEmpty()) {
+            val contentParts = JSONArray()
+                .put(JSONObject().put("type", "text").put("text", userMessage))
+            allBitmaps.forEach { bmp ->
+                val dataUrl = "data:image/jpeg;base64,${encodeBitmapJpegBase64(bmp, maxDim = if (allBitmaps.size > 1) 720 else 1024)}"
+                contentParts.put(
+                    JSONObject()
+                        .put("type", "image_url")
+                        .put("image_url", JSONObject().put("url", dataUrl))
+                )
+            }
+            messages.put(JSONObject().put("role", "user").put("content", contentParts))
+        } else {
+            messages.put(JSONObject().put("role", "user").put("content", userMessage))
+        }
+
+        val payload = JSONObject().apply {
+            put("model", safeModel)
+            put("messages", messages)
+            put("max_tokens", maxTokens)
+            put("stream", true)
+        }
+
+        val request = Request.Builder()
+            .url(OPENROUTER_CHAT_URL)
+            .header("Authorization", "Bearer $cleanKey")
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .header("HTTP-Referer", "https://marsjarvis.app")
+            .header("X-Title", "Mars Jarvis")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+
+        val call = streamHttpClient.newCall(request)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
+            if (it != null) runCatching { call.cancel() }
+        }
+        val accumulated = StringBuilder()
+        try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) {
+                    val rawBody = response.body?.string().orEmpty()
+                    val err = extractOpenRouterError(rawBody, response.code, response.message)
+                    throw IllegalStateException(err)
+                }
+                val reader = response.body?.charStream()?.buffered()
+                    ?: throw IllegalStateException("OpenRouter returned an empty stream.")
+                while (isActive) {
+                    val line = reader.readLine() ?: break
+                    val trimmed = line.trim()
+                    if (!trimmed.startsWith("data:")) continue
+                    val data = trimmed.removePrefix("data:").trim()
+                    if (data.isEmpty() || data.startsWith(":")) continue
+                    if (data == "[DONE]") break
+                    val delta = runCatching {
+                        val root = JSONObject(data)
+                        val choices = root.optJSONArray("choices") ?: return@runCatching ""
+                        if (choices.length() == 0) return@runCatching ""
+                        val deltaObj = choices.optJSONObject(0)?.optJSONObject("delta") ?: return@runCatching ""
+                        deltaObj.optString("content", "")
+                    }.getOrDefault("")
+                    if (delta.isNotEmpty()) {
+                        accumulated.append(delta)
+                        onToken(delta)
+                    }
+                }
+                if (!isActive) throw CancellationException("OpenRouter stream cancelled")
+                val full = accumulated.toString().trim()
+                if (full.isBlank()) {
+                    throw IllegalStateException("OpenRouter stream returned an empty response.")
+                }
+                return@withContext full
+            }
+        } catch (e: CancellationException) {
+            runCatching { call.cancel() }
+            throw e
+        } catch (e: Exception) {
+            if (!isActive) throw CancellationException("OpenRouter stream cancelled", e)
+            throw e
+        } finally {
+            cancelHandle?.dispose()
         }
     }
 
