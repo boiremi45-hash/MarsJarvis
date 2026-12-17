@@ -35,6 +35,7 @@ import com.example.ai.UniversalVerb
 import com.example.ai.VideoCommandLearner
 import com.example.ai.VisionLocator
 import com.example.data.model.AssistantVoicePersona
+import com.example.data.model.AutoChatAppScope
 import com.example.data.model.ContextStepMemory
 import com.example.data.model.ConversationEntry
 import com.example.data.model.JarvisMemoryData
@@ -108,11 +109,20 @@ class JarvisEngineController private constructor(
         appContext = appContext,
         scope = scope,
         aiManager = aiManager,
-        deviceExecutor = deviceExecutor
+        deviceExecutor = deviceExecutor,
+        operatorNameProvider = { _uiState.value.memory.settings.operatorName.ifBlank { "Tony" } },
+        wakeWordProvider = { _uiState.value.memory.settings.wakeWord.ifBlank { "tony" } },
+        appScopeProvider = { AutoChatAppScope.fromStored(_uiState.value.memory.settings.autoChatAppScope) },
+        replyToAllProvider = { _uiState.value.memory.settings.autoChatReplyToAllInGroup }
     ) { caption, spoken, playTone ->
-        if (caption.isNotBlank()) updateLiveCaption(caption)
+        if (caption.isNotBlank()) {
+            updateLiveCaption(caption)
+        } else if (spoken.isNullOrBlank()) {
+            _uiState.update { it.copy(liveActionCaption = "", liveCaptionIsDone = false) }
+        }
         if (!spoken.isNullOrBlank()) {
             _uiState.update { it.copy(lastSpokenResponse = spoken) }
+            // Speak once without opening follow-up listening so Auto Chat stays quiet with no loops
             speechManager.speak(spoken)
         }
         if (playTone) {
@@ -188,6 +198,7 @@ class JarvisEngineController private constructor(
         }
         scope.launch {
             autoChatManager.stateFlow.collect { acState ->
+                JarvisSystemBridge.setAutoChatActive(acState.isActive)
                 _uiState.update { it.copy(autoChatState = acState) }
             }
         }
@@ -211,7 +222,11 @@ class JarvisEngineController private constructor(
                     }
                     VoiceActivationState.IDLE -> {
                         val cap = _uiState.value.liveActionCaption
-                        if (cap == "Speaking..." || cap == "Hold to speak...") {
+                        if (cap == "Speaking..." ||
+                            cap == "Hold to speak..." ||
+                            cap == "Listening..." ||
+                            cap == "Listening (5s)..."
+                        ) {
                             _uiState.update { it.copy(liveActionCaption = "", liveCaptionIsDone = false) }
                         }
                     }
@@ -560,6 +575,12 @@ class JarvisEngineController private constructor(
         }
         val state = _uiState.value
         if (state.pendingConfirmationStep != null || isAwaitingSystemUnlock) return
+        if (state.autoChatState.isActive) {
+            // Keep Mars quiet during Auto Chat instead of looping Listening -> Speaking
+            JarvisSystemBridge.setManualListeningActive(false)
+            _uiState.update { it.copy(liveActionCaption = "", liveCaptionIsDone = false) }
+            return
+        }
         if (!state.hasAudioPermission || !speechManager.isRecognitionAvailable) {
             JarvisSystemBridge.setManualListeningActive(false)
             finishLiveCaption()
@@ -708,6 +729,10 @@ class JarvisEngineController private constructor(
                 )
             }
             syncSpeechPreferences()
+            autoChatManager.syncPreferences(
+                appScope = AutoChatAppScope.fromStored(loaded.settings.autoChatAppScope),
+                replyToAllInGroup = loaded.settings.autoChatReplyToAllInGroup
+            )
             if (loaded.settings.autoStorageScan) {
                 maybeRunAutoStorageScan()
             }
@@ -981,7 +1006,7 @@ class JarvisEngineController private constructor(
     // --- 2. Auto Task: Incoming Message Alert ---
 
     private fun handleIncomingMessage(info: ActiveNotificationInfo) {
-        if (autoChatManager.shouldSuppressAlertFor(info)) return
+        if (_uiState.value.autoChatState.isActive || autoChatManager.shouldSuppressAlertFor(info)) return
         if (!_uiState.value.memory.settings.autoMessageAlert) return
         val alert = IncomingMessageAlert(
             key = info.key,
@@ -1488,7 +1513,7 @@ class JarvisEngineController private constructor(
         val currentWake = currentMem.settings.wakeWord.ifBlank { "tony" }
         val isAutoChatActive = _uiState.value.autoChatState.isActive
 
-        // 0A. Auto Chat Mode Commands (Start / Inject "tell am say ..." / Stop "Mars stop")
+        // 0A. Auto Chat Mode Commands (Start / Scope / Group Reply / Inject / Stop)
         when (val acCmd = AutoChatParser.parseCommand(rawInput, currentWake, isAutoChatActive)) {
             AutoChatCommand.Stop -> {
                 if (isAutoChatActive) {
@@ -1496,17 +1521,32 @@ class JarvisEngineController private constructor(
                     return
                 }
             }
+            is AutoChatCommand.SetReplyToAllInGroup -> {
+                setAutoChatReplyToAllInGroup(acCmd.enabled, announce = true)
+                return
+            }
             is AutoChatCommand.InjectMessage -> {
                 if (isAutoChatActive) {
                     autoChatManager.injectUserMessage(acCmd.message)
                     return
                 }
             }
+            is AutoChatCommand.StartAppScope -> {
+                speechManager.finishFollowUpConversationListening()
+                val chosenScope = acCmd.appScope ?: AutoChatAppScope.fromStored(currentMem.settings.autoChatAppScope)
+                if (acCmd.appScope != null) {
+                    updateAutoChatAppScope(chosenScope)
+                }
+                autoChatManager.startForAppScope(chosenScope)
+                return
+            }
             AutoChatCommand.StartCurrentScreen -> {
+                speechManager.finishFollowUpConversationListening()
                 autoChatManager.startCurrentScreenChat()
                 return
             }
             is AutoChatCommand.StartNamedContact -> {
+                speechManager.finishFollowUpConversationListening()
                 autoChatManager.startNamedContactChat(acCmd.contactName, acCmd.appHint)
                 return
             }
@@ -3543,7 +3583,28 @@ class JarvisEngineController private constructor(
         }
     }
 
+    fun startAutoChatForSelectedScope() {
+        speechManager.finishFollowUpConversationListening()
+        val chosen = AutoChatAppScope.fromStored(_uiState.value.memory.settings.autoChatAppScope)
+        autoChatManager.startForAppScope(chosen)
+    }
+
+    fun updateAutoChatAppScope(appScope: AutoChatAppScope) {
+        autoChatManager.updateAppScope(appScope)
+        updateSettings { it.copy(autoChatAppScope = appScope.name) }
+    }
+
+    fun setAutoChatReplyToAllInGroup(enabled: Boolean, announce: Boolean = false) {
+        autoChatManager.setReplyToAllInGroup(enabled, announce = announce)
+        updateSettings { it.copy(autoChatReplyToAllInGroup = enabled) }
+    }
+
+    fun clearAutoChatDebugLog() {
+        autoChatManager.clearDebugLog()
+    }
+
     fun stopAutoChat() {
+        speechManager.finishFollowUpConversationListening()
         val summary = autoChatManager.stopAutoChat()
         _uiState.update { it.copy(lastSpokenResponse = summary) }
         showBanner(summary)
@@ -3630,6 +3691,10 @@ class JarvisEngineController private constructor(
                 storageMeta = meta
             )
         }
+        autoChatManager.syncPreferences(
+            appScope = AutoChatAppScope.fromStored(memory.settings.autoChatAppScope),
+            replyToAllInGroup = memory.settings.autoChatReplyToAllInGroup
+        )
     }
 
     companion object {

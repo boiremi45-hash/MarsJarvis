@@ -65,6 +65,22 @@ enum class AssistantVoicePersona(val label: String) {
     }
 }
 
+enum class AutoChatAppScope(val label: String) {
+    WHATSAPP("WhatsApp"),
+    TELEGRAM("Telegram"),
+    INSTAGRAM("Instagram"),
+    ALL_APPS("All Apps");
+
+    companion object {
+        fun fromStored(value: String?): AutoChatAppScope {
+            val clean = value?.trim().orEmpty()
+            return entries.firstOrNull {
+                it.name.equals(clean, ignoreCase = true) || it.label.equals(clean, ignoreCase = true)
+            } ?: ALL_APPS
+        }
+    }
+}
+
 @JsonClass(generateAdapter = true)
 data class JarvisSettings(
     val operatorName: String = "Tony",
@@ -84,7 +100,9 @@ data class JarvisSettings(
     val autoStorageScan: Boolean = false,
     val showMousePointer: Boolean = true,
     val showExplainHighlight: Boolean = true,
-    val explainAutoScroll: Boolean = true
+    val explainAutoScroll: Boolean = true,
+    val autoChatAppScope: String = AutoChatAppScope.ALL_APPS.name,
+    val autoChatReplyToAllInGroup: Boolean = false
 )
 
 @JsonClass(generateAdapter = true)

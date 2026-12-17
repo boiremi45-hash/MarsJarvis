@@ -41,6 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.ui.components.AutoChatStatusBanner
 import com.example.ui.components.CommandInputBar
 import com.example.ui.components.HudGlassCard
 import com.example.ui.components.OrbitalCoreVisualizer
@@ -75,6 +76,7 @@ fun VoiceConsoleScreen(
     onClearHistory: () -> Unit,
     onRequestAudioPermission: () -> Unit,
     onStopAutoChat: () -> Unit = {},
+    onClearAutoChatDebugLog: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var commandText by rememberSaveable { mutableStateOf("") }
@@ -118,6 +120,7 @@ fun VoiceConsoleScreen(
                         orbConfig = uiState.orbConfig,
                         isWorking = isListening || uiState.isPlanRunning || isThinking,
                         isThinkingYellow = isThinking,
+                        isStaticPaused = uiState.autoChatState.isActive,
                         onClick = {
                             if (uiState.voiceActivationState == VoiceActivationState.LISTENING_COMMAND) {
                                 onStopPushToTalk()
@@ -153,50 +156,16 @@ fun VoiceConsoleScreen(
                         }
                     }
 
-                    if (uiState.autoChatState.isActive) {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = HudGlassPanel,
-                            border = BorderStroke(1.dp, ArcCyan),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("chat_autochat_banner")
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "MARS AUTO CHAT ON",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = ArcCyan
-                                    )
-                                    Text(
-                                        text = "Chatting ${uiState.autoChatState.contactName.ifBlank { "contact" }} on ${uiState.autoChatState.appLabel.ifBlank { "chat" }} • ${uiState.autoChatState.messagesSent} sent",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = TextPrimary,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                Button(
-                                    onClick = onStopAutoChat,
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = DangerCrimson,
-                                        contentColor = ObsidianVoid
-                                    ),
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("chat_stop_autochat_button")
-                                ) {
-                                    Text("Stop Auto Chat", maxLines = 1)
-                                }
-                            }
-                        }
+                    if (uiState.autoChatState.isActive || uiState.autoChatState.debugLog.isNotEmpty()) {
+                        AutoChatStatusBanner(
+                            autoChatState = uiState.autoChatState,
+                            onStopAutoChat = onStopAutoChat,
+                            onClearDebugLog = onClearAutoChatDebugLog,
+                            accentColor = ArcCyan,
+                            stopContainerColor = DangerCrimson,
+                            bannerTestTag = "chat_autochat_banner",
+                            stopTestTag = "chat_stop_autochat_button"
+                        )
                     }
 
                     when (val aiState = uiState.aiRoutingState) {

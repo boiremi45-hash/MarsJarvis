@@ -90,6 +90,7 @@ class ParticleFaceView @JvmOverloads constructor(
     private var isMinimizedDot = false
     private var isAlertPulsing = false
     private var showFaceWhenIdleOrSpeaking = true
+    private var isStaticLowPower = false
     private var rmsBoost = 0f
     private var orbConfig: OrbVisualConfig = OrbVisualConfig()
 
@@ -136,6 +137,10 @@ class ParticleFaceView @JvmOverloads constructor(
     }
 
     fun setRmsLevel(rms: Float) {
+        if (isStaticLowPower) {
+            rmsBoost = 0f
+            return
+        }
         val clamped = rms.coerceIn(0f, 1f)
         if (abs(clamped - rmsBoost) >= 0.04f || (clamped == 0f && rmsBoost != 0f)) {
             rmsBoost = clamped
@@ -151,9 +156,12 @@ class ParticleFaceView @JvmOverloads constructor(
         alertPulse: Boolean = false,
         config: OrbVisualConfig = orbConfig,
         showFaceWhenIdleOrSpeaking: Boolean = true,
-        isThinkingYellow: Boolean = false
+        isThinkingYellow: Boolean = false,
+        isStaticPaused: Boolean = false
     ) {
-        val stateChanged = (this.isListeningYellow != isListeningYellow) ||
+        val staticChanged = this.isStaticLowPower != isStaticPaused
+        val stateChanged = staticChanged ||
+            (this.isListeningYellow != isListeningYellow) ||
             (this.isThinkingYellow != isThinkingYellow) ||
             (this.isSpeaking != isSpeaking) ||
             (this.isWorking != isWorking) ||
@@ -170,15 +178,25 @@ class ParticleFaceView @JvmOverloads constructor(
         this.isAlertPulsing = alertPulse
         this.orbConfig = config
         this.showFaceWhenIdleOrSpeaking = showFaceWhenIdleOrSpeaking
-        this.rmsBoost = rms.coerceIn(0f, 1f)
+        this.isStaticLowPower = isStaticPaused
+        this.rmsBoost = if (isStaticPaused) 0f else rms.coerceIn(0f, 1f)
 
         val isYellowMode = isListeningYellow || isThinkingYellow
         targetMorphGoal = if (!isYellowMode && showFaceWhenIdleOrSpeaking) 0f else 1f
         targetColorGoal = if (isYellowMode) 1f else 0f
 
-        if (!isAttachedToWindow) {
+        if (!isAttachedToWindow || isStaticPaused) {
             morphFactor = targetMorphGoal
             colorBlend = targetColorGoal
+        }
+
+        if (staticChanged) {
+            if (isStaticPaused) {
+                pauseAnimatorsForStaticMode()
+            } else if (isAttachedToWindow) {
+                startLoopAnimatorIfNeeded()
+                scheduleNextBlink()
+            }
         }
 
         if (stateChanged && isAttachedToWindow && visibility == VISIBLE) {
@@ -206,8 +224,29 @@ class ParticleFaceView @JvmOverloads constructor(
         mainHandler.postDelayed(blinkRunnable, delayMs)
     }
 
+    private fun pauseAnimatorsForStaticMode() {
+        mainHandler.removeCallbacks(blinkRunnable)
+        loopAnimator?.cancel()
+        loopAnimator = null
+        blinkAnimator?.cancel()
+        blinkAnimator = null
+        eyeOpenFraction = 1f
+        mouthOpenness = 0f
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        if (isStaticLowPower) {
+            pauseAnimatorsForStaticMode()
+            invalidate()
+            return
+        }
+        startLoopAnimatorIfNeeded()
+        scheduleNextBlink()
+    }
+
+    private fun startLoopAnimatorIfNeeded() {
+        if (isStaticLowPower || loopAnimator?.isRunning == true) return
         val now = SystemClock.uptimeMillis()
         lastFrameMs = now
         lastInvalidateMs = 0L
@@ -269,7 +308,6 @@ class ParticleFaceView @JvmOverloads constructor(
             }
             start()
         }
-        scheduleNextBlink()
     }
 
     override fun onDetachedFromWindow() {
@@ -389,6 +427,34 @@ class ParticleFaceView @JvmOverloads constructor(
 
         val primaryColor = lerpColor(greenPrimary, yellowPrimary, colorBlend)
         val secondaryColor = lerpColor(greenSecondary, yellowSecondary, colorBlend)
+
+        if (isStaticLowPower) {
+            // Simple static orb: zero particles, zero blur/gradient shaders, zero animation ticks
+            val staticR = maxR * (if (isMinimizedDot) 0.72f else 0.78f)
+            val accent = when {
+                isListeningYellow || isThinkingYellow -> yellowPrimary
+                isSpeaking -> greenPrimary
+                else -> Color.rgb(255, 215, 0)
+            }
+            backdropPaint.shader = null
+            backdropPaint.color = Color.rgb(12, 16, 14)
+            canvas.drawCircle(cx, cy, staticR, backdropPaint)
+
+            ringPaint.color = accent
+            ringPaint.alpha = 235
+            val strokePx = if (orbConfig.hasVisibleBorder) {
+                (orbConfig.borderThicknessDp * density).coerceAtLeast(2f * density)
+            } else {
+                2.2f * density
+            }
+            ringPaint.strokeWidth = strokePx
+            canvas.drawCircle(cx, cy, staticR - strokePx * 0.5f, ringPaint)
+
+            particlePaint.color = accent
+            particlePaint.alpha = 240
+            canvas.drawCircle(cx, cy, staticR * 0.30f, particlePaint)
+            return
+        }
 
         if (isMinimizedDot) {
             drawMinimizedDot(canvas, cx, cy, maxR, density, primaryColor, secondaryColor)

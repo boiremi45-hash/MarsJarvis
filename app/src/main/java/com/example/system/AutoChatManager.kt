@@ -1,406 +1,301 @@
 package com.example.system
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import com.example.ai.AiManager
-import com.squareup.moshi.Moshi
-import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import com.example.data.model.AutoChatAppScope
+import com.google.firebase.Firebase
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 private const val AUTO_CHAT_TAG = "AutoChatManager"
+private const val AUTO_CHAT_FALLBACK_MODEL = "gemini-3.5-flash-lite"
 
-data class AutoChatUiState(
-    val isActive: Boolean = false,
-    val contactName: String = "",
-    val appLabel: String = "",
-    val appPackage: String = "",
-    val messagesSent: Int = 0,
-    val detectedLanguage: String = "English",
-    val detectedTone: String = "Casual",
-    val styleSummary: String = "",
-    val lastPartnerMessage: String = "",
-    val lastMarsReply: String = ""
-)
-
-sealed interface AutoChatCommand {
-    data object StartCurrentScreen : AutoChatCommand
-    data class StartNamedContact(val contactName: String, val appHint: String) : AutoChatCommand
-    data class InjectMessage(val message: String) : AutoChatCommand
-    data object Stop : AutoChatCommand
-}
-
-data class AutoChatAiAnalysis(
-    val contactName: String = "",
-    val language: String = "English",
-    val tone: String = "Casual",
-    val styleSummary: String = "",
-    val reply: String = ""
-)
-
-object AutoChatParser {
-
-    private val moshi: Moshi = Moshi.Builder()
-        .addLast(KotlinJsonAdapterFactory())
-        .build()
-    private val analysisAdapter = moshi.adapter(AutoChatAiAnalysis::class.java)
-
-    fun parseCommand(
-        rawInput: String,
-        wakeWord: String = "tony",
-        isAutoChatCurrentlyActive: Boolean = false
-    ): AutoChatCommand? {
-        val cleaned = rawInput.trim()
-            .replace(Regex("^(?i)(?:hey\\s+)?(?:mars|jarvis|${Regex.escape(wakeWord.ifBlank { "tony" })})[,:\\s]+"), "")
-            .trim()
-        if (cleaned.isBlank()) return null
-
-        val lower = cleaned.lowercase()
-            .replace(Regex("[^a-z0-9\\s']"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-
-        // 1. Stop Auto Chat
-        if (lower in setOf(
-                "stop auto chat", "stop auto-chat", "stop chatting", "stop chat mode",
-                "turn off auto chat", "disable auto chat", "end auto chat", "mars stop"
-            ) || (isAutoChatCurrentlyActive && lower in setOf("stop", "stop it", "cancel", "pause", "stop replying"))
-        ) {
-            return AutoChatCommand.Stop
-        }
-        if (rawInput.trim().lowercase() in setOf("mars stop", "hey mars stop", "mars, stop")) {
-            return AutoChatCommand.Stop
-        }
-
-        // 2. Inject user-specified message inside active Auto Chat ("tell am say I dey come", "tell him say...")
-        val injectRegexes = listOf(
-            Regex("(?i)^tell\\s+(?:am|him|her|them)\\s+say\\s+(.+)$"),
-            Regex("(?i)^tell\\s+(?:am|him|her|them)\\s+that\\s+(.+)$"),
-            Regex("(?i)^tell\\s+(?:am|him|her|them)\\s+(.+)$"),
-            Regex("(?i)^say\\s+to\\s+(?:am|him|her|them)\\s+(.+)$"),
-            Regex("(?i)^reply\\s+(?:am|him|her|them)\\s+say\\s+(.+)$")
-        )
-        for (regex in injectRegexes) {
-            val match = regex.find(cleaned)?.groupValues?.getOrNull(1)?.trim()
-            if (!match.isNullOrBlank()) {
-                return AutoChatCommand.InjectMessage(match)
-            }
-        }
-
-        // 3. Start Auto Chat on currently open screen
-        val currentScreenPhrases = setOf(
-            "chat this person for me",
-            "chat with this person for me",
-            "chat this person",
-            "chat with this person",
-            "reply this person for me",
-            "reply to this person for me",
-            "auto chat this person",
-            "auto chat this chat",
-            "take over this chat",
-            "handle this chat for me",
-            "chat this one for me"
-        )
-        if (lower in currentScreenPhrases ||
-            Regex("^(?:please\\s+)?(?:auto\\s+)?chat\\s+(?:with\\s+)?this\\s+(?:person|contact|chat|one)(?:\\s+for\\s+me)?$").matches(lower)
-        ) {
-            return AutoChatCommand.StartCurrentScreen
-        }
-
-        // 4. Start Auto Chat with a specific contact on a specific app
-        val namedOnAppRegex = Regex(
-            "(?i)^(?:please\\s+)?(?:auto\\s+)?chat(?:\\s+with)?\\s+(.+?)\\s+(?:on|in|via|using)\\s+([a-zA-Z0-9\\s]+?)(?:\\s+for\\s+me)?$"
-        )
-        namedOnAppRegex.find(cleaned)?.let { m ->
-            val contact = m.groupValues[1].trim()
-            val app = m.groupValues[2].trim()
-            if (contact.isNotBlank() && app.isNotBlank()) {
-                return AutoChatCommand.StartNamedContact(contactName = contact, appHint = app)
-            }
-        }
-
-        val namedOnlyRegex = Regex(
-            "(?i)^(?:please\\s+)?(?:auto\\s+)?chat(?:\\s+with)?\\s+([A-Za-z][A-Za-z0-9\\s]{1,28})\\s+for\\s+me$"
-        )
-        namedOnlyRegex.find(cleaned)?.let { m ->
-            val contact = m.groupValues[1].trim()
-            if (contact.isNotBlank() && !contact.equals("this person", ignoreCase = true)) {
-                return AutoChatCommand.StartNamedContact(contactName = contact, appHint = "WhatsApp")
-            }
-        }
-
-        return null
-    }
-
-    fun parseAnalysisJson(rawText: String): AutoChatAiAnalysis? {
-        val cleaned = rawText
-            .replace(Regex("```json\\s*", RegexOption.IGNORE_CASE), "")
-            .replace("```", "")
-            .trim()
-        val first = cleaned.indexOf('{')
-        val last = cleaned.lastIndexOf('}')
-        if (first < 0 || last <= first) return null
-        val jsonSlice = cleaned.substring(first, last + 1)
-        return runCatching { analysisAdapter.fromJson(jsonSlice) }.getOrNull()
-    }
-
-    fun filterConversationLines(rawLines: List<String>, lastSentReplies: Set<String>): List<String> {
-        val uiChrome = setOf(
-            "type a message", "message", "send", "voice message", "attach", "camera",
-            "emoji", "stickers", "gif", "call", "video call", "more options", "back",
-            "navigate up", "search", "online", "typing...", "last seen", "today",
-            "yesterday", "unread", "delivered", "read"
-        )
-        val timeRegex = Regex("^\\d{1,2}:\\d{2}(\\s?(AM|PM|am|pm))?$")
-        return rawLines
-            .map { it.trim() }
-            .filter { line ->
-                line.length >= 2 &&
-                    line.lowercase() !in uiChrome &&
-                    !timeRegex.matches(line) &&
-                    lastSentReplies.none { sent -> sent.equals(line, ignoreCase = true) }
-            }
-            .takeLast(15)
-    }
-
-    fun friendlyAppLabel(pkg: String, fallback: String = "Chat"): String {
-        val p = pkg.lowercase()
-        return when {
-            p.contains("whatsapp") -> "WhatsApp"
-            p.contains("instagram") -> "Instagram"
-            p.contains("telegram") -> "Telegram"
-            p.contains("orca") || p.contains("facebook") -> "Messenger"
-            p.contains("snapchat") -> "Snapchat"
-            p.contains("messaging") || p.contains("mms") || p.contains("sms") -> "Messages"
-            p.contains("twitter") || p.contains("x.android") -> "X"
-            else -> fallback.ifBlank { pkg.substringAfterLast('.').replaceFirstChar { it.uppercase() } }
-        }
-    }
-}
-
+/**
+ * Notification-driven Auto Chat engine.
+ * - Reads incoming messages ONLY via [JarvisNotificationListenerService] (zero screen scanning / screenshots).
+ * - Runs completely off the main thread on a dedicated [Dispatchers.IO] scope.
+ * - Sends replies via [JarvisAccessibilityService] (1. Tap box -> 2. Type -> 3. Tap Send).
+ * - Enforces banking/secure app protection, own-message filtering, answered message ID deduplication,
+ *   group mention-only default ("Reply to all in this group" override), 3-second cooldown overlapping
+ *   fast AI generation (< 5s total), silent replies (no Listening/Speaking loop), and a 3-entry debug log.
+ */
 class AutoChatManager(
     private val appContext: Context,
-    private val scope: CoroutineScope,
+    @Suppress("UNUSED_PARAMETER") scope: CoroutineScope,
     private val aiManager: AiManager,
     private val deviceExecutor: DeviceControlExecutor,
+    private val operatorNameProvider: () -> String = { "Tony" },
+    private val wakeWordProvider: () -> String = { "tony" },
+    private val appScopeProvider: () -> AutoChatAppScope = { AutoChatAppScope.ALL_APPS },
+    private val replyToAllProvider: () -> Boolean = { false },
     private val onStatusUpdate: (caption: String, spokenAnnouncement: String?, playTone: Boolean) -> Unit
 ) {
+    private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val sendMutex = Mutex()
+    private val dedupLock = Any()
+
     private val _stateFlow = MutableStateFlow(AutoChatUiState())
     val stateFlow: StateFlow<AutoChatUiState> = _stateFlow.asStateFlow()
 
     private var watchJob: Job? = null
-    private val sentRepliesHistory = ArrayDeque<String>(10)
-    private val handledPartnerMessages = ArrayDeque<String>(30)
+    private val answeredMessageIds = LinkedHashSet<String>(AutoChatPolicy.MAX_ANSWERED_IDS + 16)
+    private val answeredContentKeys = LinkedHashMap<String, Long>(AutoChatPolicy.MAX_ANSWERED_IDS + 16)
+    private val sentRepliesHistory = LinkedHashMap<String, Long>(24)
+    private val lastReplySentAtByConvo = ConcurrentHashMap<String, Long>()
+    private val recentHistoryByConvo = ConcurrentHashMap<String, ArrayDeque<String>>()
+
+    fun syncPreferences(appScope: AutoChatAppScope, replyToAllInGroup: Boolean) {
+        _stateFlow.update { current ->
+            val nextSubtitle = if (current.isActive && current.isGroupChat) {
+                if (replyToAllInGroup) "Replying to all in group" else "Waiting for mention in group..."
+            } else {
+                current.statusSubtitle
+            }
+            current.copy(
+                appScope = appScope,
+                replyToAllInGroup = replyToAllInGroup,
+                statusSubtitle = nextSubtitle
+            )
+        }
+    }
+
+    fun updateAppScope(appScope: AutoChatAppScope) {
+        _stateFlow.update { current ->
+            if (!current.isActive) {
+                current.copy(appScope = appScope)
+            } else {
+                current.copy(
+                    appScope = appScope,
+                    pinnedContactName = "",
+                    pinnedAppPackage = "",
+                    appLabel = appScope.label,
+                    statusSubtitle = "Waiting for new notifications..."
+                )
+            }
+        }
+    }
 
     fun shouldSuppressAlertFor(info: ActiveNotificationInfo): Boolean {
         val current = _stateFlow.value
         if (!current.isActive) return false
-        val samePkg = current.appPackage.isBlank() || info.appPackage.equals(current.appPackage, ignoreCase = true)
-        val samePerson = current.contactName.isBlank() ||
-            info.title.contains(current.contactName, ignoreCase = true) ||
-            current.contactName.contains(info.title, ignoreCase = true)
-        return samePkg && samePerson
+        if (current.pinnedAppPackage.isNotBlank()) {
+            return info.appPackage.equals(current.pinnedAppPackage, ignoreCase = true)
+        }
+        return AutoChatPolicy.matchesScope(info.appPackage, current.appScope)
     }
 
     fun startCurrentScreenChat() {
-        val activePkg = JarvisSystemBridge.activeScreenPackage.value
-        val rawLines = JarvisSystemBridge.getAccessibilityService()?.collectVisibleTextTree(50)
-            ?: JarvisSystemBridge.lastScreenLines.value
-        val appLabel = AutoChatParser.friendlyAppLabel(activePkg, "Current App")
-        val inferredName = rawLines.firstOrNull { line ->
-            line.length in 2..32 &&
-                !line.equals(appLabel, ignoreCase = true) &&
-                !line.contains("online", ignoreCase = true) &&
-                !line.contains("last seen", ignoreCase = true) &&
-                !line.contains("type a message", ignoreCase = true)
-        }.orEmpty().ifBlank { "this contact" }
+        bgScope.launch {
+            if (!ensurePermissionsReady()) return@launch
 
-        launchAutoChatSession(
-            contactName = inferredName,
-            appLabel = appLabel,
-            appPackage = activePkg,
-            needToOpenChat = false
-        )
+            val acc = JarvisSystemBridge.getAccessibilityService()
+            val header = runCatching { acc?.getActiveChatHeaderInfo() }.getOrNull()
+            val activePkg = header?.packageName
+                ?.takeIf { it.isNotBlank() && it != appContext.packageName }
+                ?: JarvisSystemBridge.activeScreenPackage.value
+                    .takeIf { it.isNotBlank() && it != appContext.packageName }
+                ?: ""
+
+            if (activePkg.isNotBlank() && AutoChatPolicy.isBankingOrSecureApp(activePkg)) {
+                val blockedLabel = AutoChatParser.friendlyAppLabel(activePkg, "this app")
+                appendDebugLog("[${nowTime()}] Start blocked -> Banking/secure app ($blockedLabel) is protected.")
+                _stateFlow.update { it.copy(lastError = "Blocked on banking/secure app") }
+                notifyStatus(
+                    caption = "Auto Chat disabled on $blockedLabel",
+                    spoken = "Auto Chat is disabled for banking and secure apps."
+                )
+                return@launch
+            }
+
+            val selectedScope = appScopeProvider()
+            val chatTitle = header?.chatTitle?.trim().orEmpty()
+            val isGroup = header?.isLikelyGroup == true
+            val appLabel = if (activePkg.isNotBlank()) {
+                AutoChatParser.friendlyAppLabel(activePkg, selectedScope.label)
+            } else {
+                selectedScope.label
+            }
+
+            if (activePkg.isNotBlank() && chatTitle.isNotBlank()) {
+                activateSession(
+                    appScope = selectedScope,
+                    pinnedContactName = chatTitle,
+                    pinnedAppPackage = activePkg,
+                    displayContact = chatTitle,
+                    displayAppLabel = appLabel,
+                    displayAppPackage = activePkg,
+                    isGroupChat = isGroup
+                )
+            } else if (activePkg.isNotBlank()) {
+                // Inside a chat app list (no specific chat header found): watch all incoming chats in this app
+                activateSession(
+                    appScope = selectedScope,
+                    pinnedContactName = "",
+                    pinnedAppPackage = activePkg,
+                    displayContact = "",
+                    displayAppLabel = appLabel,
+                    displayAppPackage = activePkg,
+                    isGroupChat = false
+                )
+            } else {
+                // Started from inside Mars app: watch incoming notifications matching chosen app scope
+                activateSession(
+                    appScope = selectedScope,
+                    pinnedContactName = "",
+                    pinnedAppPackage = "",
+                    displayContact = "",
+                    displayAppLabel = selectedScope.label,
+                    displayAppPackage = "",
+                    isGroupChat = false
+                )
+            }
+        }
+    }
+
+    fun startForAppScope(scopeOverride: AutoChatAppScope? = null) {
+        bgScope.launch {
+            if (!ensurePermissionsReady()) return@launch
+            val chosenScope = scopeOverride ?: appScopeProvider()
+            activateSession(
+                appScope = chosenScope,
+                pinnedContactName = "",
+                pinnedAppPackage = "",
+                displayContact = "",
+                displayAppLabel = chosenScope.label,
+                displayAppPackage = "",
+                isGroupChat = false
+            )
+        }
     }
 
     fun startNamedContactChat(contactName: String, appHint: String) {
-        val appLabel = appHint.trim().ifBlank { "WhatsApp" }
-        launchAutoChatSession(
-            contactName = contactName.trim(),
-            appLabel = appLabel,
-            appPackage = resolveAppPackageHint(appLabel),
-            needToOpenChat = true
-        )
-    }
-
-    private fun resolveAppPackageHint(appHint: String): String {
-        val l = appHint.lowercase()
-        return when {
-            l.contains("whatsapp") -> "com.whatsapp"
-            l.contains("telegram") -> "org.telegram.messenger"
-            l.contains("instagram") -> "com.instagram.android"
-            l.contains("messenger") -> "com.facebook.orca"
-            l.contains("snapchat") -> "com.snapchat.android"
-            else -> ""
-        }
-    }
-
-    private fun launchAutoChatSession(
-        contactName: String,
-        appLabel: String,
-        appPackage: String,
-        needToOpenChat: Boolean
-    ) {
-        watchJob?.cancel()
-        sentRepliesHistory.clear()
-        handledPartnerMessages.clear()
-
-        watchJob = scope.launch {
-            onStatusUpdate("Opening $contactName on $appLabel...", null, false)
-
-            if (needToOpenChat) {
-                val opened = deviceExecutor.openAppByName(appLabel)
-                if (opened.success) {
-                    delay(1200L)
-                    val acc = JarvisSystemBridge.getAccessibilityService()
-                    if (acc != null) {
-                        // Try clicking contact directly if visible, otherwise search inside app
-                        if (!acc.clickNodeByTarget(contactName)) {
-                            acc.clickNodeByTarget("Search")
-                            delay(550L)
-                            acc.typeIntoField(contactName, "search")
-                            delay(850L)
-                            acc.clickNodeByTarget(contactName)
-                        }
-                        delay(800L)
-                    }
-                }
-            }
-
-            val resolvedPkg = JarvisSystemBridge.activeScreenPackage.value
-                .takeIf { it.isNotBlank() && it != appContext.packageName }
-                ?: appPackage
-            val resolvedAppLabel = AutoChatParser.friendlyAppLabel(resolvedPkg, appLabel)
-
-            _stateFlow.value = AutoChatUiState(
-                isActive = true,
-                contactName = contactName,
-                appLabel = resolvedAppLabel,
-                appPackage = resolvedPkg,
-                messagesSent = 0
-            )
-
-            val initialRawLines = JarvisSystemBridge.getAccessibilityService()?.collectVisibleTextTree(50)
-                ?: JarvisSystemBridge.lastScreenLines.value
-            val chatLines = AutoChatParser.filterConversationLines(
-                initialRawLines,
-                sentRepliesHistory.toSet()
-            )
-
-            // Generate & send initial contextual reply matching partner's language & vibe
-            if (chatLines.isNotEmpty()) {
-                val latestIncoming = chatLines.lastOrNull().orEmpty()
-                if (latestIncoming.isNotBlank()) {
-                    rememberPartnerMessage(latestIncoming)
-                }
-                analyzeAndReply(chatLines, latestPartnerMessage = latestIncoming, isInitial = true)
-            } else {
-                onStatusUpdate(
-                    "Auto Chat ON: $contactName on $resolvedAppLabel",
-                    "Auto Chat started with $contactName on $resolvedAppLabel.",
-                    true
+        bgScope.launch {
+            if (!ensurePermissionsReady()) return@launch
+            val cleanContact = contactName.trim()
+            val cleanAppHint = appHint.trim().ifBlank { "WhatsApp" }
+            val resolvedPkg = resolveAppPackageHint(cleanAppHint)
+            if (AutoChatPolicy.isBankingOrSecureApp(resolvedPkg, cleanAppHint)) {
+                appendDebugLog("[${nowTime()}] Start blocked -> Banking/secure app ($cleanAppHint) is protected.")
+                _stateFlow.update { it.copy(lastError = "Blocked on banking/secure app") }
+                notifyStatus(
+                    caption = "Auto Chat disabled on $cleanAppHint",
+                    spoken = "Auto Chat is disabled for banking and secure apps."
                 )
+                return@launch
             }
-
-            // Endless dual-watcher: Incoming notifications + periodic Accessibility chat diff (NO timeout)
-            val notifCollector = scope.launch {
-                JarvisSystemBridge.incomingMessageEvents.collect { info ->
-                    val current = _stateFlow.value
-                    if (!current.isActive) return@collect
-                    if (!shouldSuppressAlertFor(info)) return@collect
-                    val msg = info.text.trim()
-                    if (msg.isBlank() || wasAlreadyHandled(msg)) return@collect
-
-                    rememberPartnerMessage(msg)
-                    val sentViaNotif = generateReplyAndSend(
-                        recentLines = listOf("${info.title}: $msg"),
-                        latestIncoming = msg,
-                        notifKeyForFallback = info.key
-                    )
-                    if (!sentViaNotif) {
-                        Log.w(AUTO_CHAT_TAG, "Skipped auto-reply for $msg")
-                    }
-                }
+            val friendlyLabel = if (resolvedPkg.isNotBlank()) {
+                AutoChatParser.friendlyAppLabel(resolvedPkg, cleanAppHint)
+            } else {
+                cleanAppHint
             }
-
-            try {
-                while (isActive && _stateFlow.value.isActive) {
-                    delay(2_800L)
-                    val current = _stateFlow.value
-                    if (!current.isActive) break
-
-                    val fgPkg = JarvisSystemBridge.activeScreenPackage.value
-                    if (current.appPackage.isNotBlank() && !fgPkg.equals(current.appPackage, ignoreCase = true)) {
-                        continue
-                    }
-                    val freshRaw = JarvisSystemBridge.getAccessibilityService()?.collectVisibleTextTree(50).orEmpty()
-                    if (freshRaw.isEmpty()) continue
-                    val filtered = AutoChatParser.filterConversationLines(freshRaw, sentRepliesHistory.toSet())
-                    val bottomMsg = filtered.lastOrNull()?.trim().orEmpty()
-                    if (bottomMsg.isNotBlank() && !wasAlreadyHandled(bottomMsg)) {
-                        rememberPartnerMessage(bottomMsg)
-                        generateReplyAndSend(
-                            recentLines = filtered,
-                            latestIncoming = bottomMsg,
-                            notifKeyForFallback = null
-                        )
-                    }
-                }
-            } finally {
-                notifCollector.cancel()
-            }
+            activateSession(
+                appScope = appScopeProvider(),
+                pinnedContactName = cleanContact,
+                pinnedAppPackage = resolvedPkg,
+                displayContact = cleanContact,
+                displayAppLabel = friendlyLabel,
+                displayAppPackage = resolvedPkg,
+                isGroupChat = false
+            )
         }
+    }
+
+    fun setReplyToAllInGroup(enabled: Boolean, announce: Boolean = false) {
+        _stateFlow.update { current ->
+            current.copy(
+                replyToAllInGroup = enabled,
+                statusSubtitle = if (current.isActive) {
+                    if (enabled) "Replying to all in this group" else "Waiting for mention in group..."
+                } else {
+                    current.statusSubtitle
+                }
+            )
+        }
+        appendDebugLog(
+            "[${nowTime()}] Group mode -> ${if (enabled) "Replying to all messages" else "Waiting for mention only"}"
+        )
+        if (announce) {
+            val spoken = if (enabled) {
+                "Okay, replying to all messages in this group."
+            } else {
+                "Okay, only replying when you are mentioned in this group."
+            }
+            notifyStatus(caption = "", spoken = spoken)
+        }
+    }
+
+    fun clearDebugLog() {
+        _stateFlow.update { it.copy(debugLog = emptyList(), lastError = null) }
     }
 
     fun injectUserMessage(message: String) {
         val current = _stateFlow.value
-        if (!current.isActive || message.isBlank()) return
+        val cleanMsg = message.trim()
+        if (!current.isActive || cleanMsg.isBlank()) return
 
-        scope.launch {
-            onStatusUpdate("Sending your message in Auto Chat...", null, false)
-            val crafted = runCatching {
-                val prompt = """
-                    You are currently replying inside a live chat with ${current.contactName} on ${current.appLabel}.
-                    Detected chat language: ${current.detectedLanguage}
-                    Detected chat tone: ${current.detectedTone}
-                    The user asked you to tell the chat partner: "$message"
-                    Rewrite or format it naturally to fit the chat language (${current.detectedLanguage}) and tone (${current.detectedTone}), keeping the exact meaning. Output ONLY the message text to send, nothing else.
-                """.trimIndent()
-                aiManager.generateWithProviderRouting(
-                    systemPrompt = "Return only the exact chat message text to send.",
-                    userMessage = prompt,
-                    maxTokens = 256
-                ).trim().trim('"')
-            }.getOrDefault(message.trim())
-
-            val textToSend = crafted.ifBlank { message.trim() }
-            val sent = typeAndSendOnScreen(textToSend, null)
-            if (sent) {
-                recordSentMessage(textToSend)
-                onStatusUpdate(
-                    "Sent to ${current.contactName}",
-                    "Sent.",
-                    true
+        bgScope.launch {
+            val acc = JarvisSystemBridge.getAccessibilityService()
+            if (acc == null) {
+                appendDebugLog("[${nowTime()}] Inject message -> Sent: No (Accessibility off)")
+                notifyStatus("Turn on Accessibility for Mars first", "Turn on Accessibility for Mars first")
+                deviceExecutor.openSystemSettings("accessibility")
+                return@launch
+            }
+            val targetPkg = current.appPackage.ifBlank { current.pinnedAppPackage }
+            if (AutoChatPolicy.isBankingOrSecureApp(targetPkg, current.appLabel)) {
+                appendDebugLog("[${nowTime()}] Inject blocked -> Banking/secure app")
+                notifyStatus("Blocked on banking app", "Auto Chat is disabled for banking and secure apps.")
+                return@launch
+            }
+            val replyText = AutoChatPolicy.enforceMaxTwoSentences(cleanMsg).ifBlank { cleanMsg }
+            rememberSentReply(replyText)
+            val result = sendMutex.withLock {
+                acc.sendChatMessageViaAccessibility(
+                    targetPackage = targetPkg,
+                    replyText = replyText,
+                    isRestrictedSocialApp = AutoChatPolicy.classifyApp(targetPkg, current.appLabel) == AutoChatAppReplyTier.TRY_SOCIAL_REPLY
                 )
+            }
+            if (result.sent) {
+                _stateFlow.update {
+                    it.copy(
+                        messagesSent = it.messagesSent + 1,
+                        lastMarsReply = replyText,
+                        lastError = null
+                    )
+                }
+                appendDebugLog("[${nowTime()}] Custom message -> '$replyText' -> Sent: Yes")
+                notifyStatus(caption = "", spoken = "Sent.")
             } else {
-                onStatusUpdate("Open ${current.appLabel} chat to send", "Could not find the message box.", false)
+                forgetSentReply(replyText)
+                val err = result.error ?: "Send failed"
+                _stateFlow.update { it.copy(lastError = err) }
+                appendDebugLog("[${nowTime()}] Custom message -> Sent: No ($err)")
+                notifyStatus(caption = "", spoken = "Could not send message. $err.")
             }
         }
     }
@@ -409,174 +304,540 @@ class AutoChatManager(
         val snapshot = _stateFlow.value
         watchJob?.cancel()
         watchJob = null
-        _stateFlow.value = AutoChatUiState(isActive = false)
+        JarvisSystemBridge.setAutoChatActive(false)
+        _stateFlow.update { current ->
+            AutoChatUiState(
+                isActive = false,
+                appScope = current.appScope,
+                replyToAllInGroup = current.replyToAllInGroup,
+                lastError = current.lastError,
+                debugLog = current.debugLog
+            )
+        }
         if (!snapshot.isActive) {
             return "Auto Chat is not active."
         }
-        return "Auto Chat Stopped - Chatted with ${snapshot.contactName}, ${snapshot.messagesSent} ${if (snapshot.messagesSent == 1) "message" else "messages"} sent."
+        val target = snapshot.contactName.ifBlank { snapshot.appLabel.ifBlank { snapshot.appScope.label } }
+        val noun = if (snapshot.messagesSent == 1) "message" else "messages"
+        appendDebugLog("[${nowTime()}] Stopped Auto Chat ($target, ${snapshot.messagesSent} sent)")
+        return "Auto Chat stopped. $target, ${snapshot.messagesSent} $noun sent."
     }
 
-    private suspend fun analyzeAndReply(
-        chatLines: List<String>,
-        latestPartnerMessage: String,
-        isInitial: Boolean
+    private suspend fun ensurePermissionsReady(): Boolean {
+        val accService = JarvisSystemBridge.getAccessibilityService()
+        val accEnabled = JarvisSystemBridge.isAccessibilityEnabledInSettings(appContext)
+        if (!accEnabled || accService == null) {
+            val reason = if (!accEnabled) "Accessibility permission is OFF" else "Accessibility service needs re-enabling"
+            appendDebugLog("[${nowTime()}] Start failed -> $reason. Opened Settings.")
+            _stateFlow.update { it.copy(isActive = false, lastError = reason) }
+            JarvisSystemBridge.setAutoChatActive(false)
+            notifyStatus(
+                caption = "Turn on Accessibility for Mars first",
+                spoken = "Turn on Accessibility for Mars first"
+            )
+            deviceExecutor.openSystemSettings("accessibility")
+            return false
+        }
+
+        val notifEnabled = JarvisSystemBridge.isNotificationAccessEnabledInSettings(appContext)
+        val notifService = JarvisSystemBridge.getNotificationService()
+        if (!notifEnabled || notifService == null) {
+            val reason = "Notification Access is OFF"
+            appendDebugLog("[${nowTime()}] Start failed -> $reason. Opened Settings.")
+            _stateFlow.update { it.copy(isActive = false, lastError = reason) }
+            JarvisSystemBridge.setAutoChatActive(false)
+            notifyStatus(
+                caption = "Turn on Notification Access for Mars first",
+                spoken = "Turn on Notification Access for Mars first so I can read incoming messages."
+            )
+            deviceExecutor.openSystemSettings("notification_access")
+            return false
+        }
+        return true
+    }
+
+    private fun activateSession(
+        appScope: AutoChatAppScope,
+        pinnedContactName: String,
+        pinnedAppPackage: String,
+        displayContact: String,
+        displayAppLabel: String,
+        displayAppPackage: String,
+        isGroupChat: Boolean
     ) {
-        val current = _stateFlow.value
-        if (!current.isActive) return
+        watchJob?.cancel()
+        synchronized(dedupLock) {
+            answeredMessageIds.clear()
+            answeredContentKeys.clear()
+            sentRepliesHistory.clear()
+        }
+        lastReplySentAtByConvo.clear()
+        recentHistoryByConvo.clear()
 
-        val prompt = """
-            Analyze these last visible messages from an open chat on ${current.appLabel} (contact hint: ${current.contactName}):
-            ${chatLines.joinToString("\n") { "- $it" }}
+        val replyToAll = replyToAllProvider()
+        val initialSubtitle = when {
+            isGroupChat && !replyToAll -> "Waiting for mention in group..."
+            else -> "Waiting for new notifications..."
+        }
 
-            Tasks:
-            1. Detect the chat partner's primary language (e.g., Nigerian Pidgin, English, Yoruba, Igbo, Hausa, French, etc.).
-            2. Detect their tone/energy (casual, playful, serious, romantic, formal, etc.), emoji usage, slang, and typical length.
-            3. Craft a natural next reply in THAT EXACT same language, tone, slang, and emoji style so it feels completely natural.
-            Return ONLY JSON:
-            {
-              "contactName": "Detected partner name or ${current.contactName}",
-              "language": "Detected language",
-              "tone": "Detected tone",
-              "styleSummary": "Short 3-5 word summary e.g. Pidgin Casual Playful",
-              "reply": "The exact reply message to send"
-            }
-        """.trimIndent()
-
-        val raw = runCatching {
-            aiManager.generateWithProviderRouting(
-                systemPrompt = "You are Mars Jarvis in Auto Chat Mode. Strictly match the chat partner's language and style.",
-                userMessage = prompt,
-                maxTokens = 400
+        _stateFlow.update { prev ->
+            AutoChatUiState(
+                isActive = true,
+                contactName = displayContact,
+                appLabel = displayAppLabel,
+                appPackage = displayAppPackage,
+                messagesSent = 0,
+                appScope = appScope,
+                pinnedContactName = pinnedContactName,
+                pinnedAppPackage = pinnedAppPackage,
+                isGroupChat = isGroupChat,
+                replyToAllInGroup = replyToAll,
+                statusSubtitle = initialSubtitle,
+                lastError = null,
+                debugLog = prev.debugLog
             )
-        }.onFailure { err ->
-            if (err is CancellationException) throw err
-            Log.w(AUTO_CHAT_TAG, "Auto chat analysis failed: ${err.message}")
-        }.getOrNull() ?: return
+        }
+        JarvisSystemBridge.setAutoChatActive(true)
 
-        val parsed = AutoChatParser.parseAnalysisJson(raw)
-        val replyText = parsed?.reply?.trim().orEmpty().ifBlank { raw.trim() }
-        if (replyText.isBlank()) return
+        val targetDesc = if (displayContact.isNotBlank()) {
+            "$displayContact on $displayAppLabel"
+        } else {
+            displayAppLabel
+        }
+        appendDebugLog("[${nowTime()}] Started -> Watching $targetDesc via notifications")
 
-        val refinedName = parsed?.contactName?.trim().orEmpty().ifBlank { current.contactName }
-        val lang = parsed?.language?.trim().orEmpty().ifBlank { current.detectedLanguage }
-        val tone = parsed?.tone?.trim().orEmpty().ifBlank { current.detectedTone }
-        val style = parsed?.styleSummary?.trim().orEmpty().ifBlank { "$lang • $tone" }
-
-        _stateFlow.value = _stateFlow.value.copy(
-            contactName = refinedName,
-            detectedLanguage = lang,
-            detectedTone = tone,
-            styleSummary = style,
-            lastPartnerMessage = latestPartnerMessage
-        )
-
-        val sent = typeAndSendOnScreen(replyText, null)
-        if (sent) {
-            recordSentMessage(replyText)
-            val statusText = if (isInitial) {
-                "Auto Chat ON: $refinedName ($style)"
+        // Speak ONCE on startup, then stay completely quiet (no Listening -> Speaking loop)
+        val spoken = if (displayContact.isNotBlank()) {
+            if (isGroupChat && !replyToAll) {
+                "Auto Chat started for $displayContact on $displayAppLabel. Waiting for a mention."
             } else {
-                "Replied to $refinedName"
+                "Auto Chat started with $displayContact on $displayAppLabel."
             }
-            val spoken = if (isInitial) {
-                "Auto Chat active with $refinedName on ${current.appLabel} in $lang."
-            } else null
-            onStatusUpdate(statusText, spoken, isInitial)
+        } else {
+            "Auto Chat started for $displayAppLabel."
+        }
+        notifyStatus(caption = "", spoken = spoken)
+
+        // Notification Listener ONLY — zero screen scanning, zero screenshots, zero polling loop
+        watchJob = bgScope.launch {
+            JarvisSystemBridge.incomingMessageEvents.collect { info ->
+                if (!_stateFlow.value.isActive) return@collect
+                launch {
+                    handleIncomingNotification(info)
+                }
+            }
         }
     }
 
-    private suspend fun generateReplyAndSend(
-        recentLines: List<String>,
-        latestIncoming: String,
-        notifKeyForFallback: String?
-    ): Boolean {
-        val current = _stateFlow.value
-        if (!current.isActive) return false
+    private suspend fun handleIncomingNotification(info: ActiveNotificationInfo) {
+        val state = _stateFlow.value
+        if (!state.isActive) return
+        if (info.appPackage == appContext.packageName || !info.isMessageLike) return
+        if (info.isFromSelf) return
 
-        val prompt = """
-            You are continuing a live chat with ${current.contactName} on ${current.appLabel}.
-            Locked Style Profile: Language = ${current.detectedLanguage}, Tone = ${current.detectedTone} (${current.styleSummary}).
-            IMPORTANT: Stay in ${current.detectedLanguage} and keep the same vibe/length unless ${current.contactName} clearly switched to a different language in this latest message.
-            Your last reply was: "${current.lastMarsReply}"
-            Latest messages / incoming text:
-            ${recentLines.joinToString("\n") { "- $it" }}
+        val rawText = info.text.trim()
+        if (rawText.isBlank()) return
 
-            Write ONE natural next reply only. Return ONLY JSON:
-            {
-              "language": "${current.detectedLanguage} or new language ONLY if partner switched",
-              "tone": "${current.detectedTone}",
-              "reply": "Exact message to send"
+        // Match pinned app/contact if started inside a specific chat, otherwise match chosen app scope
+        if (state.pinnedAppPackage.isNotBlank()) {
+            if (!isSameAppFamily(info.appPackage, state.pinnedAppPackage)) return
+        } else if (!AutoChatPolicy.matchesScope(info.appPackage, state.appScope)) {
+            return
+        }
+
+        val sender = info.senderName.ifBlank { info.title }.trim()
+        val displayTarget = if (info.isGroupConversation && info.conversationTitle.isNotBlank()) {
+            info.conversationTitle.trim()
+        } else {
+            sender.ifBlank { info.appLabel }
+        }
+
+        if (state.pinnedContactName.isNotBlank()) {
+            val pin = state.pinnedContactName.trim()
+            val matchesTarget = displayTarget.contains(pin, ignoreCase = true) ||
+                pin.contains(displayTarget, ignoreCase = true) ||
+                info.title.contains(pin, ignoreCase = true) ||
+                info.conversationTitle.contains(pin, ignoreCase = true)
+            if (!matchesTarget) return
+        }
+
+        val msgId = AutoChatPolicy.buildMessageId(info)
+        val contentKey = AutoChatPolicy.buildContentDedupKey(info)
+        if (isAlreadyAnsweredOrOwnEcho(msgId, contentKey, rawText)) return
+
+        val friendlyApp = AutoChatParser.friendlyAppLabel(info.appPackage, info.appLabel)
+        val tier = AutoChatPolicy.classifyApp(info.appPackage, info.appLabel, info.canDirectReply)
+
+        when (tier) {
+            AutoChatAppReplyTier.BLOCKED_SECURE -> {
+                markAnswered(msgId, contentKey)
+                appendDebugLog(
+                    AutoChatPolicy.formatDebugEntry(nowTime(), sender, rawText, "Blocked (banking/secure app)")
+                )
+                return
             }
-        """.trimIndent()
+            AutoChatAppReplyTier.READ_ONLY_OTHER -> {
+                markAnswered(msgId, contentKey)
+                appendDebugLog(
+                    AutoChatPolicy.formatDebugEntry(nowTime(), sender, rawText, "Read only ($friendlyApp)")
+                )
+                return
+            }
+            AutoChatAppReplyTier.FULL_AUTO_REPLY,
+            AutoChatAppReplyTier.TRY_SOCIAL_REPLY -> Unit
+        }
 
-        val raw = runCatching {
-            aiManager.generateWithProviderRouting(
-                systemPrompt = "You are Mars Jarvis in Auto Chat Mode. Reply naturally matching the locked chat language and tone.",
-                userMessage = prompt,
-                maxTokens = 300
+        if (AutoChatPolicy.isSensitiveOtpOrBankAlert(rawText)) {
+            markAnswered(msgId, contentKey)
+            appendDebugLog(
+                AutoChatPolicy.formatDebugEntry(nowTime(), sender, rawText, "Skipped (sensitive OTP/bank alert)")
             )
-        }.onFailure { err ->
-            if (err is CancellationException) throw err
-        }.getOrNull() ?: return false
+            return
+        }
 
-        val parsed = AutoChatParser.parseAnalysisJson(raw)
-        val reply = parsed?.reply?.trim().orEmpty().ifBlank { raw.trim() }
-        if (reply.isBlank()) return false
+        val isGroup = info.isGroupConversation || (state.pinnedContactName.isNotBlank() && state.isGroupChat)
+        val convoKey = "${info.appPackage.lowercase(Locale.US)}|${displayTarget.lowercase(Locale.US)}"
+        appendConversationHistory(convoKey, "$sender: $rawText")
 
-        val newLang = parsed?.language?.trim().orEmpty().ifBlank { current.detectedLanguage }
-        val newTone = parsed?.tone?.trim().orEmpty().ifBlank { current.detectedTone }
-        _stateFlow.value = _stateFlow.value.copy(
-            detectedLanguage = newLang,
-            detectedTone = newTone,
-            lastPartnerMessage = latestIncoming
+        // Update banner to show real contact/group and app name
+        _stateFlow.update { cur ->
+            if (!cur.isActive) cur
+            else cur.copy(
+                contactName = displayTarget,
+                appLabel = friendlyApp,
+                appPackage = info.appPackage,
+                isGroupChat = isGroup,
+                lastPartnerMessage = rawText
+            )
+        }
+
+        // Group vs 1-on-1 rule
+        val replyToAll = _stateFlow.value.replyToAllInGroup
+        val shouldReply = AutoChatPolicy.shouldReplyToGroupMessage(
+            isGroupConversation = isGroup,
+            replyToAllInGroup = replyToAll,
+            messageText = rawText,
+            isReplyToSelf = info.isReplyToSelf,
+            operatorName = operatorNameProvider(),
+            selfDisplayName = info.selfDisplayName,
+            wakeWord = wakeWordProvider()
+        )
+        if (!shouldReply) {
+            markAnswered(msgId, contentKey)
+            _stateFlow.update { cur ->
+                if (!cur.isActive) cur else cur.copy(statusSubtitle = "Waiting for mention in group...")
+            }
+            appendDebugLog(
+                AutoChatPolicy.formatDebugEntry(nowTime(), sender, rawText, "Waiting for mention in group (skipped)")
+            )
+            return
+        }
+
+        // Reserve immediately so duplicate notification reposts during the 3s cooldown cannot double-reply
+        markAnswered(msgId, contentKey)
+        val arrivedAtMs = SystemClock.elapsedRealtime()
+        _stateFlow.update { cur ->
+            if (!cur.isActive) cur else cur.copy(statusSubtitle = "Replying in 3s...")
+        }
+
+        // Generate ONE short reply (max 2 sentences) immediately in parallel with the 3-second cooldown
+        val generated = generateShortReply(
+            appLabel = friendlyApp,
+            chatName = displayTarget,
+            senderName = sender,
+            isGroup = isGroup,
+            latestMessage = rawText,
+            recentLines = snapshotConversationHistory(convoKey)
+        )
+        val replyText = generated.getOrElse { err ->
+            val reason = (err.localizedMessage ?: err.message ?: "AI error").take(64)
+            Log.w(AUTO_CHAT_TAG, "Reply generation failed: $reason")
+            _stateFlow.update { cur ->
+                if (!cur.isActive) cur else cur.copy(lastError = reason, statusSubtitle = "Reply failed")
+            }
+            appendDebugLog(
+                AutoChatPolicy.formatDebugEntry(nowTime(), sender, rawText, "AI failed -> Sent: No ($reason)")
+            )
+            return
+        }
+        val shortReply = AutoChatPolicy.enforceMaxTwoSentences(replyText)
+        if (shortReply.isBlank()) {
+            appendDebugLog(
+                AutoChatPolicy.formatDebugEntry(nowTime(), sender, rawText, "Empty reply -> Sent: No")
+            )
+            return
+        }
+
+        // Enforce 3-second cooldown after new message (and since last outgoing reply)
+        val elapsedSinceArrival = SystemClock.elapsedRealtime() - arrivedAtMs
+        val waitAfterArrival = (AutoChatPolicy.REPLY_COOLDOWN_MS - elapsedSinceArrival).coerceAtLeast(0L)
+        val elapsedSinceLastSend = SystemClock.elapsedRealtime() - (lastReplySentAtByConvo[convoKey] ?: 0L)
+        val waitAfterLastSend = (AutoChatPolicy.REPLY_COOLDOWN_MS - elapsedSinceLastSend).coerceAtLeast(0L)
+        val totalWaitMs = maxOf(waitAfterArrival, waitAfterLastSend)
+        if (totalWaitMs > 0L) {
+            delay(totalWaitMs)
+        }
+        if (!_stateFlow.value.isActive) return
+
+        // Send via Accessibility Service (1. Tap box -> 2. Type -> 3. Tap Send)
+        val isRestrictedSocial = tier == AutoChatAppReplyTier.TRY_SOCIAL_REPLY
+        rememberSentReply(shortReply)
+        val sendResult = sendMutex.withLock {
+            if (!_stateFlow.value.isActive) {
+                ChatSendResult(false, "Stopped before send")
+            } else {
+                sendReplyToChat(
+                    info = info,
+                    displayTarget = displayTarget,
+                    replyText = shortReply,
+                    isRestrictedSocial = isRestrictedSocial
+                )
+            }
+        }
+
+        if (sendResult.sent) {
+            lastReplySentAtByConvo[convoKey] = SystemClock.elapsedRealtime()
+            appendConversationHistory(convoKey, "You: $shortReply")
+            _stateFlow.update { cur ->
+                if (!cur.isActive) cur
+                else cur.copy(
+                    contactName = displayTarget,
+                    appLabel = friendlyApp,
+                    appPackage = info.appPackage,
+                    messagesSent = cur.messagesSent + 1,
+                    lastMarsReply = shortReply,
+                    lastError = null,
+                    statusSubtitle = if (isGroup && !cur.replyToAllInGroup) {
+                        "Waiting for mention in group..."
+                    } else {
+                        "Replied to $sender"
+                    }
+                )
+            }
+            appendDebugLog(
+                AutoChatPolicy.formatDebugEntry(nowTime(), sender, rawText, "Generated reply -> Sent: Yes")
+            )
+        } else {
+            forgetSentReply(shortReply)
+            val err = sendResult.error ?: if (isRestrictedSocial) "App blocked auto-reply" else "Send failed"
+            _stateFlow.update { cur ->
+                if (!cur.isActive) cur
+                else cur.copy(
+                    lastError = err,
+                    statusSubtitle = "Failed: $err"
+                )
+            }
+            appendDebugLog(
+                AutoChatPolicy.formatDebugEntry(nowTime(), sender, rawText, "Generated reply -> Sent: No ($err)")
+            )
+        }
+    }
+
+    private suspend fun sendReplyToChat(
+        info: ActiveNotificationInfo,
+        displayTarget: String,
+        replyText: String,
+        isRestrictedSocial: Boolean
+    ): ChatSendResult {
+        val acc = JarvisSystemBridge.getAccessibilityService()
+            ?: return ChatSendResult(false, "Accessibility is OFF")
+
+        // Ensure the exact matching chat window is open before typing (so we never reply in the wrong thread)
+        val header = runCatching { acc.getActiveChatHeaderInfo(info.appPackage) }.getOrNull()
+        val sameAppOpen = header != null && isSameAppFamily(header.packageName, info.appPackage)
+        val sameThreadOpen = sameAppOpen && header.chatTitle.isNotBlank() && (
+            header.chatTitle.contains(displayTarget, ignoreCase = true) ||
+                displayTarget.contains(header.chatTitle, ignoreCase = true)
+            )
+        if (!sameThreadOpen) {
+            val opened = JarvisSystemBridge.openNotificationContent(info.key, appContext)
+            if (opened) {
+                delay(620L)
+            }
+        }
+
+        // Primary: Accessibility Service 3-step send (Tap box -> Type -> Tap Send)
+        var result = acc.sendChatMessageViaAccessibility(
+            targetPackage = info.appPackage,
+            replyText = replyText,
+            isRestrictedSocialApp = isRestrictedSocial
         )
 
-        val sent = typeAndSendOnScreen(reply, notifKeyForFallback)
-        if (sent) {
-            recordSentMessage(reply)
-            onStatusUpdate("Auto Chat: Replied to ${current.contactName}", null, false)
-        }
-        return sent
-    }
-
-    private suspend fun typeAndSendOnScreen(text: String, notifKey: String?): Boolean {
-        val acc = JarvisSystemBridge.getAccessibilityService()
-        if (acc != null) {
-            val typed = acc.typeIntoField(text, "message") || acc.typeIntoFocusedField(text)
-            if (typed) {
-                delay(280L)
-                val clickedSend = acc.clickNodeByTarget("Send") || acc.submitImeOrSearchAction()
-                if (clickedSend) return true
+        // Fallback for WhatsApp / Telegram / SMS if chat couldn't open (e.g. screen locked)
+        if (!result.sent && !isRestrictedSocial && info.canDirectReply) {
+            val directSent = JarvisSystemBridge.sendDirectReply(appContext, info.key, replyText)
+            if (directSent) {
+                result = ChatSendResult(true)
             }
         }
-        if (!notifKey.isNullOrBlank()) {
-            return JarvisSystemBridge.sendDirectReply(appContext, notifKey, text)
+        return result
+    }
+
+    private suspend fun generateShortReply(
+        appLabel: String,
+        chatName: String,
+        senderName: String,
+        isGroup: Boolean,
+        latestMessage: String,
+        recentLines: List<String>
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val systemPrompt = "You reply on behalf of the user in a chat app. " +
+            "Write ONE natural, casual reply of at most 2 short sentences. " +
+            "Match the sender's language (use clear natural English by default). " +
+            "Output ONLY the reply text with no quotes, no speaker label, and no JSON."
+
+        val userPrompt = buildString {
+            append("App: ").append(appLabel)
+            append(if (isGroup) " (group: $chatName)" else " (direct chat: $chatName)").append('\n')
+            if (recentLines.size > 1) {
+                append("Recent:\n")
+                recentLines.dropLast(1).forEach { append("- ").append(it).append('\n') }
+            }
+            append("New message from ").append(senderName).append(": \"").append(latestMessage).append("\"\n")
+            append("Reply:")
         }
+
+        runCatching {
+            withTimeout(AutoChatPolicy.AI_REPLY_TIMEOUT_MS) {
+                aiManager.generateWithProviderRouting(
+                    systemPrompt = systemPrompt,
+                    userMessage = userPrompt,
+                    maxTokens = 110,
+                    firebaseBuiltInFallback = {
+                        val model = Firebase.ai.generativeModel(
+                            modelName = AUTO_CHAT_FALLBACK_MODEL,
+                            systemInstruction = content("system") { text(systemPrompt) },
+                            generationConfig = generationConfig {
+                                maxOutputTokens = 140
+                                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+                            }
+                        )
+                        val buf = StringBuilder()
+                        model.generateContentStream(userPrompt).collect { chunk ->
+                            chunk.text?.let { buf.append(it) }
+                        }
+                        buf.toString()
+                    }
+                )
+            }
+        }.onFailure { err ->
+            if (err is CancellationException && err !is kotlinx.coroutines.TimeoutCancellationException) {
+                throw err
+            }
+        }
+    }
+
+    private fun isAlreadyAnsweredOrOwnEcho(msgId: String, contentKey: String, rawText: String): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        val normText = rawText.trim().lowercase(Locale.US)
+        synchronized(dedupLock) {
+            if (answeredMessageIds.contains(msgId)) return true
+            val prevAt = answeredContentKeys[contentKey]
+            if (prevAt != null && now - prevAt < AutoChatPolicy.CONTENT_DEDUP_WINDOW_MS) return true
+            val sentAt = sentRepliesHistory[normText]
+            if (sentAt != null && now - sentAt < 120_000L) return true
+            return false
+        }
+    }
+
+    private fun markAnswered(msgId: String, contentKey: String) {
+        val now = SystemClock.elapsedRealtime()
+        synchronized(dedupLock) {
+            answeredMessageIds.add(msgId)
+            while (answeredMessageIds.size > AutoChatPolicy.MAX_ANSWERED_IDS) {
+                val it = answeredMessageIds.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
+                } else break
+            }
+            answeredContentKeys[contentKey] = now
+            while (answeredContentKeys.size > AutoChatPolicy.MAX_ANSWERED_IDS) {
+                val it = answeredContentKeys.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
+                } else break
+            }
+        }
+    }
+
+    private fun rememberSentReply(reply: String) {
+        val norm = reply.trim().lowercase(Locale.US)
+        if (norm.isEmpty()) return
+        synchronized(dedupLock) {
+            sentRepliesHistory[norm] = SystemClock.elapsedRealtime()
+            while (sentRepliesHistory.size > 24) {
+                val it = sentRepliesHistory.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
+                } else break
+            }
+        }
+    }
+
+    private fun forgetSentReply(reply: String) {
+        val norm = reply.trim().lowercase(Locale.US)
+        synchronized(dedupLock) {
+            sentRepliesHistory.remove(norm)
+        }
+    }
+
+    private fun appendConversationHistory(convoKey: String, line: String) {
+        val deque = recentHistoryByConvo.getOrPut(convoKey) { ArrayDeque(6) }
+        synchronized(deque) {
+            deque.addLast(line.take(180))
+            while (deque.size > 4) deque.removeFirst()
+        }
+        if (recentHistoryByConvo.size > 25) {
+            recentHistoryByConvo.keys.firstOrNull { it != convoKey }?.let { recentHistoryByConvo.remove(it) }
+        }
+    }
+
+    private fun snapshotConversationHistory(convoKey: String): List<String> {
+        val deque = recentHistoryByConvo[convoKey] ?: return emptyList()
+        return synchronized(deque) { deque.toList() }
+    }
+
+    private fun appendDebugLog(entry: String) {
+        _stateFlow.update { cur ->
+            val updated = (cur.debugLog + entry).takeLast(AutoChatPolicy.MAX_DEBUG_LOG_ENTRIES)
+            cur.copy(debugLog = updated)
+        }
+    }
+
+    private fun notifyStatus(caption: String, spoken: String?) {
+        bgScope.launch(Dispatchers.Main.immediate) {
+            onStatusUpdate(caption, spoken, false)
+        }
+    }
+
+    private fun isSameAppFamily(pkgA: String, pkgB: String): Boolean {
+        val a = pkgA.trim().lowercase(Locale.US)
+        val b = pkgB.trim().lowercase(Locale.US)
+        if (a == b) return true
+        if (a.contains("whatsapp") && b.contains("whatsapp")) return true
+        if (a.contains("telegram") && b.contains("telegram")) return true
+        if (a.contains("instagram") && b.contains("instagram")) return true
         return false
     }
 
-    private fun recordSentMessage(reply: String) {
-        val clean = reply.trim()
-        if (clean.isNotBlank()) {
-            sentRepliesHistory.addLast(clean)
-            while (sentRepliesHistory.size > 10) sentRepliesHistory.removeFirst()
+    private fun resolveAppPackageHint(appHint: String): String {
+        val l = appHint.lowercase(Locale.US)
+        return when {
+            l.contains("whatsapp") -> "com.whatsapp"
+            l.contains("telegram") -> "org.telegram.messenger"
+            l.contains("instagram") -> "com.instagram.android"
+            l.contains("tiktok") -> "com.zhiliaoapp.musically"
+            l.contains("messenger") -> "com.facebook.orca"
+            l.contains("snapchat") -> "com.snapchat.android"
+            l.contains("sms") || l.contains("messages") -> "com.google.android.apps.messaging"
+            else -> ""
         }
-        _stateFlow.value = _stateFlow.value.copy(
-            messagesSent = _stateFlow.value.messagesSent + 1,
-            lastMarsReply = clean
-        )
     }
 
-    private fun rememberPartnerMessage(msg: String) {
-        val clean = msg.trim()
-        if (clean.isBlank()) return
-        handledPartnerMessages.addLast(clean)
-        while (handledPartnerMessages.size > 30) handledPartnerMessages.removeFirst()
-    }
-
-    private fun wasAlreadyHandled(msg: String): Boolean {
-        val clean = msg.trim()
-        return handledPartnerMessages.any { it.equals(clean, ignoreCase = true) } ||
-            sentRepliesHistory.any { it.equals(clean, ignoreCase = true) }
+    private fun nowTime(): String {
+        return SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
     }
 }

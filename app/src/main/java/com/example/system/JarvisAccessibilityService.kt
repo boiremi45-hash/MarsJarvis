@@ -2,28 +2,72 @@ package com.example.system
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Path
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import java.util.Locale
 import kotlin.coroutines.resume
 
+data class ActiveChatHeaderInfo(
+    val packageName: String,
+    val chatTitle: String,
+    val isLikelyGroup: Boolean
+)
+
+data class ChatSendResult(
+    val sent: Boolean,
+    val error: String? = null,
+    val failedStep: String? = null
+)
+
 class JarvisAccessibilityService : AccessibilityService() {
+
+    @Volatile
+    private var lastAutoSnapshotMs: Long = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         JarvisSystemBridge.attachAccessibilityService(this)
-        captureScreenSnapshot()
+        val pkg = rootInActiveWindow?.packageName?.toString().orEmpty()
+        if (pkg.isNotBlank() && !isIgnoredOverlayOrImePackage(pkg)) {
+            JarvisSystemBridge.updateActiveScreenPackage(pkg)
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val pkg = event?.packageName?.toString().orEmpty()
-        if (pkg.isNotBlank() && pkg != packageName) {
-            captureScreenSnapshot(pkg)
+        val ev = event ?: return
+        val pkg = ev.packageName?.toString().orEmpty()
+        if (pkg.isBlank() || isIgnoredOverlayOrImePackage(pkg)) return
+
+        val isWindowChange = ev.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        if (isWindowChange || JarvisSystemBridge.activeScreenPackage.value.isBlank()) {
+            JarvisSystemBridge.updateActiveScreenPackage(pkg)
+        }
+
+        // NEVER scan screen trees in onAccessibilityEvent while Auto Chat is active (Notification Listener only!)
+        if (JarvisSystemBridge.autoChatActive.value) return
+
+        // Even outside Auto Chat, avoid traversing the entire view hierarchy on every scroll/blink event
+        if (isWindowChange) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastAutoSnapshotMs >= AUTO_SNAPSHOT_THROTTLE_MS) {
+                lastAutoSnapshotMs = now
+                captureScreenSnapshot(pkg)
+            }
         }
     }
 
@@ -649,6 +693,371 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     fun typeIntoFocusedField(text: String): Boolean = typeIntoField(text, null)
 
+    /**
+     * Reads ONLY the top toolbar title of the active external app window (never message bubbles)
+     * so the Auto Chat banner shows the real contact or group name instead of "this contact".
+     */
+    fun getActiveChatHeaderInfo(preferredPackage: String = ""): ActiveChatHeaderInfo? {
+        val root = findApplicationRoot(preferredPackage) ?: return null
+        val pkg = root.packageName?.toString().orEmpty()
+        if (pkg.isBlank() || isIgnoredOverlayOrImePackage(pkg)) return null
+
+        val dm = resources.displayMetrics
+        val screenH = dm.heightPixels.coerceAtLeast(800)
+        val screenW = dm.widthPixels.coerceAtLeast(480)
+        val minBottomPx = (screenH * 0.025f).toInt()
+        val maxBottomPx = (screenH * 0.165f).toInt()
+        val maxLeftPx = (screenW * 0.72f).toInt()
+
+        // 1. Check well-known chat-header resource IDs first (fast & exact across WhatsApp/Telegram/IG/SMS)
+        var matchedTitle = ""
+        var matchedSubtitle = ""
+        var visited = 0
+
+        fun inspectKnownIds(node: AccessibilityNodeInfo) {
+            if (visited >= 120 || (matchedTitle.isNotBlank() && matchedSubtitle.isNotBlank())) return
+            visited++
+            val resName = node.viewIdResourceName.orEmpty().substringAfterLast('/').lowercase(Locale.US)
+            if (resName.isNotEmpty()) {
+                val txt = node.text?.toString()?.trim().orEmpty()
+                if (txt.isNotBlank()) {
+                    if (matchedTitle.isBlank() && HEADER_TITLE_IDS.any { resName == it || resName.endsWith(it) }) {
+                        if (isPlausibleChatTitle(txt)) matchedTitle = txt
+                    } else if (matchedSubtitle.isBlank() && HEADER_SUBTITLE_IDS.any { resName == it || resName.endsWith(it) }) {
+                        matchedSubtitle = txt
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                inspectKnownIds(child)
+            }
+        }
+        inspectKnownIds(root)
+
+        // 2. Fallback: inspect visible top-toolbar text nodes only (never message area)
+        if (matchedTitle.isBlank() || matchedSubtitle.isBlank()) {
+            data class HeaderCandidate(val text: String, val top: Int, val left: Int, val height: Int)
+            val candidates = mutableListOf<HeaderCandidate>()
+            val rect = Rect()
+            var count = 0
+            fun scanToolbar(node: AccessibilityNodeInfo) {
+                if (count >= 160 || candidates.size >= 8) return
+                count++
+                if (!node.isVisibleToUser) return
+                node.getBoundsInScreen(rect)
+                if (rect.top > maxBottomPx) return
+                val txt = node.text?.toString()?.trim().orEmpty()
+                if (txt.length in 2..48 &&
+                    !node.isEditable &&
+                    rect.bottom >= minBottomPx &&
+                    rect.bottom <= maxBottomPx &&
+                    rect.left <= maxLeftPx
+                ) {
+                    candidates.add(HeaderCandidate(txt, rect.top, rect.left, rect.height()))
+                }
+                for (i in 0 until node.childCount) {
+                    val child = node.getChild(i) ?: continue
+                    scanToolbar(child)
+                }
+            }
+            scanToolbar(root)
+            val sorted = candidates.sortedWith(compareBy<HeaderCandidate> { it.top / 12 }.thenBy { it.left })
+            for (cand in sorted) {
+                if (matchedTitle.isBlank() && isPlausibleChatTitle(cand.text)) {
+                    matchedTitle = cand.text
+                } else if (matchedSubtitle.isBlank() && !cand.text.equals(matchedTitle, ignoreCase = true)) {
+                    matchedSubtitle = cand.text
+                }
+            }
+        }
+
+        val subLower = matchedSubtitle.lowercase(Locale.US)
+        val isLikelyGroup = subLower.contains(',') ||
+            subLower.contains("member") ||
+            subLower.contains("participant") ||
+            subLower.contains("subscriber") ||
+            subLower.contains("tap here for group") ||
+            subLower.startsWith("you") ||
+            subLower.endsWith("you")
+
+        return ActiveChatHeaderInfo(
+            packageName = pkg,
+            chatTitle = matchedTitle,
+            isLikelyGroup = isLikelyGroup
+        )
+    }
+
+    /**
+     * Auto Chat 3-step Accessibility send:
+     * 1. Tap the message input box (bottom-most visible editable node, skipping search bars)
+     * 2. Type ONE short reply (ACTION_SET_TEXT, with clipboard paste fallback)
+     * 3. Tap the Send button (re-queried after typing because apps swap mic -> send dynamically)
+     */
+    suspend fun sendChatMessageViaAccessibility(
+        targetPackage: String,
+        replyText: String,
+        isRestrictedSocialApp: Boolean = false
+    ): ChatSendResult {
+        val cleanReply = replyText.trim()
+        if (cleanReply.isBlank()) {
+            return ChatSendResult(false, "Reply text was empty", "type")
+        }
+        val blockedMsg = "App blocked auto-reply"
+        val initialRoot = findApplicationRoot(targetPackage)
+            ?: return ChatSendResult(
+                sent = false,
+                error = if (isRestrictedSocialApp) blockedMsg else "Chat window not open",
+                failedStep = "open"
+            )
+
+        // Step 1: Locate & tap the message box
+        val messageBox = findBestMessageInputNode(initialRoot)
+            ?: return ChatSendResult(
+                sent = false,
+                error = if (isRestrictedSocialApp) blockedMsg else "Message box not found",
+                failedStep = "tap_box"
+            )
+
+        val tappedBox = messageBox.performAction(AccessibilityNodeInfo.ACTION_CLICK) ||
+            tryClickUpTree(messageBox) ||
+            run {
+                val r = Rect()
+                messageBox.getBoundsInScreen(r)
+                !r.isEmpty && tapAtCoordinates(r.exactCenterX(), r.exactCenterY())
+            }
+        messageBox.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        if (!tappedBox && !messageBox.isFocused) {
+            return ChatSendResult(
+                sent = false,
+                error = if (isRestrictedSocialApp) blockedMsg else "Could not tap message box",
+                failedStep = "tap_box"
+            )
+        }
+
+        delay(130L)
+
+        // Step 2: Type reply into the message box
+        val activeBox = findApplicationRoot(targetPackage)?.let { r ->
+            r.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
+                ?: findBestMessageInputNode(r)
+        } ?: messageBox
+
+        val setArgs = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, cleanReply)
+        }
+        var typed = activeBox.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
+        if (!typed) {
+            typed = pasteViaClipboardFallback(activeBox, cleanReply)
+        }
+        if (!typed) {
+            return ChatSendResult(
+                sent = false,
+                error = if (isRestrictedSocialApp) blockedMsg else "Could not type into message box",
+                failedStep = "type"
+            )
+        }
+
+        // Step 3: Wait briefly for mic -> Send button swap, then re-query & tap Send
+        var sendNode: AccessibilityNodeInfo? = null
+        for (attempt in 0 until 2) {
+            delay(if (attempt == 0) 190L else 220L)
+            val freshRoot = findApplicationRoot(targetPackage) ?: continue
+            sendNode = findBestSendButtonNode(freshRoot)
+            if (sendNode != null) break
+        }
+        if (sendNode == null) {
+            return ChatSendResult(
+                sent = false,
+                error = if (isRestrictedSocialApp) blockedMsg else "Send button not found",
+                failedStep = "send"
+            )
+        }
+
+        val clickedSend = tryClickUpTree(sendNode) ||
+            run {
+                val r = Rect()
+                sendNode.getBoundsInScreen(r)
+                !r.isEmpty && tapAtCoordinates(r.exactCenterX(), r.exactCenterY())
+            }
+        if (!clickedSend) {
+            return ChatSendResult(
+                sent = false,
+                error = if (isRestrictedSocialApp) blockedMsg else "Could not tap Send button",
+                failedStep = "send"
+            )
+        }
+        return ChatSendResult(sent = true)
+    }
+
+    private suspend fun pasteViaClipboardFallback(node: AccessibilityNodeInfo, text: String): Boolean {
+        return withContext(Dispatchers.Main.immediate) {
+            runCatching {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@runCatching false
+                val previous = cm.primaryClip
+                cm.setPrimaryClip(ClipData.newPlainText("Mars Reply", text))
+                node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                val pasted = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                if (previous != null) {
+                    cm.setPrimaryClip(previous)
+                }
+                pasted
+            }.getOrDefault(false)
+        }
+    }
+
+    private fun findApplicationRoot(targetPackage: String): AccessibilityNodeInfo? {
+        val active = rootInActiveWindow
+        val activePkg = active?.packageName?.toString().orEmpty()
+        if (active != null && activePkg.isNotBlank() && !isIgnoredOverlayOrImePackage(activePkg)) {
+            if (targetPackage.isBlank() || activePkg.equals(targetPackage, ignoreCase = true)) {
+                return active
+            }
+        }
+        val windowList = runCatching { windows }.getOrNull().orEmpty()
+        if (targetPackage.isNotBlank()) {
+            val exact = windowList
+                .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .sortedByDescending { (if (it.isActive) 2 else 0) + (if (it.isFocused) 1 else 0) }
+                .firstNotNullOfOrNull { win ->
+                    win.root?.takeIf { it.packageName?.toString().equals(targetPackage, ignoreCase = true) }
+                }
+            if (exact != null) return exact
+        }
+        val anyApp = windowList
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            .sortedByDescending { (if (it.isActive) 2 else 0) + (if (it.isFocused) 1 else 0) }
+            .firstNotNullOfOrNull { win ->
+                win.root?.takeIf {
+                    val p = it.packageName?.toString().orEmpty()
+                    p.isNotBlank() && !isIgnoredOverlayOrImePackage(p)
+                }
+            }
+        return anyApp ?: active?.takeIf { !isIgnoredOverlayOrImePackage(activePkg) }
+    }
+
+    private fun findBestMessageInputNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val dm = resources.displayMetrics
+        val screenH = dm.heightPixels.coerceAtLeast(800)
+        data class ScoredNode(val node: AccessibilityNodeInfo, val score: Int, val centerY: Int)
+        val matches = mutableListOf<ScoredNode>()
+        val rect = Rect()
+
+        fun scan(node: AccessibilityNodeInfo) {
+            val cls = node.className?.toString().orEmpty()
+            val editableLike = node.isEditable ||
+                cls.contains("EditText", ignoreCase = true) ||
+                cls.contains("AutoCompleteTextView", ignoreCase = true)
+            if (editableLike && node.isEnabled && node.isVisibleToUser) {
+                node.getBoundsInScreen(rect)
+                if (!rect.isEmpty && rect.width() > 40 && rect.height() > 16) {
+                    val resId = node.viewIdResourceName.orEmpty().substringAfterLast('/').lowercase(Locale.US)
+                    val desc = node.contentDescription?.toString()?.lowercase(Locale.US).orEmpty()
+                    val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        node.hintText?.toString()?.lowercase(Locale.US).orEmpty()
+                    } else {
+                        ""
+                    }
+                    val combined = "$resId $desc $hint"
+                    val isSearchField = combined.contains("search") || combined.contains("meta ai")
+                    if (!isSearchField || rect.centerY() > screenH * 0.45f) {
+                        var score = 0
+                        if (rect.centerY() > screenH * 0.35f) score += 40
+                        if (rect.centerY() > screenH * 0.50f) score += 20
+                        if (MESSAGE_INPUT_HINTS.any { combined.contains(it) }) score += 50
+                        if (node.isEditable) score += 20
+                        if (isSearchField) score -= 80
+                        if (node.isFocused) score += 10
+                        matches.add(ScoredNode(node, score, rect.centerY()))
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                scan(child)
+            }
+        }
+        scan(root)
+        return matches.maxWithOrNull(compareBy<ScoredNode> { it.score }.thenBy { it.centerY })?.node
+    }
+
+    private fun findBestSendButtonNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels.coerceAtLeast(480)
+        val screenH = dm.heightPixels.coerceAtLeast(800)
+        data class ScoredNode(val node: AccessibilityNodeInfo, val score: Int, val centerY: Int, val centerX: Int)
+        val matches = mutableListOf<ScoredNode>()
+        val rect = Rect()
+
+        fun scan(node: AccessibilityNodeInfo) {
+            if (!node.isEditable && node.isEnabled && node.isVisibleToUser) {
+                val resId = node.viewIdResourceName.orEmpty().substringAfterLast('/').lowercase(Locale.US)
+                val text = node.text?.toString()?.trim()?.lowercase(Locale.US).orEmpty()
+                val desc = node.contentDescription?.toString()?.trim()?.lowercase(Locale.US).orEmpty()
+                val combined = "$resId $text $desc"
+
+                val hasForbidden = SEND_EXCLUDE_HINTS.any { combined.contains(it) } ||
+                    resId.contains("sender")
+                if (!hasForbidden && (node.isClickable || node.parent?.isClickable == true)) {
+                    val exactLabel = text in SEND_EXACT_LABELS || desc in SEND_EXACT_LABELS
+                    val startsSend = desc.startsWith("send") || text == "send"
+                    val idMatch = resId == "send" || SEND_RESOURCE_IDS.any { resId == it || (it.length > 4 && resId.contains(it)) }
+                    if (exactLabel || startsSend || idMatch) {
+                        node.getBoundsInScreen(rect)
+                        if (!rect.isEmpty && rect.width() >= 12 && rect.height() >= 12) {
+                            var score = 0
+                            if (idMatch) score += 60
+                            if (exactLabel) score += 45
+                            if (startsSend) score += 25
+                            if (rect.centerY() > screenH * 0.32f) score += 35
+                            if (rect.centerX() > screenW * 0.50f) score += 25
+                            if (node.isClickable) score += 15
+                            matches.add(ScoredNode(node, score, rect.centerY(), rect.centerX()))
+                        }
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                scan(child)
+            }
+        }
+        scan(root)
+        return matches.maxWithOrNull(
+            compareBy<ScoredNode> { it.score }.thenBy { it.centerY }.thenBy { it.centerX }
+        )?.node
+    }
+
+    private fun isIgnoredOverlayOrImePackage(pkg: String): Boolean {
+        val lower = pkg.lowercase(Locale.US)
+        return pkg == packageName ||
+            lower == "com.android.systemui" ||
+            lower.contains("inputmethod") ||
+            lower.contains("honeyboard") ||
+            lower.contains("swiftkey") ||
+            lower.contains("gboard")
+    }
+
+    private fun isPlausibleChatTitle(text: String): Boolean {
+        val clean = text.trim()
+        if (clean.length !in 2..48) return false
+        val lower = clean.lowercase(Locale.US)
+        if (lower in HEADER_CHROME_IGNORE) return false
+        if (lower.startsWith("last seen") ||
+            lower.startsWith("tap here for") ||
+            lower.startsWith("ask meta ai") ||
+            lower.endsWith(" online") ||
+            lower == "online" ||
+            lower == "typing..." ||
+            lower.endsWith("typing...") ||
+            lower.contains(" unread")
+        ) {
+            return false
+        }
+        if (TIME_OR_STATUS_REGEX.matches(clean)) return false
+        return true
+    }
+
     fun runGlobalNavigation(actionName: String): Boolean {
         return when (actionName.lowercase()) {
             "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
@@ -735,5 +1144,59 @@ class JarvisAccessibilityService : AccessibilityService() {
             if (hit != null) return hit
         }
         return null
+    }
+
+    companion object {
+        private const val AUTO_SNAPSHOT_THROTTLE_MS = 2_500L
+
+        private val TIME_OR_STATUS_REGEX = Regex(
+            "^(\\d{1,2}:\\d{2}(\\s?[APap][Mm])?|\\d{1,3}%|5G|4G|LTE|3G|Wi-?Fi|\\d+)$"
+        )
+        private val HEADER_TITLE_IDS = listOf(
+            "conversation_contact_name",
+            "conversation_title",
+            "row_thread_header_title",
+            "header_title",
+            "toolbar_title",
+            "action_bar_title",
+            "title_text_view",
+            "tv_title",
+            "chat_title",
+            "contact_name",
+            "name_text_view",
+            "recipient_name"
+        )
+        private val HEADER_SUBTITLE_IDS = listOf(
+            "conversation_contact_status",
+            "toolbar_subtitle",
+            "header_subtitle",
+            "subtitle_text_view",
+            "tv_subtitle"
+        )
+        private val HEADER_CHROME_IGNORE = setOf(
+            "whatsapp", "whatsapp business", "telegram", "instagram", "tiktok", "messages",
+            "messenger", "chats", "chat", "updates", "status", "calls", "communities",
+            "channels", "archived", "locked chats", "navigate up", "back", "search",
+            "call", "voice call", "video call", "more options", "camera", "new chat",
+            "settings", "meta ai", "direct", "inbox", "requests", "notes", "all",
+            "unread", "favorites", "favourites", "groups", "contacts", "close", "info"
+        )
+        private val MESSAGE_INPUT_HINTS = listOf(
+            "entry", "message", "msg", "composer", "compose", "input", "chat",
+            "reply", "sms_compose", "send_message", "text_box", "write", "type"
+        )
+        private val SEND_RESOURCE_IDS = listOf(
+            "send", "send_btn", "send_button", "btn_send", "send_message_button",
+            "row_thread_composer_button_send", "direct_thread_send", "chat_send",
+            "im_send", "message_send", "send_icon", "compose_send", "send_message_button_icon"
+        )
+        private val SEND_EXACT_LABELS = setOf(
+            "send", "send message", "send sms", "send mms", "send reply", "reply", "post"
+        )
+        private val SEND_EXCLUDE_HINTS = listOf(
+            "voice", "record", "mic", "audio", "money", "pay", "gift", "photo",
+            "image", "gallery", "location", "attach", "camera", "emoji", "sticker",
+            "gif", "video note", "like", "heart", "wave", "thumbs"
+        )
     }
 }

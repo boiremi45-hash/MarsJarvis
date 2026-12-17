@@ -193,6 +193,7 @@ fun OrbitalCoreVisualizer(
     showFaceWhenEligible: Boolean = true,
     isWorking: Boolean = false,
     isThinkingYellow: Boolean = false,
+    isStaticPaused: Boolean = false,
     onClick: (() -> Unit)? = null
 ) {
     val resolvedSize = size ?: orbConfig.orbSizeDp.dp
@@ -232,7 +233,8 @@ fun OrbitalCoreVisualizer(
                     alertPulse = false,
                     config = orbConfig,
                     showFaceWhenIdleOrSpeaking = showFaceWhenEligible,
-                    isThinkingYellow = isThinkingYellow
+                    isThinkingYellow = isThinkingYellow,
+                    isStaticPaused = isStaticPaused
                 )
             },
             modifier = Modifier.matchParentSize()

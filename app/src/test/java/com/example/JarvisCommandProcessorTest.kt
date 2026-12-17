@@ -13,6 +13,7 @@ import com.example.ai.UniversalCommandPlanner
 import com.example.ai.UniversalPlanStep
 import com.example.ai.UniversalVerb
 import com.example.ai.VideoCommandLearner
+import com.example.data.model.AutoChatAppScope
 import com.example.data.model.JarvisSettings
 import com.example.data.model.JarvisMemoryData
 import com.example.data.model.LearnedActionStep
@@ -24,8 +25,13 @@ import com.example.data.repository.FloatingOrbBackground
 import com.example.data.repository.OrbBorderColorOption
 import com.example.data.repository.OrbSizePreset
 import com.example.data.repository.OrbVisualConfig
+import com.example.system.ActiveNotificationInfo
+import com.example.system.AutoChatAppReplyTier
 import com.example.system.AutoChatCommand
 import com.example.system.AutoChatParser
+import com.example.system.AutoChatPolicy
+import com.example.system.AutoChatUiState
+import com.example.system.NotificationMessageParser
 import com.example.system.TaskCheckpointHelper
 import com.example.ui.components.ParticleFaceView
 import com.example.voice.AppSection
@@ -892,5 +898,227 @@ class JarvisCommandProcessorTest {
         assertFalse(JarvisCommandProcessor.isHideOrbPhrase("how to hide files on android", "tony"))
         assertTrue(JarvisCommandProcessor.isShowOrbPhrase("Show orb", "tony"))
         assertTrue(JarvisCommandProcessor.isShowOrbPhrase("Mars show orb", "tony"))
+    }
+
+    @Test
+    fun notificationMessageParser_extractsGroupsSelfRepliesAndSkipsNoise() {
+        val waGroup = NotificationMessageParser.parse(
+            rawTitle = "Editors hub (3 messages): Paul",
+            rawText = "You can't understand",
+            appLabel = "WhatsApp",
+            postTime = 1000L
+        )
+        assertTrue(waGroup.isGroupConversation)
+        assertEquals("Editors hub", waGroup.conversationTitle)
+        assertEquals("Paul", waGroup.senderName)
+        assertEquals("You can't understand", waGroup.text)
+        assertFalse(waGroup.isFromSelf)
+        assertFalse(waGroup.isSystemNoise)
+
+        val tgGroup = NotificationMessageParser.parse(
+            rawTitle = "Paul (Editors hub)",
+            rawText = "Hey team",
+            appLabel = "Telegram"
+        )
+        assertTrue(tgGroup.isGroupConversation)
+        assertEquals("Editors hub", tgGroup.conversationTitle)
+        assertEquals("Paul", tgGroup.senderName)
+
+        // 1-on-1 message containing a colon must NOT be misparsed as "Sender: body"
+        val oneOnOneColon = NotificationMessageParser.parse(
+            rawTitle = "Paul",
+            rawText = "Note: call me later",
+            appLabel = "WhatsApp"
+        )
+        assertFalse(oneOnOneColon.isGroupConversation)
+        assertEquals("Paul", oneOnOneColon.senderName)
+        assertEquals("Note: call me later", oneOnOneColon.text)
+
+        val igDm = NotificationMessageParser.parse(
+            rawTitle = "Instagram",
+            rawText = "Ada: are you free?",
+            appLabel = "Instagram"
+        )
+        assertEquals("Ada", igDm.senderName)
+        assertEquals("are you free?", igDm.text)
+
+        val selfMsg = NotificationMessageParser.parse(
+            rawTitle = "Paul",
+            rawText = "You: on my way",
+            selfDisplayName = "Tony",
+            appLabel = "WhatsApp"
+        )
+        assertTrue(selfMsg.isFromSelf)
+
+        val replyToSelf = NotificationMessageParser.parse(
+            rawTitle = "Editors hub: Paul",
+            rawText = "Sure thing",
+            rawSubText = "Paul replied to your message",
+            appLabel = "WhatsApp"
+        )
+        assertTrue(replyToSelf.isReplyToSelf)
+
+        assertTrue(NotificationMessageParser.parse("WhatsApp", "Checking for new messages").isSystemNoise)
+        assertTrue(NotificationMessageParser.parse("WhatsApp", "2 new messages").isSystemNoise)
+        assertTrue(NotificationMessageParser.parse("WhatsApp", "3 messages from 2 chats").isSystemNoise)
+    }
+
+    @Test
+    fun autoChatPolicy_enforcesScopesSecurityGroupRulesDedupAndFormatting() {
+        // App scopes
+        assertTrue(AutoChatPolicy.matchesScope("com.whatsapp", AutoChatAppScope.WHATSAPP))
+        assertTrue(AutoChatPolicy.matchesScope("com.whatsapp.w4b", AutoChatAppScope.WHATSAPP))
+        assertFalse(AutoChatPolicy.matchesScope("org.telegram.messenger", AutoChatAppScope.WHATSAPP))
+        assertTrue(AutoChatPolicy.matchesScope("org.telegram.messenger", AutoChatAppScope.TELEGRAM))
+        assertTrue(AutoChatPolicy.matchesScope("com.instagram.android", AutoChatAppScope.INSTAGRAM))
+        assertTrue(AutoChatPolicy.matchesScope("com.zhiliaoapp.musically", AutoChatAppScope.ALL_APPS))
+        assertFalse(AutoChatPolicy.matchesScope("", AutoChatAppScope.ALL_APPS))
+
+        // App tiers & banking/secure blocklist
+        assertEquals(AutoChatAppReplyTier.FULL_AUTO_REPLY, AutoChatPolicy.classifyApp("com.whatsapp"))
+        assertEquals(AutoChatAppReplyTier.FULL_AUTO_REPLY, AutoChatPolicy.classifyApp("com.whatsapp.w4b"))
+        assertEquals(AutoChatAppReplyTier.FULL_AUTO_REPLY, AutoChatPolicy.classifyApp("org.telegram.messenger"))
+        assertEquals(AutoChatAppReplyTier.FULL_AUTO_REPLY, AutoChatPolicy.classifyApp("com.google.android.apps.messaging"))
+        assertEquals(AutoChatAppReplyTier.TRY_SOCIAL_REPLY, AutoChatPolicy.classifyApp("com.instagram.android"))
+        assertEquals(AutoChatAppReplyTier.TRY_SOCIAL_REPLY, AutoChatPolicy.classifyApp("com.zhiliaoapp.musically"))
+        assertEquals(AutoChatAppReplyTier.READ_ONLY_OTHER, AutoChatPolicy.classifyApp("com.google.android.gm"))
+        assertEquals(AutoChatAppReplyTier.BLOCKED_SECURE, AutoChatPolicy.classifyApp("com.opay.wallet"))
+        assertEquals(AutoChatAppReplyTier.BLOCKED_SECURE, AutoChatPolicy.classifyApp("com.kudabank.app"))
+        assertEquals(AutoChatAppReplyTier.BLOCKED_SECURE, AutoChatPolicy.classifyApp("com.paypal.android.p2pmobile"))
+        assertEquals(AutoChatAppReplyTier.BLOCKED_SECURE, AutoChatPolicy.classifyApp("com.google.android.apps.authenticator2"))
+        assertEquals(AutoChatAppReplyTier.BLOCKED_SECURE, AutoChatPolicy.classifyApp("com.teamapt.moniepoint"))
+
+        // Sensitive OTP / bank alert guard
+        assertTrue(AutoChatPolicy.isSensitiveOtpOrBankAlert("Your verification code is 482910"))
+        assertTrue(AutoChatPolicy.isSensitiveOtpOrBankAlert("Debit alert: N5,000. Avail bal: N20,000"))
+        assertFalse(AutoChatPolicy.isSensitiveOtpOrBankAlert("See you at 5pm"))
+
+        // Group vs 1-on-1 rule
+        assertTrue(
+            AutoChatPolicy.shouldReplyToGroupMessage(
+                isGroupConversation = false,
+                replyToAllInGroup = false,
+                messageText = "Hey there",
+                isReplyToSelf = false,
+                operatorName = "Tony"
+            )
+        )
+        assertFalse(
+            AutoChatPolicy.shouldReplyToGroupMessage(
+                isGroupConversation = true,
+                replyToAllInGroup = false,
+                messageText = "Anyone free later?",
+                isReplyToSelf = false,
+                operatorName = "Tony"
+            )
+        )
+        assertFalse(
+            AutoChatPolicy.shouldReplyToGroupMessage(
+                isGroupConversation = true,
+                replyToAllInGroup = false,
+                messageText = "Antonio is coming",
+                isReplyToSelf = false,
+                operatorName = "Tony"
+            )
+        )
+        assertTrue(
+            AutoChatPolicy.shouldReplyToGroupMessage(
+                isGroupConversation = true,
+                replyToAllInGroup = false,
+                messageText = "Hey @Tony check this",
+                isReplyToSelf = false,
+                operatorName = "Tony"
+            )
+        )
+        assertTrue(
+            AutoChatPolicy.shouldReplyToGroupMessage(
+                isGroupConversation = true,
+                replyToAllInGroup = false,
+                messageText = "Can tony send the file?",
+                isReplyToSelf = false,
+                operatorName = "Tony"
+            )
+        )
+        assertTrue(
+            AutoChatPolicy.shouldReplyToGroupMessage(
+                isGroupConversation = true,
+                replyToAllInGroup = false,
+                messageText = "Okay cool",
+                isReplyToSelf = true,
+                operatorName = "Tony"
+            )
+        )
+        assertTrue(
+            AutoChatPolicy.shouldReplyToGroupMessage(
+                isGroupConversation = true,
+                replyToAllInGroup = true,
+                messageText = "Random group message",
+                isReplyToSelf = false,
+                operatorName = "Tony"
+            )
+        )
+
+        // Max 2 sentences with decimal preservation & wrapper stripping
+        assertEquals(
+            "Send 2.5 units. Thanks!",
+            AutoChatPolicy.enforceMaxTwoSentences("Reply: \"Send **2.5** units. Thanks! Extra sentence here.\"")
+        )
+
+        // Dedup message ID uses stable messageTimestamp over volatile postTime
+        val msgA = ActiveNotificationInfo(
+            key = "0|com.whatsapp|1|null|100",
+            appPackage = "com.whatsapp",
+            appLabel = "WhatsApp",
+            title = "Paul",
+            text = "Hello",
+            postTime = 1_000L,
+            senderName = "Paul",
+            messageTimestamp = 5_000L
+        )
+        val msgAReposted = msgA.copy(postTime = 9_999L)
+        val msgB = msgA.copy(messageTimestamp = 6_000L)
+        assertEquals(AutoChatPolicy.buildMessageId(msgA), AutoChatPolicy.buildMessageId(msgAReposted))
+        assertNotEquals(AutoChatPolicy.buildMessageId(msgA), AutoChatPolicy.buildMessageId(msgB))
+
+        // Debug log format
+        assertEquals(
+            "[13:52:01] Saw message from Paul: 'You can't understand' -> Generated reply -> Sent: Yes",
+            AutoChatPolicy.formatDebugEntry(
+                timeLabel = "13:52:01",
+                sender = "Paul",
+                messagePreview = "You can't understand",
+                detail = "Generated reply -> Sent: Yes"
+            )
+        )
+    }
+
+    @Test
+    fun autoChatParserAndUiState_parseNewCommandsAndBuildBannerText() {
+        assertEquals(AutoChatCommand.SetReplyToAllInGroup(true), AutoChatParser.parseCommand("Reply to all in this group"))
+        assertEquals(AutoChatCommand.SetReplyToAllInGroup(false), AutoChatParser.parseCommand("Reply only to mentions"))
+        assertEquals(AutoChatCommand.StartCurrentScreen, AutoChatParser.parseCommand("Chat this group for me"))
+        assertEquals(AutoChatCommand.StartAppScope(null), AutoChatParser.parseCommand("Start auto chat"))
+        assertEquals(AutoChatCommand.StartAppScope(AutoChatAppScope.WHATSAPP), AutoChatParser.parseCommand("Chat for me in WhatsApp"))
+        assertEquals(AutoChatCommand.StartAppScope(AutoChatAppScope.TELEGRAM), AutoChatParser.parseCommand("Chat for me in Telegram"))
+        assertEquals(AutoChatCommand.StartAppScope(AutoChatAppScope.INSTAGRAM), AutoChatParser.parseCommand("Chat for me in Instagram"))
+        assertEquals(AutoChatCommand.StartAppScope(AutoChatAppScope.ALL_APPS), AutoChatParser.parseCommand("Chat for me in All Apps"))
+
+        val activeGroup = AutoChatUiState(
+            isActive = true,
+            contactName = "Editors hub",
+            appLabel = "WhatsApp",
+            messagesSent = 1,
+            isGroupChat = true,
+            replyToAllInGroup = false
+        )
+        assertEquals("Chatting Editors hub on WhatsApp - 1 sent", activeGroup.bannerHeadline)
+        assertEquals("Waiting for mention in group...", activeGroup.bannerSubtitle)
+
+        val waitingScope = AutoChatUiState(
+            isActive = true,
+            appScope = AutoChatAppScope.TELEGRAM,
+            messagesSent = 0
+        )
+        assertEquals("Waiting for messages in Telegram - 0 sent", waitingScope.bannerHeadline)
     }
 }

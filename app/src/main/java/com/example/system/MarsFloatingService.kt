@@ -748,16 +748,18 @@ class MarsFloatingService : Service() {
         val working = state.isPlanRunning ||
             state.isStorageScanning ||
             state.aiRoutingState != AiRoutingState.Idle
+        val autoChatStatic = state.autoChatState.isActive
         orbView?.updateState(
             isListeningYellow = listeningYellow,
             isSpeaking = speakingGreen,
-            isWorking = working,
+            isWorking = working && !autoChatStatic,
             minimized = minimized,
-            rms = if (minimized) 0f else controller.rmsLevel.value,
-            alertPulse = state.floatingOrbAlertPulse,
+            rms = if (minimized || autoChatStatic) 0f else controller.rmsLevel.value,
+            alertPulse = state.floatingOrbAlertPulse && !autoChatStatic,
             config = state.orbConfig,
             showFaceWhenIdleOrSpeaking = true,
-            isThinkingYellow = thinkingYellow
+            isThinkingYellow = thinkingYellow,
+            isStaticPaused = autoChatStatic
         )
     }
 
@@ -782,7 +784,8 @@ class MarsFloatingService : Service() {
         rmsCollectJob?.cancel()
         rmsCollectJob = serviceScope.launch {
             controller.rmsLevel.collect { rms ->
-                orbView?.setRmsLevel(if (isMinimized) 0f else rms)
+                val pauseOrb = isMinimized || controller.uiState.value.autoChatState.isActive
+                orbView?.setRmsLevel(if (pauseOrb) 0f else rms)
             }
         }
         serviceScope.launch {
@@ -933,7 +936,12 @@ class MarsFloatingService : Service() {
             append(isOrbMenuOpen).append("|")
             append(state.autoChatState.isActive).append(":")
             append(state.autoChatState.contactName).append(":")
-            append(state.autoChatState.messagesSent).append("|")
+            append(state.autoChatState.appLabel).append(":")
+            append(state.autoChatState.appScope.name).append(":")
+            append(state.autoChatState.messagesSent).append(":")
+            append(state.autoChatState.isGroupChat).append(":")
+            append(state.autoChatState.replyToAllInGroup).append(":")
+            append(state.autoChatState.statusSubtitle).append("|")
             append(state.isLiveScreenSharing).append("|")
             append(state.liveScreenObservation).append("|")
             append(state.screenSuggestions.joinToString(",") { "${it.number}:${it.label}" }).append("|")
@@ -1071,10 +1079,17 @@ class MarsFloatingService : Service() {
             setTypeface(typeface, Typeface.BOLD)
         })
         textCol.addView(TextView(this).apply {
-            text = "Chatting ${autoChat.contactName} on ${autoChat.appLabel} • ${autoChat.messagesSent} sent"
+            text = autoChat.bannerHeadline
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        textCol.addView(TextView(this).apply {
+            text = autoChat.bannerSubtitle
+            setTextColor(Color.rgb(200, 200, 200))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         })
         val stopBtn = buildActionButton(
@@ -1085,6 +1100,12 @@ class MarsFloatingService : Service() {
             density = density
         ) {
             controller.stopAutoChat()
+        }.apply {
+            val touchPx = (48f * density).toInt()
+            minHeight = touchPx
+            minimumHeight = touchPx
+            minWidth = touchPx
+            minimumWidth = touchPx
         }
         row.addView(dot)
         row.addView(textCol)

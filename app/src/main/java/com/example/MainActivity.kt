@@ -881,6 +881,7 @@ private fun SecondaryOrbCaptionStrip(
             orbConfig = uiState.orbConfig,
             isWorking = uiState.isPlanRunning || uiState.isStorageScanning || uiState.isLiveScreenSharing || uiState.isConversationModeActive || isThinking,
             isThinkingYellow = isThinking,
+            isStaticPaused = uiState.autoChatState.isActive,
             onClick = onOrbClick
         )
         TypewriterOrbCaption(caption = uiState.liveActionCaption)
@@ -939,6 +940,7 @@ private fun JarvisSectionContent(
                 onDismissMessageAlert = viewModel::dismissMessageAlert,
                 onOpenLearnedSkills = viewModel::openLearnedSkillsTab,
                 onStopAutoChat = viewModel::stopAutoChat,
+                onClearAutoChatDebugLog = viewModel::clearAutoChatDebugLog,
                 onOpenDrawer = onOpenDrawer
             )
 
@@ -1012,7 +1014,8 @@ private fun JarvisSectionContent(
                 onExecuteCommand = viewModel::executeTextCommand,
                 onClearHistory = viewModel::clearConversations,
                 onRequestAudioPermission = onRequestAudioPermission,
-                onStopAutoChat = viewModel::stopAutoChat
+                onStopAutoChat = viewModel::stopAutoChat,
+                onClearAutoChatDebugLog = viewModel::clearAutoChatDebugLog
             )
 
             AppSection.SETTINGS -> SettingsScreen(
@@ -1040,7 +1043,14 @@ private fun JarvisSectionContent(
                 onUpdateFloatingOrbBackground = viewModel::updateFloatingOrbBackground,
                 onUpdateShowOrbOnLockScreen = viewModel::updateShowOrbOnLockScreen,
                 onResetOrbDefaults = viewModel::resetOrbDefaults,
-                onTestVoice = viewModel::testVoice
+                onTestVoice = viewModel::testVoice,
+                onSelectAutoChatScope = viewModel::updateAutoChatAppScope,
+                onToggleAutoChatReplyToAll = viewModel::setAutoChatReplyToAllInGroup,
+                onStartAutoChat = viewModel::startAutoChatForSelectedScope,
+                onStopAutoChat = viewModel::stopAutoChat,
+                onOpenAccessibilitySettings = { viewModel.openSettingsPanel("accessibility") },
+                onOpenNotificationSettings = { viewModel.openSettingsPanel("notification_access") },
+                onClearAutoChatDebugLog = viewModel::clearAutoChatDebugLog
             )
         }
     }

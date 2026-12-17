@@ -68,6 +68,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.model.AssistantVoicePersona
+import com.example.data.model.AutoChatAppScope
 import com.example.data.model.JarvisSettings
 import com.example.data.repository.AiProviderPreference
 import com.example.data.repository.ApiKeyRepository
@@ -75,6 +76,7 @@ import com.example.data.repository.FloatingOrbBackground
 import com.example.data.repository.OrbBorderColorOption
 import com.example.data.repository.OrbSizePreset
 import com.example.data.repository.OrbVisualConfig
+import com.example.ui.components.AutoChatSettingsCard
 import com.example.ui.components.HudGlassCard
 import com.example.ui.components.OrbitalCoreVisualizer
 import com.example.ui.theme.ArcCyan
@@ -128,6 +130,13 @@ fun SettingsScreen(
     onUpdateShowOrbOnLockScreen: (Boolean) -> Unit = {},
     onResetOrbDefaults: () -> Unit = {},
     onTestVoice: (AssistantVoicePersona) -> Unit = {},
+    onSelectAutoChatScope: (AutoChatAppScope) -> Unit = {},
+    onToggleAutoChatReplyToAll: (Boolean) -> Unit = {},
+    onStartAutoChat: () -> Unit = {},
+    onStopAutoChat: () -> Unit = {},
+    onOpenAccessibilitySettings: () -> Unit = {},
+    onOpenNotificationSettings: () -> Unit = {},
+    onClearAutoChatDebugLog: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -591,7 +600,8 @@ fun SettingsScreen(
                         size = previewSizeDp,
                         orbConfig = orbConfig,
                         showFaceWhenEligible = !previewListeningBall,
-                        isWorking = previewListeningBall
+                        isWorking = previewListeningBall,
+                        isStaticPaused = uiState.autoChatState.isActive
                     )
                 }
                 Spacer(modifier = Modifier.height(6.dp))
@@ -1241,6 +1251,24 @@ fun SettingsScreen(
                     )
                 }
             }
+        }
+
+        // Auto Chat Configuration, App Scope Picker & Last-3 Debug Log
+        item {
+            AutoChatSettingsCard(
+                autoChatState = uiState.autoChatState,
+                selectedScope = AutoChatAppScope.fromStored(settings.autoChatAppScope),
+                replyToAllInGroup = settings.autoChatReplyToAllInGroup,
+                accessibilityEnabled = uiState.accessibilityEnabled,
+                notificationAccessEnabled = uiState.notificationAccessEnabled,
+                onSelectScope = onSelectAutoChatScope,
+                onToggleReplyToAll = onToggleAutoChatReplyToAll,
+                onStartAutoChat = onStartAutoChat,
+                onStopAutoChat = onStopAutoChat,
+                onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                onOpenNotificationSettings = onOpenNotificationSettings,
+                onClearDebugLog = onClearAutoChatDebugLog
+            )
         }
 
         // Local jarvis_data.json Storage & Portability

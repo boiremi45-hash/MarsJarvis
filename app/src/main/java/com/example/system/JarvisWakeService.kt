@@ -38,6 +38,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -227,29 +229,34 @@ class JarvisWakeService : Service() {
 
     private fun observePreferencesAndSpeechLocks() {
         serviceScope.launch {
-            controller.uiState.collect { state ->
-                val latestWake = state.memory.settings.wakeWord.trim().lowercase().ifBlank { "tony" }
-                val latestPassive = state.memory.settings.continuousListening
-                var changed = false
-                if (latestWake != currentWakeWord) {
-                    currentWakeWord = latestWake
-                    changed = true
+            controller.uiState
+                .map { state ->
+                    state.memory.settings.wakeWord.trim().lowercase().ifBlank { "tony" } to
+                        state.memory.settings.continuousListening
                 }
-                if (latestPassive != isPassiveMode && !isStopped) {
-                    applyPassiveModeState(latestPassive)
-                    changed = false
+                .distinctUntilChanged()
+                .collect { (latestWake, latestPassive) ->
+                    var changed = false
+                    if (latestWake != currentWakeWord) {
+                        currentWakeWord = latestWake
+                        changed = true
+                    }
+                    if (latestPassive != isPassiveMode && !isStopped) {
+                        applyPassiveModeState(latestPassive)
+                        changed = false
+                    }
+                    if (changed) {
+                        updateNotification()
+                    }
                 }
-                if (changed) {
-                    updateNotification()
-                }
-            }
         }
 
         serviceScope.launch {
             JarvisSystemBridge.ttsSpeaking.collect { speaking ->
                 if (isStopped) return@collect
                 if (speaking) {
-                    cooldownUntilElapsedMs = SystemClock.elapsedRealtime() + 600L
+                    val ttsCooldown = if (JarvisSystemBridge.autoChatActive.value) 1_600L else 1_200L
+                    cooldownUntilElapsedMs = SystemClock.elapsedRealtime() + ttsCooldown
                     stopSilentMicMonitor()
                     teardownVerifierRecognizer()
                     SilentSpeechAudioController.ensureUnmutedNow(this@JarvisWakeService)
@@ -370,7 +377,12 @@ class JarvisWakeService : Service() {
                 }
             } else {
                 // Ordinary speech or ambient noise without wake word -> stay completely silent with cooldown
-                cooldownUntilElapsedMs = SystemClock.elapsedRealtime() + NON_WAKE_COOLDOWN_MS
+                val waitCooldown = if (JarvisSystemBridge.autoChatActive.value) {
+                    AUTO_CHAT_NON_WAKE_COOLDOWN_MS
+                } else {
+                    NON_WAKE_COOLDOWN_MS
+                }
+                cooldownUntilElapsedMs = SystemClock.elapsedRealtime() + waitCooldown
             }
         }
     }
@@ -918,6 +930,7 @@ class JarvisWakeService : Service() {
         private const val END_OF_BURST_SILENCE_FRAMES = 7
         private const val MIN_SPEECH_RMS = 580.0
         private const val NON_WAKE_COOLDOWN_MS = 1_800L
+        private const val AUTO_CHAT_NON_WAKE_COOLDOWN_MS = 4_500L
 
         const val ACTION_START_OR_UPDATE = "com.example.action.START_WAKE_SERVICE"
         const val ACTION_SET_PASSIVE_MODE = "com.example.action.SET_PASSIVE_MODE"

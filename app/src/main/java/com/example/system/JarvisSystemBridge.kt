@@ -1,5 +1,6 @@
 package com.example.system
 
+import android.app.ActivityOptions
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.RemoteInput
@@ -7,8 +8,10 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -26,7 +29,15 @@ data class ActiveNotificationInfo(
     val text: String,
     val postTime: Long,
     val isMessageLike: Boolean = false,
-    val canDirectReply: Boolean = false
+    val canDirectReply: Boolean = false,
+    val notificationId: Int = 0,
+    val senderName: String = "",
+    val conversationTitle: String = "",
+    val selfDisplayName: String = "",
+    val isGroupConversation: Boolean = false,
+    val isFromSelf: Boolean = false,
+    val isReplyToSelf: Boolean = false,
+    val messageTimestamp: Long = postTime
 )
 
 data class NotificationReplyHandle(
@@ -80,8 +91,14 @@ object JarvisSystemBridge {
     private val _activeNotifications = MutableStateFlow<List<ActiveNotificationInfo>>(emptyList())
     val activeNotifications: StateFlow<List<ActiveNotificationInfo>> = _activeNotifications.asStateFlow()
 
-    private val _incomingMessageEvents = MutableSharedFlow<ActiveNotificationInfo>(extraBufferCapacity = 16)
+    private val _incomingMessageEvents = MutableSharedFlow<ActiveNotificationInfo>(
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
     val incomingMessageEvents: SharedFlow<ActiveNotificationInfo> = _incomingMessageEvents.asSharedFlow()
+
+    private val _autoChatActive = MutableStateFlow(false)
+    val autoChatActive: StateFlow<Boolean> = _autoChatActive.asStateFlow()
 
     private val _flashlightOn = MutableStateFlow(false)
     val flashlightOn: StateFlow<Boolean> = _flashlightOn.asStateFlow()
@@ -185,6 +202,16 @@ object JarvisSystemBridge {
 
     fun getScreenCaptureService(): JarvisScreenCaptureService? = screenCaptureServiceRef?.get()
 
+    fun setAutoChatActive(active: Boolean) {
+        _autoChatActive.value = active
+    }
+
+    fun updateActiveScreenPackage(packageName: String) {
+        if (packageName.isNotBlank() && _activeScreenPackage.value != packageName) {
+            _activeScreenPackage.value = packageName
+        }
+    }
+
     fun updateScreenSnapshot(packageName: String, lines: List<String>) {
         if (packageName.isNotBlank()) {
             _activeScreenPackage.value = packageName
@@ -221,13 +248,27 @@ object JarvisSystemBridge {
         }.getOrDefault(false)
     }
 
-    fun openNotificationContent(key: String): Boolean {
+    @Suppress("DEPRECATION")
+    fun openNotificationContent(key: String, context: Context? = null): Boolean {
         val handle = notificationHandles[key] ?: return false
         val pi = handle.contentIntent ?: return false
         return runCatching {
-            pi.send()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val options = ActivityOptions.makeBasic()
+                options.setPendingIntentBackgroundActivityStartMode(
+                    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                )
+                pi.send(context, 0, null, null, null, null, options.toBundle())
+            } else {
+                pi.send()
+            }
             true
-        }.getOrDefault(false)
+        }.getOrElse {
+            runCatching {
+                pi.send()
+                true
+            }.getOrDefault(false)
+        }
     }
 
     fun setFlashlightState(on: Boolean) {

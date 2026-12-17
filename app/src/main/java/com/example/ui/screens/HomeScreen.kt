@@ -74,6 +74,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.ai.ScreenSuggestionOption
 import com.example.ai.SuggestedReplyOption
+import com.example.ui.components.AutoChatStatusBanner
 import com.example.ui.components.CommandInputBar
 import com.example.ui.components.HudGlassCard
 import com.example.ui.components.IncomingMessageAlertCard
@@ -129,6 +130,7 @@ fun HomeScreen(
     onDismissMessageAlert: () -> Unit,
     onOpenLearnedSkills: () -> Unit = {},
     onStopAutoChat: () -> Unit = {},
+    onClearAutoChatDebugLog: () -> Unit = {},
     onOpenDrawer: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -312,55 +314,18 @@ fun HomeScreen(
             }
         }
 
-        // Persistent Auto Chat Mode Banner
-        if (uiState.autoChatState.isActive) {
+        // Persistent Auto Chat Mode Banner + Last-3 Debug Log
+        if (uiState.autoChatState.isActive || uiState.autoChatState.debugLog.isNotEmpty()) {
             item {
-                HudGlassCard(
-                    borderColor = GoldPrimary,
-                    modifier = Modifier.testTag("home_autochat_banner")
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Text(
-                                text = "MARS AUTO CHAT ON",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = GoldPrimary
-                            )
-                            Text(
-                                text = "Chatting ${uiState.autoChatState.contactName.ifBlank { "contact" }} on ${uiState.autoChatState.appLabel.ifBlank { "chat" }} • ${uiState.autoChatState.messagesSent} sent",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = TextPrimary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "Language: ${uiState.autoChatState.detectedLanguage} • Say 'Mars stop' or tap Stop",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = TextSecondary
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Button(
-                            onClick = onStopAutoChat,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = GoldPrimary,
-                                contentColor = ObsidianVoid
-                            ),
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("home_stop_autochat_button")
-                        ) {
-                            Text("Stop Auto Chat", maxLines = 1)
-                        }
-                    }
-                }
+                AutoChatStatusBanner(
+                    autoChatState = uiState.autoChatState,
+                    onStopAutoChat = onStopAutoChat,
+                    onClearDebugLog = onClearAutoChatDebugLog,
+                    accentColor = GoldPrimary,
+                    stopContainerColor = GoldPrimary,
+                    bannerTestTag = "home_autochat_banner",
+                    stopTestTag = "home_stop_autochat_button"
+                )
             }
         }
 
@@ -381,6 +346,7 @@ fun HomeScreen(
                     orbConfig = uiState.orbConfig,
                     isWorking = isWorking,
                     isThinkingYellow = isThinking,
+                    isStaticPaused = uiState.autoChatState.isActive,
                     onClick = onPushToTalk
                 )
 

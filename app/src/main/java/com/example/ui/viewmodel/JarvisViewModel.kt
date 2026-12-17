@@ -10,6 +10,7 @@ import com.example.ai.SuggestedReplyOption
 import com.example.ai.UniversalExecutionPlan
 import com.example.ai.UniversalPlanStep
 import com.example.data.model.AssistantVoicePersona
+import com.example.data.model.AutoChatAppScope
 import com.example.data.model.JarvisMemoryData
 import com.example.data.model.JarvisSettings
 import com.example.data.model.TaskPriority
@@ -302,6 +303,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun resetOrbDefaults() = controller.resetOrbDefaults()
 
     // 9. Auto Chat & Memory Actions
+    fun startAutoChatForSelectedScope() = controller.startAutoChatForSelectedScope()
+    fun updateAutoChatAppScope(scope: AutoChatAppScope) = controller.updateAutoChatAppScope(scope)
+    fun setAutoChatReplyToAllInGroup(enabled: Boolean) = controller.setAutoChatReplyToAllInGroup(enabled)
+    fun clearAutoChatDebugLog() = controller.clearAutoChatDebugLog()
     fun stopAutoChat() = controller.stopAutoChat()
     fun forgetEverything() = controller.forgetEverything()
 }
