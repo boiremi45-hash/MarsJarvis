@@ -10,6 +10,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -26,21 +27,27 @@ object OpenRouterClient {
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
+    private val sharedPool = ConnectionPool(5, 5, TimeUnit.MINUTES)
+
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
+            .connectionPool(sharedPool)
+            .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(35, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
             .callTimeout(40, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .build()
     }
 
     private val streamHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
+            .connectionPool(sharedPool)
+            .connectTimeout(6, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
             .callTimeout(0, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(true)
             .build()
     }
 
@@ -249,7 +256,7 @@ object OpenRouterClient {
                     val err = extractOpenRouterError(rawBody, response.code, response.message)
                     throw IllegalStateException(err)
                 }
-                val reader = response.body?.charStream()?.buffered()
+                val reader = response.body?.charStream()?.buffered(256)
                     ?: throw IllegalStateException("OpenRouter returned an empty stream.")
                 while (isActive) {
                     val line = reader.readLine() ?: break

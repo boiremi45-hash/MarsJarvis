@@ -110,12 +110,14 @@ fun VoiceConsoleScreen(
                         color = ArcCyan
                     )
 
+                    val isThinking = uiState.aiRoutingState == AiRoutingState.Processing
                     OrbitalCoreVisualizer(
                         activationState = effectiveOrbState,
                         rmsLevel = uiState.rmsLevel,
                         size = uiState.orbConfig.orbSizeDp.coerceIn(80, 220).dp,
                         orbConfig = uiState.orbConfig,
-                        isWorking = isListening || uiState.isPlanRunning,
+                        isWorking = isListening || uiState.isPlanRunning || isThinking,
+                        isThinkingYellow = isThinking,
                         onClick = {
                             if (uiState.voiceActivationState == VoiceActivationState.LISTENING_COMMAND) {
                                 onStopPushToTalk()
@@ -127,7 +129,9 @@ fun VoiceConsoleScreen(
 
                     VoiceStatusPill(
                         state = effectiveOrbState,
-                        wakeWord = settings.wakeWord
+                        wakeWord = settings.wakeWord,
+                        isThinking = isThinking,
+                        isHoldToTalk = uiState.isHoldToTalkActive
                     )
 
                     val remembered = uiState.rememberedEntityLabel

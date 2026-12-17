@@ -115,6 +115,7 @@ import com.example.ui.theme.SignalEmeraldContainer
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.ui.viewmodel.AiRoutingState
 import com.example.ui.viewmodel.JarvisUiState
 import com.example.ui.viewmodel.JarvisViewModel
 import com.example.voice.AppSection
@@ -212,6 +213,7 @@ fun MarsJarvisApp(
     }
 
     val stopFloatingOrbService: () -> Unit = {
+        MarsFloatingService.cancelRestartAndMarkStopped(context)
         val stopIntent = Intent(context, MarsFloatingService::class.java).apply {
             action = MarsFloatingService.ACTION_STOP
         }
@@ -541,7 +543,8 @@ fun MarsJarvisApp(
     val noteCount = uiState.memory.notes.size
     val pendingTaskCount = uiState.memory.tasks.count { !it.completed }
     val isListening = uiState.voiceActivationState == VoiceActivationState.LISTENING_COMMAND ||
-        uiState.isConversationModeActive
+        uiState.isConversationModeActive ||
+        uiState.isHoldToTalkActive
 
     BoxWithConstraints(
         modifier = Modifier
@@ -726,7 +729,15 @@ fun MarsJarvisApp(
                             activeSection = uiState.activeSection,
                             onSelectSection = viewModel::navigateTo,
                             onCenterMicClick = { requestAudioThenRun { viewModel.triggerPushToTalk() } },
-                            isListening = isListening
+                            isListening = isListening,
+                            onCenterMicHoldStart = {
+                                if (uiState.hasAudioPermission) {
+                                    viewModel.startHoldToTalk()
+                                } else {
+                                    requestAudioThenRun { viewModel.triggerPushToTalk() }
+                                }
+                            },
+                            onCenterMicHoldEnd = { viewModel.releaseHoldToTalk() }
                         )
                     }
                 ) { innerPadding ->
@@ -862,12 +873,14 @@ private fun SecondaryOrbCaptionStrip(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
+        val isThinking = uiState.aiRoutingState == AiRoutingState.Processing
         OrbitalCoreVisualizer(
             activationState = effectiveState,
             rmsLevel = uiState.rmsLevel,
             size = 56.dp,
             orbConfig = uiState.orbConfig,
-            isWorking = uiState.isPlanRunning || uiState.isStorageScanning || uiState.isLiveScreenSharing || uiState.isConversationModeActive,
+            isWorking = uiState.isPlanRunning || uiState.isStorageScanning || uiState.isLiveScreenSharing || uiState.isConversationModeActive || isThinking,
+            isThinkingYellow = isThinking,
             onClick = onOrbClick
         )
         TypewriterOrbCaption(caption = uiState.liveActionCaption)

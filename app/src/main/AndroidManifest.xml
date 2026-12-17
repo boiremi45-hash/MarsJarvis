@@ -131,6 +131,10 @@
                 android:value="Floating draggable green and gold Mars Jarvis orb overlay for cross-app voice control and automation." />
         </service>
 
+        <receiver
+            android:name=".system.MarsOrbRestartReceiver"
+            android:exported="false" />
+
         <service
             android:name=".system.JarvisWakeService"
             android:exported="false"

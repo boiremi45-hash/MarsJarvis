@@ -5,6 +5,7 @@ import com.example.ai.AiResponseCache
 import com.example.ai.AiResponseCacheHelper
 import com.example.ai.ConversationMemoryHelper
 import com.example.ai.ConversationMemorySnapshot
+import com.example.ai.DuplicateCommandGuard
 import com.example.ai.ExplainModeHelper
 import com.example.ai.RememberedEntityType
 import com.example.ai.StreamSpeechBuffer
@@ -26,12 +27,14 @@ import com.example.data.repository.OrbVisualConfig
 import com.example.system.AutoChatCommand
 import com.example.system.AutoChatParser
 import com.example.system.TaskCheckpointHelper
+import com.example.ui.components.ParticleFaceView
 import com.example.voice.AppSection
 import com.example.voice.JarvisCommandProcessor
 import com.example.voice.PhoneDialHelper
 import com.example.voice.TtsCleaner
 import com.example.voice.TtsVoiceOption
 import com.example.voice.TtsVoiceSelector
+import com.example.voice.VoiceTurnGateHelper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -757,5 +760,137 @@ class JarvisCommandProcessorTest {
         assertTrue(defaultSettings.showMousePointer)
         assertTrue(defaultSettings.showExplainHighlight)
         assertTrue(defaultSettings.explainAutoScroll)
+    }
+
+    @Test
+    fun `particle orb is strictly capped at 80 particles and 0_5s cache guard and context classifier work`() {
+        assertEquals(80, ParticleFaceView.MAX_PARTICLES)
+        val total = ParticleFaceView.EYE_PARTICLE_COUNT * 2 +
+            ParticleFaceView.MOUTH_PARTICLE_COUNT +
+            ParticleFaceView.HALO_PARTICLE_COUNT
+        assertEquals(80, total)
+        assertTrue(total <= ParticleFaceView.MAX_PARTICLES)
+
+        assertEquals(500L, AiResponseCacheHelper.CACHE_LOOKUP_TIMEOUT_MS)
+        assertEquals(500L, AiResponseCacheHelper.DUPLICATE_COMMAND_WINDOW_MS)
+
+        val guard = DuplicateCommandGuard(windowMs = 500L)
+        assertFalse(guard.shouldSuppress("What is gravity?", nowMs = 1_000L))
+        assertTrue(guard.shouldSuppress("what is gravity", nowMs = 1_250L))
+        assertTrue(guard.shouldSuppress("Mars, what is gravity!", nowMs = 1_499L))
+        assertFalse(guard.shouldSuppress("What is gravity?", nowMs = 1_500L))
+        assertFalse(guard.shouldSuppress("What is photosynthesis?", nowMs = 1_600L))
+
+        // Pure knowledge questions bypass heavy device/app/contact IPC
+        assertFalse(AiResponseCacheHelper.needsDeviceActionContext("What is the capital of France?"))
+        assertFalse(AiResponseCacheHelper.needsDeviceActionContext("Explain photosynthesis simply"))
+        // Device actions, pronouns, and USSD codes still gather context
+        assertTrue(AiResponseCacheHelper.needsDeviceActionContext("Open YouTube and search for Davido"))
+        assertTrue(AiResponseCacheHelper.needsDeviceActionContext("Call Mom"))
+        assertTrue(AiResponseCacheHelper.needsDeviceActionContext("Dial *312#"))
+        assertTrue(AiResponseCacheHelper.needsDeviceActionContext("What is on my screen?"))
+        assertTrue(AiResponseCacheHelper.needsDeviceActionContext("Play it"))
+
+        // Short first sentence streams immediately for low-latency TTS
+        val shortBuf = StreamSpeechBuffer()
+        val emitted = shortBuf.append("Sure! ")
+        assertEquals(listOf("Sure!"), emitted)
+        val nextEmitted = shortBuf.append("Paris is the capital of France. ")
+        assertEquals(listOf("Paris is the capital of France."), nextEmitted)
+    }
+
+    @Test
+    fun `voice turn gate enforces 1_5s silence, rms guard, hold to talk, segment merge, wait pause, and mars hide`() {
+        assertEquals(1_500L, VoiceTurnGateHelper.SILENCE_COMMIT_DELAY_MS)
+        assertEquals(12_000L, VoiceTurnGateHelper.PAUSE_EXTEND_LISTEN_MS)
+
+        val t0 = 10_000L
+        // Too early (< 1.5s silence)
+        assertFalse(
+            VoiceTurnGateHelper.shouldCommitSpeechTurn(
+                accumulatedText = "Open YouTube",
+                lastSpeechActivityMs = t0,
+                nowMs = t0 + 1_499L,
+                currentNormalizedRms = 0.05f,
+                isHoldToTalkHeld = false
+            )
+        )
+        // Exact 1.5s silence with quiet mic -> commit
+        assertTrue(
+            VoiceTurnGateHelper.shouldCommitSpeechTurn(
+                accumulatedText = "Open YouTube",
+                lastSpeechActivityMs = t0,
+                nowMs = t0 + 1_500L,
+                currentNormalizedRms = 0.10f,
+                isHoldToTalkHeld = false
+            )
+        )
+        // User voice still active (RMS >= threshold) -> NEVER commit
+        assertFalse(
+            VoiceTurnGateHelper.shouldCommitSpeechTurn(
+                accumulatedText = "Open YouTube",
+                lastSpeechActivityMs = t0,
+                nowMs = t0 + 2_500L,
+                currentNormalizedRms = VoiceTurnGateHelper.VOICE_ACTIVE_RMS_THRESHOLD,
+                isHoldToTalkHeld = false
+            )
+        )
+        // Hold-to-talk button still pressed -> NEVER commit
+        assertFalse(
+            VoiceTurnGateHelper.shouldCommitSpeechTurn(
+                accumulatedText = "Open YouTube",
+                lastSpeechActivityMs = t0,
+                nowMs = t0 + 5_000L,
+                currentNormalizedRms = 0f,
+                isHoldToTalkHeld = true
+            )
+        )
+        // Blank text -> NEVER commit
+        assertFalse(
+            VoiceTurnGateHelper.shouldCommitSpeechTurn(
+                accumulatedText = "   ",
+                lastSpeechActivityMs = t0,
+                nowMs = t0 + 5_000L,
+                currentNormalizedRms = 0f,
+                isHoldToTalkHeld = false
+            )
+        )
+
+        // Segment merging across recognizer restarts avoids duplication
+        assertEquals(
+            "Open YouTube search for Davido",
+            VoiceTurnGateHelper.mergeSpeechSegments("Open YouTube", "search for Davido")
+        )
+        assertEquals(
+            "Open YouTube and search for Davido",
+            VoiceTurnGateHelper.mergeSpeechSegments("Open YouTube and", "and search for Davido")
+        )
+        assertEquals(
+            "Open YouTube",
+            VoiceTurnGateHelper.mergeSpeechSegments("Open YouTube", "open youtube")
+        )
+        assertEquals(
+            "Open YouTube search for Davido",
+            VoiceTurnGateHelper.mergeSpeechSegments("Open YouTube", "Open YouTube search for Davido")
+        )
+
+        // Pause / "Wait" / "Hold on" phrases
+        assertTrue(VoiceTurnGateHelper.isPauseHoldOnPhrase("Wait"))
+        assertTrue(VoiceTurnGateHelper.isPauseHoldOnPhrase("Hold on"))
+        assertTrue(VoiceTurnGateHelper.isPauseHoldOnPhrase("Mars, hold on a second!"))
+        assertTrue(VoiceTurnGateHelper.isPauseHoldOnPhrase("Hey Mars wait"))
+        assertFalse(VoiceTurnGateHelper.isPauseHoldOnPhrase("What is the weight of the earth?"))
+        assertFalse(VoiceTurnGateHelper.isPauseHoldOnPhrase("Wait for YouTube to load and tap first video"))
+
+        // Hide / Show orb phrases (including "Mars hide" after wake-trigger stripping)
+        assertTrue(JarvisCommandProcessor.isHideOrbPhrase("Hide Orb", "tony"))
+        assertTrue(JarvisCommandProcessor.isHideOrbPhrase("Mars hide", "tony"))
+        assertTrue(JarvisCommandProcessor.isHideOrbPhrase("Hey Mars, hide!", "tony"))
+        assertTrue(JarvisCommandProcessor.isHideOrbPhrase("mars hide orb", "tony"))
+        assertTrue(JarvisCommandProcessor.isHideOrbPhrase("turn off floating orb", "tony"))
+        assertFalse(JarvisCommandProcessor.isHideOrbPhrase("hide", "tony"))
+        assertFalse(JarvisCommandProcessor.isHideOrbPhrase("how to hide files on android", "tony"))
+        assertTrue(JarvisCommandProcessor.isShowOrbPhrase("Show orb", "tony"))
+        assertTrue(JarvisCommandProcessor.isShowOrbPhrase("Mars show orb", "tony"))
     }
 }

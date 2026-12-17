@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.abs
 
 private const val SPEECH_TAG = "JarvisSpeechManager"
 private const val CODE_11_SERVER_DISCONNECTED = 11
@@ -133,6 +134,110 @@ object TtsVoiceSelector {
     }
 }
 
+/**
+ * Pure JVM-testable turn-taking helper enforcing a true 1.5s silence window,
+ * RMS voice-active gating, hold-to-talk protection, overlap-free segment merging,
+ * and immediate "Wait" / "Hold on" pause detection.
+ */
+object VoiceTurnGateHelper {
+    const val SILENCE_COMMIT_DELAY_MS: Long = 1_500L
+    const val VOICE_ACTIVE_RMS_THRESHOLD: Float = 0.28f
+    const val PAUSE_EXTEND_LISTEN_MS: Long = 12_000L
+    const val HOLD_RELEASE_FLUSH_MS: Long = 450L
+
+    private val whitespaceRegex = Regex("\\s+")
+    private val nonWordRegex = Regex("[^a-z0-9\\s']")
+
+    private val pausePhrases = setOf(
+        "wait",
+        "wait a second",
+        "wait a sec",
+        "wait a minute",
+        "wait a moment",
+        "wait up",
+        "wait please",
+        "please wait",
+        "hold on",
+        "hold on a second",
+        "hold on a sec",
+        "hold on a minute",
+        "hold on a moment",
+        "hold on please",
+        "please hold on",
+        "one second",
+        "one sec",
+        "one moment",
+        "just a second",
+        "just a sec",
+        "just a moment",
+        "give me a second",
+        "give me a sec",
+        "give me a moment",
+        "hang on",
+        "pause"
+    )
+
+    fun shouldCommitSpeechTurn(
+        accumulatedText: String,
+        lastSpeechActivityMs: Long,
+        nowMs: Long,
+        currentNormalizedRms: Float,
+        isHoldToTalkHeld: Boolean,
+        silenceDelayMs: Long = SILENCE_COMMIT_DELAY_MS,
+        voiceRmsThreshold: Float = VOICE_ACTIVE_RMS_THRESHOLD
+    ): Boolean {
+        if (accumulatedText.isBlank()) return false
+        if (isHoldToTalkHeld) return false
+        if (currentNormalizedRms >= voiceRmsThreshold) return false
+        return (nowMs - lastSpeechActivityMs) >= silenceDelayMs
+    }
+
+    fun mergeSpeechSegments(existing: String, incoming: String): String {
+        val left = whitespaceRegex.replace(existing.trim(), " ").trim()
+        val right = whitespaceRegex.replace(incoming.trim(), " ").trim()
+        if (left.isEmpty()) return right
+        if (right.isEmpty()) return left
+
+        val leftLower = left.lowercase(Locale.US)
+        val rightLower = right.lowercase(Locale.US)
+        if (rightLower == leftLower) {
+            return if (right.count { it.isUpperCase() } > left.count { it.isUpperCase() }) right else left
+        }
+        if (rightLower.startsWith("$leftLower ")) return right
+        if (leftLower.endsWith(" $rightLower")) return left
+
+        val leftWords = left.split(' ')
+        val rightWords = right.split(' ')
+        val maxOverlap = minOf(leftWords.size, rightWords.size)
+        var overlap = 0
+        for (k in maxOverlap downTo 1) {
+            var allMatch = true
+            for (i in 0 until k) {
+                if (!leftWords[leftWords.size - k + i].equals(rightWords[i], ignoreCase = true)) {
+                    allMatch = false
+                    break
+                }
+            }
+            if (allMatch) {
+                overlap = k
+                break
+            }
+        }
+        val tail = rightWords.drop(overlap)
+        return if (tail.isEmpty()) left else "$left ${tail.joinToString(" ")}"
+    }
+
+    fun isPauseHoldOnPhrase(rawInput: String, wakeWord: String = "tony"): Boolean {
+        var clean = rawInput.trim().lowercase(Locale.US)
+        if (clean.isEmpty()) return false
+        if (JarvisCommandProcessor.containsAnyWakeTrigger(clean, wakeWord)) {
+            clean = JarvisCommandProcessor.stripAnyWakeTrigger(clean, wakeWord).lowercase(Locale.US)
+        }
+        clean = whitespaceRegex.replace(nonWordRegex.replace(clean, " "), " ").trim()
+        return clean in pausePhrases
+    }
+}
+
 class JarvisSpeechManager(
     private val context: Context,
     private val onTranscript: (transcript: String, isContinuousMode: Boolean) -> Unit,
@@ -159,6 +264,20 @@ class JarvisSpeechManager(
     private var activeListenWindowMs = 5_000L
     private var hasPartialOrSpeechThisTap = false
 
+    // Software 1.5s silence gate + manual hold-to-talk state (timers scheduled on confirmationHandler)
+    @Volatile
+    private var isHoldToTalkHeld = false
+    private var awaitingHoldReleaseFlush = false
+    private var accumulatedUtterance = ""
+    private var currentRecognizerPartial = ""
+    @Volatile
+    private var lastSpeechActivityMs = 0L
+    @Volatile
+    private var currentNormalizedRms = 0f
+    private var lastSilenceRescheduleMs = 0L
+    private var silenceCommitRunnable: Runnable? = null
+    private var holdReleaseFlushRunnable: Runnable? = null
+
     // Chunked TTS session state (ZERO speaking timeout / watchdog — always waits for final onDone)
     @Volatile
     private var isSpeakingSessionActive = false
@@ -181,14 +300,27 @@ class JarvisSpeechManager(
     private var activeListenTimeoutRunnable: Runnable? = null
     private var followUpTimeoutCallback: (() -> Unit)? = null
 
+    @Volatile
     private var isMuted = false
+    @Volatile
     private var currentSpeechRate = 0.95f
+    @Volatile
     private var currentSpeechPitch = 1.0f
+    @Volatile
     private var activeVoicePersona = AssistantVoicePersona.MARS
+    @Volatile
     private var preferredMarsVoiceName = ""
+    @Volatile
     private var preferredLunaVoiceName = ""
+    @Volatile
     private var hasAudioPermission = false
     private var installedVoicesByName: Map<String, Voice> = emptyMap()
+
+    private var lastAppliedVoicePersona: AssistantVoicePersona? = null
+    private var lastAppliedVoiceName: String? = null
+    private var lastAppliedSpeechRate: Float = Float.NaN
+    private var lastAppliedSpeechPitch: Float = Float.NaN
+    private var lastAppliedOfflineOnly: Boolean = false
 
     private val _activationState = MutableStateFlow(VoiceActivationState.IDLE)
     val activationState: StateFlow<VoiceActivationState> = _activationState.asStateFlow()
@@ -199,6 +331,9 @@ class JarvisSpeechManager(
     private val _rmsLevel = MutableStateFlow(0f)
     val rmsLevel: StateFlow<Float> = _rmsLevel.asStateFlow()
 
+    private val _isHoldToTalkActive = MutableStateFlow(false)
+    val isHoldToTalkActive: StateFlow<Boolean> = _isHoldToTalkActive.asStateFlow()
+
     private val _availableVoices = MutableStateFlow<List<TtsVoiceOption>>(emptyList())
     val availableVoices: StateFlow<List<TtsVoiceOption>> = _availableVoices.asStateFlow()
 
@@ -206,7 +341,7 @@ class JarvisSpeechManager(
         get() = SpeechRecognizer.isRecognitionAvailable(context)
 
     val isActivelyCapturingTapSpeech: Boolean
-        get() = isTapSessionActive && isTapRecognizerOpen && !isAwaitingTapRetry
+        get() = isTapSessionActive && (isTapRecognizerOpen || silenceCommitRunnable != null) && !isAwaitingTapRetry
 
     init {
         initTts()
@@ -325,6 +460,18 @@ class JarvisSpeechManager(
         val chosenName = if (persona == AssistantVoicePersona.MARS) marsName else lunaName
         val chosenVoice = chosenName?.let { installedVoicesByName[it] }
 
+        val personaPitch = when (persona) {
+            AssistantVoicePersona.MARS -> (currentSpeechPitch * 0.88f).coerceIn(0.60f, 1.50f)
+            AssistantVoicePersona.LUNA -> (currentSpeechPitch * 1.14f).coerceIn(0.60f, 1.50f)
+        }
+        val safeRate = currentSpeechRate.coerceIn(0.65f, 1.60f)
+        val sameConfig = lastAppliedVoicePersona == persona &&
+            lastAppliedVoiceName == chosenName &&
+            lastAppliedOfflineOnly == offlineOnly &&
+            !lastAppliedSpeechRate.isNaN() && abs(lastAppliedSpeechRate - safeRate) < 0.005f &&
+            !lastAppliedSpeechPitch.isNaN() && abs(lastAppliedSpeechPitch - personaPitch) < 0.005f
+        if (sameConfig) return
+
         if (chosenVoice != null) {
             runCatching { tts.voice = chosenVoice }
             activeVoiceRequiresNetwork = chosenVoice.isNetworkConnectionRequired
@@ -333,15 +480,15 @@ class JarvisSpeechManager(
             activeVoiceRequiresNetwork = false
         }
 
-        val personaPitch = when (persona) {
-            AssistantVoicePersona.MARS -> (currentSpeechPitch * 0.88f).coerceIn(0.60f, 1.50f)
-            AssistantVoicePersona.LUNA -> (currentSpeechPitch * 1.14f).coerceIn(0.60f, 1.50f)
-        }
-        val safeRate = currentSpeechRate.coerceIn(0.65f, 1.60f)
         runCatching {
             tts.setSpeechRate(safeRate)
             tts.setPitch(personaPitch)
         }
+        lastAppliedVoicePersona = persona
+        lastAppliedVoiceName = chosenName
+        lastAppliedSpeechRate = safeRate
+        lastAppliedSpeechPitch = personaPitch
+        lastAppliedOfflineOnly = offlineOnly
     }
 
     private fun handleTtsChunkDone(utteranceId: String?) {
@@ -435,21 +582,29 @@ class JarvisSpeechManager(
         marsVoiceName: String = preferredMarsVoiceName,
         lunaVoiceName: String = preferredLunaVoiceName
     ) {
+        val nextRate = speechRate.coerceIn(0.65f, 1.60f)
+        val nextPitch = speechPitch.coerceIn(0.65f, 1.50f)
         val voiceChanged = activePersona != activeVoicePersona ||
             marsVoiceName != preferredMarsVoiceName ||
             lunaVoiceName != preferredLunaVoiceName
+        val rateOrPitchChanged = abs(nextRate - currentSpeechRate) >= 0.005f ||
+            abs(nextPitch - currentSpeechPitch) >= 0.005f
         isMuted = muted
-        currentSpeechRate = speechRate.coerceIn(0.65f, 1.60f)
-        currentSpeechPitch = speechPitch.coerceIn(0.65f, 1.50f)
+        currentSpeechRate = nextRate
+        currentSpeechPitch = nextPitch
         hasAudioPermission = hasPermission
         activeVoicePersona = activePersona
         preferredMarsVoiceName = marsVoiceName
         preferredLunaVoiceName = lunaVoiceName
 
-        if (ttsReady && !isSpeakingSessionActive) {
-            applyPersonaVoice(activeVoicePersona, offlineOnly = false)
-            if (voiceChanged) {
-                warmUpEngine()
+        if (ttsReady && !isSpeakingSessionActive && (voiceChanged || rateOrPitchChanged)) {
+            mainHandler.post {
+                if (ttsReady && !isSpeakingSessionActive) {
+                    applyPersonaVoice(activeVoicePersona, offlineOnly = false)
+                    if (voiceChanged) {
+                        warmUpEngine()
+                    }
+                }
             }
         }
         if (muted) {
@@ -521,6 +676,7 @@ class JarvisSpeechManager(
                 JarvisSystemBridge.setTtsSpeaking(false)
             }
 
+            resetTurnGateState()
             isPushToTalkActive = true
             isTapSessionActive = true
             isConfirmationListenActive = false
@@ -551,17 +707,17 @@ class JarvisSpeechManager(
                 SilentSpeechAudioController.playWakeChimeOnce(context, isMuted)
             }
 
-            // 5-second listening silence deadline -> cleanly return to Green Face IDLE if no speech
+            // 5-second initial-silence deadline -> NEVER cuts off while user is speaking or pausing mid-sentence
             val tapTimeoutTask = object : Runnable {
                 override fun run() {
-                    if (!isTapSessionActive || isFollowUpSessionActive || isConfirmationListenActive) return
-                    val partial = _partialTranscript.value.trim()
-                    if (partial.isNotBlank()) {
-                        completeTapWithTranscript(partial)
+                    if (!isTapSessionActive || isFollowUpSessionActive || isConfirmationListenActive || isHoldToTalkHeld) return
+                    val now = SystemClock.elapsedRealtime()
+                    if (isUserCurrentlySpeakingOrPaused(now)) {
+                        confirmationHandler.postDelayed(this, 1_000L)
                         return
                     }
                     if (hasPartialOrSpeechThisTap && isTapRecognizerOpen) {
-                        confirmationHandler.postDelayed(this, 3_000L)
+                        confirmationHandler.postDelayed(this, 1_500L)
                         hasPartialOrSpeechThisTap = false
                         return
                     }
@@ -574,12 +730,185 @@ class JarvisSpeechManager(
             // Completely destroy any old SpeechRecognizer instance first
             destroyRecognizerNow()
 
-            val waitMs = if (wasTtsSpeaking) 300L else if (playWakeChime) 180L else 140L
+            val waitMs = if (wasTtsSpeaking) 260L else if (playWakeChime) 150L else 120L
             mainHandler.postDelayed({
                 if (!isTapSessionActive) return@postDelayed
                 startListeningInternal(isContinuous = false, createFresh = true)
             }, waitMs)
         }
+    }
+
+    /**
+     * Manual hold-to-talk: keeps listening continuously across pauses and recognizer restarts
+     * with ZERO auto-cut until [releaseHoldToTalk] is called.
+     */
+    fun startHoldToTalk(hasPermission: Boolean) {
+        hasAudioPermission = hasPermission
+        mainHandler.post {
+            if (!hasPermission) {
+                onErrorMessage("Grant microphone permission to activate voice listening.")
+                return@post
+            }
+            if (!isRecognitionAvailable) {
+                onErrorMessage("Speech recognition service unavailable on this device. Use typed command console.")
+                return@post
+            }
+
+            mainHandler.removeCallbacksAndMessages(null)
+            activeListenTimeoutRunnable?.let { confirmationHandler.removeCallbacks(it) }
+            activeListenTimeoutRunnable = null
+            confirmationTimeoutRunnable?.let { confirmationHandler.removeCallbacks(it) }
+            confirmationTimeoutRunnable = null
+            followUpTimeoutRunnable?.let { confirmationHandler.removeCallbacks(it) }
+            followUpTimeoutRunnable = null
+            followUpTimeoutCallback = null
+
+            val wasTtsSpeaking = isSpeakingSessionActive || JarvisSystemBridge.ttsSpeaking.value || (textToSpeech?.isSpeaking == true)
+            if (wasTtsSpeaking) {
+                clearActiveSpeechSessionState()
+                runCatching { textToSpeech?.stop() }
+                JarvisSystemBridge.setTtsSpeaking(false)
+            }
+
+            resetTurnGateState()
+            isHoldToTalkHeld = true
+            _isHoldToTalkActive.value = true
+            isPushToTalkActive = true
+            isTapSessionActive = true
+            isConfirmationListenActive = false
+            isFollowUpSessionActive = false
+            isTapRecognizerOpen = false
+            isAwaitingTapRetry = false
+            tapRetryCount = 0
+            tapSessionStartMs = SystemClock.elapsedRealtime()
+            hasPartialOrSpeechThisTap = false
+            _partialTranscript.value = ""
+            _rmsLevel.value = 0f
+
+            JarvisSystemBridge.setConversationModeActive(false)
+            JarvisSystemBridge.setManualListeningActive(true)
+            clearActiveSpeechSessionState()
+            _activationState.value = VoiceActivationState.LISTENING_COMMAND
+
+            destroyRecognizerNow()
+            val waitMs = if (wasTtsSpeaking) 220L else 80L
+            mainHandler.postDelayed({
+                if (!isTapSessionActive || !isHoldToTalkHeld) return@postDelayed
+                startListeningInternal(isContinuous = false, createFresh = true)
+            }, waitMs)
+        }
+    }
+
+    fun releaseHoldToTalk() {
+        mainHandler.post {
+            if (!isHoldToTalkHeld && !awaitingHoldReleaseFlush) return@post
+            isHoldToTalkHeld = false
+            _isHoldToTalkActive.value = false
+            awaitingHoldReleaseFlush = true
+            silenceCommitRunnable?.let { confirmationHandler.removeCallbacks(it) }
+            silenceCommitRunnable = null
+
+            if (isTapRecognizerOpen && speechRecognizer != null) {
+                runCatching { speechRecognizer?.stopListening() }
+            }
+
+            holdReleaseFlushRunnable?.let { confirmationHandler.removeCallbacks(it) }
+            val flushTask = Runnable {
+                holdReleaseFlushRunnable = null
+                if (!awaitingHoldReleaseFlush) return@Runnable
+                commitHoldReleaseIfPending("")
+            }
+            holdReleaseFlushRunnable = flushTask
+            confirmationHandler.postDelayed(flushTask, VoiceTurnGateHelper.HOLD_RELEASE_FLUSH_MS)
+        }
+    }
+
+    private fun commitHoldReleaseIfPending(finalSegment: String) {
+        holdReleaseFlushRunnable?.let { confirmationHandler.removeCallbacks(it) }
+        holdReleaseFlushRunnable = null
+        awaitingHoldReleaseFlush = false
+        val mergedWithPartial = VoiceTurnGateHelper.mergeSpeechSegments(
+            accumulatedUtterance,
+            currentRecognizerPartial
+        )
+        val finalText = VoiceTurnGateHelper.mergeSpeechSegments(mergedWithPartial, finalSegment).trim()
+        if (finalText.isNotBlank()) {
+            completeTapWithTranscript(finalText)
+        } else {
+            returnCleanlyToStandby()
+        }
+    }
+
+    private fun isUserCurrentlySpeakingOrPaused(nowMs: Long): Boolean {
+        if (isHoldToTalkHeld) return true
+        if (accumulatedUtterance.isNotBlank() || currentRecognizerPartial.isNotBlank()) return true
+        if (silenceCommitRunnable != null) return true
+        if (currentNormalizedRms >= VoiceTurnGateHelper.VOICE_ACTIVE_RMS_THRESHOLD) return true
+        if (lastSpeechActivityMs > 0L && (nowMs - lastSpeechActivityMs) < VoiceTurnGateHelper.SILENCE_COMMIT_DELAY_MS) {
+            return true
+        }
+        return false
+    }
+
+    private fun scheduleSilenceCommitCheck(nowMs: Long = SystemClock.elapsedRealtime()) {
+        silenceCommitRunnable?.let { confirmationHandler.removeCallbacks(it) }
+        val remaining = (VoiceTurnGateHelper.SILENCE_COMMIT_DELAY_MS - (nowMs - lastSpeechActivityMs))
+            .coerceIn(150L, VoiceTurnGateHelper.SILENCE_COMMIT_DELAY_MS)
+        lastSilenceRescheduleMs = nowMs
+        val task = object : Runnable {
+            override fun run() {
+                if (!isTapSessionActive || isHoldToTalkHeld || awaitingHoldReleaseFlush) {
+                    silenceCommitRunnable = null
+                    return
+                }
+                val combined = VoiceTurnGateHelper.mergeSpeechSegments(
+                    accumulatedUtterance,
+                    currentRecognizerPartial
+                ).trim()
+                if (combined.isBlank()) {
+                    silenceCommitRunnable = null
+                    return
+                }
+                val checkNow = SystemClock.elapsedRealtime()
+                if (VoiceTurnGateHelper.shouldCommitSpeechTurn(
+                        accumulatedText = combined,
+                        lastSpeechActivityMs = lastSpeechActivityMs,
+                        nowMs = checkNow,
+                        currentNormalizedRms = currentNormalizedRms,
+                        isHoldToTalkHeld = isHoldToTalkHeld
+                    )
+                ) {
+                    silenceCommitRunnable = null
+                    completeTapWithTranscript(combined)
+                } else {
+                    val deferMs = if (currentNormalizedRms >= VoiceTurnGateHelper.VOICE_ACTIVE_RMS_THRESHOLD) {
+                        VoiceTurnGateHelper.SILENCE_COMMIT_DELAY_MS
+                    } else {
+                        (VoiceTurnGateHelper.SILENCE_COMMIT_DELAY_MS - (checkNow - lastSpeechActivityMs))
+                            .coerceIn(200L, VoiceTurnGateHelper.SILENCE_COMMIT_DELAY_MS)
+                    }
+                    lastSilenceRescheduleMs = checkNow
+                    confirmationHandler.postDelayed(this, deferMs)
+                }
+            }
+        }
+        silenceCommitRunnable = task
+        confirmationHandler.postDelayed(task, remaining)
+    }
+
+    private fun resetTurnGateState() {
+        silenceCommitRunnable?.let { confirmationHandler.removeCallbacks(it) }
+        silenceCommitRunnable = null
+        holdReleaseFlushRunnable?.let { confirmationHandler.removeCallbacks(it) }
+        holdReleaseFlushRunnable = null
+        isHoldToTalkHeld = false
+        awaitingHoldReleaseFlush = false
+        accumulatedUtterance = ""
+        currentRecognizerPartial = ""
+        lastSpeechActivityMs = 0L
+        currentNormalizedRms = 0f
+        lastSilenceRescheduleMs = 0L
+        _isHoldToTalkActive.value = false
     }
 
     /**
@@ -621,6 +950,7 @@ class JarvisSpeechManager(
 
             val wasTtsSpeaking = false
 
+            resetTurnGateState()
             isFollowUpSessionActive = true
             isConfirmationListenActive = false
             isPushToTalkActive = true
@@ -641,15 +971,14 @@ class JarvisSpeechManager(
 
             val timeoutTask = object : Runnable {
                 override fun run() {
-                    if (!isFollowUpSessionActive) return
-                    val partial = _partialTranscript.value.trim()
-                    if (partial.isNotBlank()) {
-                        completeTapWithTranscript(partial)
+                    if (!isFollowUpSessionActive || isHoldToTalkHeld) return
+                    val now = SystemClock.elapsedRealtime()
+                    if (isUserCurrentlySpeakingOrPaused(now)) {
+                        confirmationHandler.postDelayed(this, 1_000L)
                         return
                     }
                     if (hasPartialOrSpeechThisTap && isTapRecognizerOpen) {
-                        // Give user a short 3.5s grace window if they started talking near second 15
-                        confirmationHandler.postDelayed(this, 3_500L)
+                        confirmationHandler.postDelayed(this, 1_500L)
                         hasPartialOrSpeechThisTap = false
                         return
                     }
@@ -662,7 +991,7 @@ class JarvisSpeechManager(
             confirmationHandler.postDelayed(timeoutTask, timeoutMs)
 
             destroyRecognizerNow()
-            val waitMs = if (wasTtsSpeaking) 280L else 180L
+            val waitMs = if (wasTtsSpeaking) 260L else 150L
             mainHandler.postDelayed({
                 if (!isFollowUpSessionActive) return@postDelayed
                 startListeningInternal(isContinuous = false, createFresh = true)
@@ -677,6 +1006,7 @@ class JarvisSpeechManager(
             followUpTimeoutRunnable?.let { confirmationHandler.removeCallbacks(it) }
             followUpTimeoutRunnable = null
             followUpTimeoutCallback = null
+            resetTurnGateState()
             isFollowUpSessionActive = false
             isConfirmationListenActive = false
             isPushToTalkActive = false
@@ -710,6 +1040,7 @@ class JarvisSpeechManager(
 
             val wasTtsSpeaking = false
 
+            resetTurnGateState()
             isConfirmationListenActive = true
             isPushToTalkActive = true
             isTapSessionActive = true
@@ -738,7 +1069,7 @@ class JarvisSpeechManager(
                 return@post
             }
 
-            val waitMs = if (wasTtsSpeaking) 280L else 180L
+            val waitMs = if (wasTtsSpeaking) 260L else 150L
             mainHandler.postDelayed({
                 if (!isConfirmationListenActive) return@postDelayed
                 startListeningInternal(isContinuous = false, createFresh = true)
@@ -751,6 +1082,7 @@ class JarvisSpeechManager(
             confirmationTimeoutRunnable?.let { confirmationHandler.removeCallbacks(it) }
             confirmationTimeoutRunnable = null
             if (!isConfirmationListenActive && !isTapSessionActive) return@post
+            resetTurnGateState()
             isConfirmationListenActive = false
             isPushToTalkActive = false
             isTapSessionActive = false
@@ -773,6 +1105,7 @@ class JarvisSpeechManager(
             followUpTimeoutRunnable?.let { confirmationHandler.removeCallbacks(it) }
             followUpTimeoutRunnable = null
             followUpTimeoutCallback = null
+            resetTurnGateState()
             isConfirmationListenActive = false
             isFollowUpSessionActive = false
             isPushToTalkActive = false
@@ -964,6 +1297,7 @@ class JarvisSpeechManager(
         followUpTimeoutRunnable = null
         followUpTimeoutCallback = null
 
+        resetTurnGateState()
         isConfirmationListenActive = false
         isFollowUpSessionActive = false
         isPushToTalkActive = false
@@ -1062,36 +1396,117 @@ class JarvisSpeechManager(
             }
 
             override fun onBeginningOfSpeech() {
-                if (isTapSessionActive) {
+                if (isTapSessionActive || isPushToTalkActive) {
                     hasPartialOrSpeechThisTap = true
+                    lastSpeechActivityMs = SystemClock.elapsedRealtime()
+                    if (silenceCommitRunnable != null && !isHoldToTalkHeld && !awaitingHoldReleaseFlush) {
+                        scheduleSilenceCommitCheck(lastSpeechActivityMs)
+                    }
                 }
                 _activationState.value = VoiceActivationState.LISTENING_COMMAND
             }
 
             override fun onRmsChanged(rmsdB: Float) {
                 val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+                currentNormalizedRms = normalized
                 _rmsLevel.value = normalized
+                if ((isTapSessionActive || isPushToTalkActive) &&
+                    normalized >= VoiceTurnGateHelper.VOICE_ACTIVE_RMS_THRESHOLD
+                ) {
+                    val now = SystemClock.elapsedRealtime()
+                    lastSpeechActivityMs = now
+                    hasPartialOrSpeechThisTap = true
+                    if (silenceCommitRunnable != null &&
+                        !isHoldToTalkHeld &&
+                        !awaitingHoldReleaseFlush &&
+                        now - lastSilenceRescheduleMs >= 150L
+                    ) {
+                        scheduleSilenceCommitCheck(now)
+                    }
+                }
             }
 
             override fun onBufferReceived(buffer: ByteArray?) {}
 
             override fun onEndOfSpeech() {
+                currentNormalizedRms = 0f
                 _rmsLevel.value = 0f
             }
 
             override fun onError(error: Int) {
+                currentNormalizedRms = 0f
                 _rmsLevel.value = 0f
                 val wasTapSession = isTapSessionActive || isPushToTalkActive
                 isTapRecognizerOpen = false
 
-                Log.w(SPEECH_TAG, "SpeechRecognizer onError code=$error tapSession=$wasTapSession retry=$tapRetryCount")
+                Log.w(SPEECH_TAG, "SpeechRecognizer onError code=$error tapSession=$wasTapSession held=$isHoldToTalkHeld retry=$tapRetryCount")
 
                 if (wasTapSession) {
-                    val salvagedPartial = _partialTranscript.value.trim()
-                    if (salvagedPartial.isNotBlank() &&
-                        (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT || error == SpeechRecognizer.ERROR_NO_MATCH)
-                    ) {
-                        completeTapWithTranscript(salvagedPartial)
+                    val isTransientConnectError =
+                        error == CODE_11_SERVER_DISCONNECTED || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+
+                    if (awaitingHoldReleaseFlush) {
+                        commitHoldReleaseIfPending("")
+                        return
+                    }
+
+                    if (isHoldToTalkHeld) {
+                        if (currentRecognizerPartial.isNotBlank()) {
+                            accumulatedUtterance = VoiceTurnGateHelper.mergeSpeechSegments(
+                                accumulatedUtterance,
+                                currentRecognizerPartial
+                            )
+                            currentRecognizerPartial = ""
+                            _partialTranscript.value = accumulatedUtterance
+                        }
+                        destroyRecognizerNow()
+                        JarvisSystemBridge.setManualListeningActive(true)
+                        _activationState.value = VoiceActivationState.LISTENING_COMMAND
+                        val restartDelay = if (isTransientConnectError) 400L else 200L
+                        mainHandler.postDelayed({
+                            if (isTapSessionActive && isHoldToTalkHeld) {
+                                startListeningInternal(isContinuous = false, createFresh = true)
+                            }
+                        }, restartDelay)
+                        return
+                    }
+
+                    if (currentRecognizerPartial.isNotBlank()) {
+                        accumulatedUtterance = VoiceTurnGateHelper.mergeSpeechSegments(
+                            accumulatedUtterance,
+                            currentRecognizerPartial
+                        )
+                        currentRecognizerPartial = ""
+                        _partialTranscript.value = accumulatedUtterance
+                    }
+
+                    if (accumulatedUtterance.isNotBlank()) {
+                        if (isConfirmationListenActive || VoiceTurnGateHelper.isPauseHoldOnPhrase(accumulatedUtterance)) {
+                            completeTapWithTranscript(accumulatedUtterance)
+                            return
+                        }
+                        activeListenTimeoutRunnable?.let { confirmationHandler.removeCallbacks(it) }
+                        activeListenTimeoutRunnable = null
+                        followUpTimeoutRunnable?.let { confirmationHandler.removeCallbacks(it) }
+                        followUpTimeoutRunnable = null
+                        destroyRecognizerNow()
+                        _activationState.value = VoiceActivationState.LISTENING_COMMAND
+                        if (silenceCommitRunnable == null) {
+                            val now = SystemClock.elapsedRealtime()
+                            if (lastSpeechActivityMs == 0L) lastSpeechActivityMs = now
+                            if (VoiceTurnGateHelper.shouldCommitSpeechTurn(
+                                    accumulatedText = accumulatedUtterance,
+                                    lastSpeechActivityMs = lastSpeechActivityMs,
+                                    nowMs = now,
+                                    currentNormalizedRms = currentNormalizedRms,
+                                    isHoldToTalkHeld = false
+                                )
+                            ) {
+                                completeTapWithTranscript(accumulatedUtterance)
+                            } else {
+                                scheduleSilenceCommitCheck(now)
+                            }
+                        }
                         return
                     }
 
@@ -1133,8 +1548,6 @@ class JarvisSpeechManager(
                     }
 
                     // Silently retry ONCE after 500ms on error 11 / busy in the same tap session
-                    val isTransientConnectError =
-                        error == CODE_11_SERVER_DISCONNECTED || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
                     if (isTransientConnectError && tapRetryCount < 1) {
                         tapRetryCount++
                         _partialTranscript.value = ""
@@ -1189,67 +1602,135 @@ class JarvisSpeechManager(
             }
 
             override fun onResults(results: Bundle?) {
+                currentNormalizedRms = 0f
                 _rmsLevel.value = 0f
                 val wasTapSession = isTapSessionActive || isPushToTalkActive
                 isTapRecognizerOpen = false
 
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val transcript = matches?.firstOrNull()?.trim().orEmpty()
-                    .ifBlank { _partialTranscript.value.trim() }
-                _partialTranscript.value = ""
+                val recognizerSegment = matches?.firstOrNull()?.trim().orEmpty()
+                    .ifBlank { currentRecognizerPartial.trim() }
 
                 if (wasTapSession) {
-                    if (transcript.isBlank()) {
-                        val elapsedMs = SystemClock.elapsedRealtime() - tapSessionStartMs
-                        if (isConfirmationListenActive && elapsedMs < confirmationDurationMs - 400L) {
-                            destroyRecognizerNow()
-                            _activationState.value = VoiceActivationState.LISTENING_COMMAND
-                            mainHandler.postDelayed({
-                                if (isConfirmationListenActive) {
-                                    startListeningInternal(isContinuous = false, createFresh = true)
-                                }
-                            }, 280L)
-                            return
-                        }
-                        if (isFollowUpSessionActive) {
-                            if (elapsedMs < followUpDurationMs - 450L) {
-                                destroyRecognizerNow()
-                                _activationState.value = VoiceActivationState.LISTENING_COMMAND
-                                mainHandler.postDelayed({
-                                    if (isFollowUpSessionActive) {
-                                        startListeningInternal(isContinuous = false, createFresh = true)
-                                    }
-                                }, 260L)
-                            } else {
-                                val cb = followUpTimeoutCallback
-                                finishFollowUpConversationListening()
-                                cb?.invoke()
-                            }
-                            return
-                        }
-                        if (elapsedMs < 4_200L && tapRetryCount < 1) {
-                            tapRetryCount++
-                            destroyRecognizerNow()
-                            _activationState.value = VoiceActivationState.LISTENING_COMMAND
-                            mainHandler.postDelayed({
-                                if (isTapSessionActive) {
-                                    startListeningInternal(isContinuous = false, createFresh = true)
-                                }
-                            }, 300L)
-                            return
-                        }
-                        returnCleanlyToStandby()
+                    if (awaitingHoldReleaseFlush) {
+                        commitHoldReleaseIfPending(recognizerSegment)
                         return
                     }
-                    completeTapWithTranscript(transcript)
+
+                    val previousPublished = VoiceTurnGateHelper.mergeSpeechSegments(
+                        accumulatedUtterance,
+                        currentRecognizerPartial
+                    )
+                    if (recognizerSegment.isNotBlank()) {
+                        accumulatedUtterance = VoiceTurnGateHelper.mergeSpeechSegments(
+                            accumulatedUtterance,
+                            recognizerSegment
+                        )
+                    }
+                    currentRecognizerPartial = ""
+                    _partialTranscript.value = accumulatedUtterance
+
+                    if (isHoldToTalkHeld) {
+                        destroyRecognizerNow()
+                        JarvisSystemBridge.setManualListeningActive(true)
+                        _activationState.value = VoiceActivationState.LISTENING_COMMAND
+                        mainHandler.postDelayed({
+                            if (isTapSessionActive && isHoldToTalkHeld) {
+                                startListeningInternal(isContinuous = false, createFresh = true)
+                            }
+                        }, 120L)
+                        return
+                    }
+
+                    if (accumulatedUtterance.isNotBlank()) {
+                        if (isConfirmationListenActive || VoiceTurnGateHelper.isPauseHoldOnPhrase(accumulatedUtterance)) {
+                            completeTapWithTranscript(accumulatedUtterance)
+                            return
+                        }
+                        activeListenTimeoutRunnable?.let { confirmationHandler.removeCallbacks(it) }
+                        activeListenTimeoutRunnable = null
+                        followUpTimeoutRunnable?.let { confirmationHandler.removeCallbacks(it) }
+                        followUpTimeoutRunnable = null
+
+                        val now = SystemClock.elapsedRealtime()
+                        if (lastSpeechActivityMs == 0L ||
+                            !accumulatedUtterance.equals(previousPublished, ignoreCase = true)
+                        ) {
+                            lastSpeechActivityMs = now
+                        }
+                        val remaining = (VoiceTurnGateHelper.SILENCE_COMMIT_DELAY_MS - (now - lastSpeechActivityMs))
+                            .coerceAtLeast(0L)
+                        if (remaining == 0L &&
+                            currentNormalizedRms < VoiceTurnGateHelper.VOICE_ACTIVE_RMS_THRESHOLD
+                        ) {
+                            completeTapWithTranscript(accumulatedUtterance)
+                            return
+                        }
+                        scheduleSilenceCommitCheck(now)
+                        destroyRecognizerNow()
+                        _activationState.value = VoiceActivationState.LISTENING_COMMAND
+                        if (remaining >= 350L && recognizerSegment.isNotBlank()) {
+                            mainHandler.postDelayed({
+                                if (isTapSessionActive &&
+                                    silenceCommitRunnable != null &&
+                                    !isSpeakingSessionActive &&
+                                    !JarvisSystemBridge.ttsSpeaking.value
+                                ) {
+                                    startListeningInternal(isContinuous = false, createFresh = true)
+                                }
+                            }, 100L)
+                        }
+                        return
+                    }
+
+                    val elapsedMs = SystemClock.elapsedRealtime() - tapSessionStartMs
+                    if (isConfirmationListenActive && elapsedMs < confirmationDurationMs - 400L) {
+                        destroyRecognizerNow()
+                        _activationState.value = VoiceActivationState.LISTENING_COMMAND
+                        mainHandler.postDelayed({
+                            if (isConfirmationListenActive) {
+                                startListeningInternal(isContinuous = false, createFresh = true)
+                            }
+                        }, 280L)
+                        return
+                    }
+                    if (isFollowUpSessionActive) {
+                        if (elapsedMs < followUpDurationMs - 450L) {
+                            destroyRecognizerNow()
+                            _activationState.value = VoiceActivationState.LISTENING_COMMAND
+                            mainHandler.postDelayed({
+                                if (isFollowUpSessionActive) {
+                                    startListeningInternal(isContinuous = false, createFresh = true)
+                                }
+                            }, 260L)
+                        } else {
+                            val cb = followUpTimeoutCallback
+                            finishFollowUpConversationListening()
+                            cb?.invoke()
+                        }
+                        return
+                    }
+                    if (elapsedMs < 4_200L && tapRetryCount < 1) {
+                        tapRetryCount++
+                        destroyRecognizerNow()
+                        _activationState.value = VoiceActivationState.LISTENING_COMMAND
+                        mainHandler.postDelayed({
+                            if (isTapSessionActive) {
+                                startListeningInternal(isContinuous = false, createFresh = true)
+                            }
+                        }, 300L)
+                        return
+                    }
+                    returnCleanlyToStandby()
                     return
                 }
 
+                _partialTranscript.value = ""
                 val wasContinuous = continuousEnabled
                 isPushToTalkActive = false
                 JarvisSystemBridge.setManualListeningActive(false)
-                if (transcript.isNotBlank()) {
-                    onTranscript(transcript, wasContinuous)
+                if (recognizerSegment.isNotBlank()) {
+                    onTranscript(recognizerSegment, wasContinuous)
                 }
                 if (continuousEnabled && hasAudioPermission && _activationState.value != VoiceActivationState.SPEAKING) {
                     scheduleRestartListening(450L)
@@ -1265,10 +1746,21 @@ class JarvisSpeechManager(
                     ?.trim()
                     .orEmpty()
                 if (partial.isNotBlank()) {
-                    if (isTapSessionActive) {
+                    if (isTapSessionActive || isPushToTalkActive) {
+                        val now = SystemClock.elapsedRealtime()
                         hasPartialOrSpeechThisTap = true
+                        lastSpeechActivityMs = now
+                        currentRecognizerPartial = partial
+                        _partialTranscript.value = VoiceTurnGateHelper.mergeSpeechSegments(
+                            accumulatedUtterance,
+                            currentRecognizerPartial
+                        )
+                        if (silenceCommitRunnable != null && !isHoldToTalkHeld && !awaitingHoldReleaseFlush) {
+                            scheduleSilenceCommitCheck(now)
+                        }
+                    } else {
+                        _partialTranscript.value = partial
                     }
-                    _partialTranscript.value = partial
                 }
             }
 
@@ -1285,6 +1777,8 @@ class JarvisSpeechManager(
         followUpTimeoutRunnable?.let { confirmationHandler.removeCallbacks(it) }
         followUpTimeoutRunnable = null
         followUpTimeoutCallback = null
+        resetTurnGateState()
+        destroyRecognizerNow()
         isFollowUpSessionActive = false
         JarvisSystemBridge.setConversationModeActive(false)
         if (!wasConfirmation) {
@@ -1322,6 +1816,10 @@ class JarvisSpeechManager(
         activeListenTimeoutRunnable = null
         confirmationTimeoutRunnable?.let { confirmationHandler.removeCallbacks(it) }
         confirmationTimeoutRunnable = null
+        followUpTimeoutRunnable?.let { confirmationHandler.removeCallbacks(it) }
+        followUpTimeoutRunnable = null
+        followUpTimeoutCallback = null
+        resetTurnGateState()
         destroyRecognizerNow()
         _partialTranscript.value = ""
         _rmsLevel.value = 0f
@@ -1330,6 +1828,8 @@ class JarvisSpeechManager(
         isTapRecognizerOpen = false
         isAwaitingTapRetry = false
         isConfirmationListenActive = false
+        isFollowUpSessionActive = false
+        JarvisSystemBridge.setConversationModeActive(false)
         JarvisSystemBridge.setManualListeningActive(false)
         _activationState.value = VoiceActivationState.IDLE
         onTapListenNeedsRetry("")
@@ -1359,10 +1859,14 @@ class JarvisSpeechManager(
                     putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 20_000L)
                     putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 8_000L)
                     putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 6_000L)
+                } else if (isHoldToTalkHeld) {
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 30_000L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 10_000L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 10_000L)
                 } else {
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 5_000L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 5_000L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 4_000L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2_000L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, VoiceTurnGateHelper.SILENCE_COMMIT_DELAY_MS)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, VoiceTurnGateHelper.SILENCE_COMMIT_DELAY_MS)
                 }
             }
             _activationState.value = if (isContinuous) {
@@ -1385,6 +1889,7 @@ class JarvisSpeechManager(
 
     private fun stopListeningInternal() {
         mainHandler.removeCallbacksAndMessages(null)
+        currentNormalizedRms = 0f
         _rmsLevel.value = 0f
         _partialTranscript.value = ""
         destroyRecognizerNow()
@@ -1406,6 +1911,7 @@ class JarvisSpeechManager(
     fun destroy() {
         mainHandler.removeCallbacksAndMessages(null)
         confirmationHandler.removeCallbacksAndMessages(null)
+        resetTurnGateState()
         clearActiveSpeechSessionState()
         SilentSpeechAudioController.ensureUnmutedNow(context)
         destroyRecognizerNow()

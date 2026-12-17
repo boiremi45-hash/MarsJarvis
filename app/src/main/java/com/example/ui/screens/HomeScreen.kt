@@ -373,12 +373,14 @@ fun HomeScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                val isThinking = uiState.aiRoutingState == AiRoutingState.Processing
                 OrbitalCoreVisualizer(
                     activationState = effectiveOrbState,
                     rmsLevel = uiState.rmsLevel,
                     size = null,
                     orbConfig = uiState.orbConfig,
                     isWorking = isWorking,
+                    isThinkingYellow = isThinking,
                     onClick = onPushToTalk
                 )
 
@@ -387,7 +389,9 @@ fun HomeScreen(
 
                 VoiceStatusPill(
                     state = effectiveOrbState,
-                    wakeWord = memory.settings.wakeWord
+                    wakeWord = memory.settings.wakeWord,
+                    isThinking = isThinking,
+                    isHoldToTalk = uiState.isHoldToTalkActive
                 )
 
                 val remembered = uiState.rememberedEntityLabel

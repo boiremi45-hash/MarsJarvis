@@ -9,6 +9,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -34,21 +35,27 @@ object DirectGeminiClient {
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
+    private val sharedPool = ConnectionPool(5, 5, TimeUnit.MINUTES)
+
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
+            .connectionPool(sharedPool)
+            .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
             .callTimeout(35, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .build()
     }
 
     private val streamHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
+            .connectionPool(sharedPool)
+            .connectTimeout(6, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
             .callTimeout(0, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(true)
             .build()
     }
 
@@ -294,7 +301,7 @@ object DirectGeminiClient {
                         }
                         throw IllegalStateException(googleErr)
                     }
-                    val source = response.body?.charStream()?.buffered()
+                    val source = response.body?.charStream()?.buffered(256)
                         ?: throw IllegalStateException("Empty Gemini stream body.")
                     while (isActive) {
                         val line = source.readLine() ?: break

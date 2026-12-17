@@ -111,10 +111,24 @@ object InstalledAppKnowledgeBase {
         )
     )
 
+    private const val KNOWLEDGE_CACHE_TTL_MS = 5L * 60L * 1000L
+    private val cacheLock = Any()
+    @Volatile
+    private var cachedPrompt: String? = null
+    @Volatile
+    private var cachedAtMs: Long = 0L
+
     fun buildInstalledAppsKnowledgePrompt(
         context: Context,
-        installedLabels: List<String>
+        installedLabels: List<String>,
+        forceRefresh: Boolean = false
     ): String {
+        val now = System.currentTimeMillis()
+        val existing = cachedPrompt
+        if (!forceRefresh && existing != null && now - cachedAtMs < KNOWLEDGE_CACHE_TTL_MS) {
+            return existing
+        }
+
         val pm = context.packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val resolved = runCatching { pm.queryIntentActivities(intent, 0) }.getOrElse { emptyList() }
@@ -157,7 +171,12 @@ object InstalledAppKnowledgeBase {
         } else if (installedLabels.isNotEmpty()) {
             sb.appendLine("Installed Apps: ${installedLabels.take(40).joinToString(", ")}")
         }
-        return sb.toString().trim()
+        val built = sb.toString().trim()
+        synchronized(cacheLock) {
+            cachedPrompt = built
+            cachedAtMs = System.currentTimeMillis()
+        }
+        return built
     }
 
     private fun classifyAppCategory(

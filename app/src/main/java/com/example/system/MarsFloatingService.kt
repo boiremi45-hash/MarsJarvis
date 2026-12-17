@@ -1,5 +1,6 @@
 package com.example.system
 
+import android.app.AlarmManager
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -18,6 +19,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
@@ -29,6 +31,7 @@ import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
@@ -47,6 +50,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
@@ -62,6 +67,8 @@ class MarsFloatingService : Service() {
     private var orbView: ParticleFaceView? = null
     private var minimizeBtn: TextView? = null
     private var menuBtn: TextView? = null
+    private var holdMicWrapper: FrameLayout? = null
+    private var holdMicIcon: ImageView? = null
     private var captionView: TextView? = null
     private var orbParams: WindowManager.LayoutParams? = null
 
@@ -92,6 +99,10 @@ class MarsFloatingService : Service() {
             when (action) {
                 Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
                     ensureOrbAttachedAndVisible()
+                    serviceScope.launch {
+                        delay(250L)
+                        ensureOrbAttachedAndVisible()
+                    }
                 }
                 Intent.ACTION_SCREEN_OFF -> {
                     syncOrbLockScreenVisibility()
@@ -100,12 +111,14 @@ class MarsFloatingService : Service() {
         }
     }
 
-    // Typewriter state
+    // Typewriter & watchdog state
     private var currentCaptionSource = ""
     private var currentTypedLength = 0
     private var cursorVisible = true
     private var typewriterJob: Job? = null
     private var cursorBlinkJob: Job? = null
+    private var watchdogJob: Job? = null
+    private var rmsCollectJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -146,6 +159,7 @@ class MarsFloatingService : Service() {
             createFloatingOverlay()
             startCursorBlinkLoop()
             observeEngineState()
+            startOverlayWatchdog()
         } else {
             stopSelf()
         }
@@ -155,6 +169,7 @@ class MarsFloatingService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 writeUserRequestedStop(true)
+                cancelScheduledRestart(applicationContext)
                 controller.setFloatingOrbState(active = false, minimized = false)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -162,9 +177,10 @@ class MarsFloatingService : Service() {
             }
             ACTION_MINIMIZE -> minimizeToEdgeDot(stickRight = true)
             ACTION_EXPAND -> expandFromDot()
-            null -> {
-                // Sticky OS restart after process death: respect explicit user stop
+            ACTION_RESTART, null -> {
+                // Sticky OS or 2s alarm restart: respect explicit user stop ("Hide Orb" / "Mars hide")
                 if (readUserRequestedStop()) {
+                    cancelScheduledRestart(applicationContext)
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                     return START_NOT_STICKY
@@ -172,9 +188,10 @@ class MarsFloatingService : Service() {
             }
             else -> writeUserRequestedStop(false)
         }
-        if (intent != null && intent.action != ACTION_STOP) {
+        if (intent != null && intent.action != ACTION_STOP && intent.action != ACTION_RESTART) {
             writeUserRequestedStop(false)
         }
+        cancelScheduledRestart(applicationContext)
 
         if (!Settings.canDrawOverlays(this)) {
             controller.setFloatingOrbState(active = false, minimized = false)
@@ -261,11 +278,39 @@ class MarsFloatingService : Service() {
             createFloatingOverlay()
             startCursorBlinkLoop()
             observeEngineState()
+            startOverlayWatchdog()
             return
+        }
+        val params = orbParams
+        if (!root.isAttachedToWindow && params != null) {
+            runCatching { windowManager.addView(root, params) }
+        }
+        cardContainer?.let { cards ->
+            val cParams = cardParams
+            if (!cards.isAttachedToWindow && cParams != null) {
+                runCatching { windowManager.addView(cards, cParams) }
+            }
         }
         syncOrbLockScreenVisibility()
         clampOrbPositionToScreen()
         controller.setFloatingOrbState(active = true, minimized = isMinimized)
+    }
+
+    private fun startOverlayWatchdog() {
+        if (watchdogJob?.isActive == true) return
+        watchdogJob = serviceScope.launch {
+            while (isActive) {
+                delay(WATCHDOG_INTERVAL_MS)
+                if (readUserRequestedStop()) break
+                if (!Settings.canDrawOverlays(this@MarsFloatingService)) continue
+                val root = rootOrbLayout
+                if (root == null || !root.isAttachedToWindow) {
+                    ensureOrbAttachedAndVisible()
+                } else {
+                    syncOrbLockScreenVisibility()
+                }
+            }
+        }
     }
 
     private fun clampOrbPositionToScreen() {
@@ -275,10 +320,11 @@ class MarsFloatingService : Service() {
         val screenW = resources.displayMetrics.widthPixels
         val screenH = resources.displayMetrics.heightPixels
         val density = resources.displayMetrics.density
+        val extraBottomPx = if (isMinimized) (24f * density).toInt() else (76f * density).toInt()
         params.x = params.x.coerceIn(0, (screenW - currentWidth).coerceAtLeast(0))
         params.y = params.y.coerceIn(
             (20f * density).toInt(),
-            (screenH - currentWidth - (24f * density).toInt()).coerceAtLeast(0)
+            (screenH - currentWidth - extraBottomPx).coerceAtLeast(0)
         )
         if (root.isAttachedToWindow) {
             runCatching { windowManager.updateViewLayout(root, params) }
@@ -288,10 +334,7 @@ class MarsFloatingService : Service() {
     private fun ensureServiceRestartedIfAllowed() {
         if (readUserRequestedStop()) return
         if (!Settings.canDrawOverlays(applicationContext)) return
-        runCatching {
-            val restartIntent = Intent(applicationContext, MarsFloatingService::class.java)
-            ContextCompat.startForegroundService(applicationContext, restartIntent)
-        }
+        scheduleRestartInTwoSeconds(applicationContext)
     }
 
     private fun startForegroundCompat(): Boolean {
@@ -339,7 +382,8 @@ class MarsFloatingService : Service() {
             WindowManager.LayoutParams.WRAP_CONTENT,
             type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 initialLockFlags,
             PixelFormat.TRANSLUCENT
         ).apply {
@@ -420,6 +464,70 @@ class MarsFloatingService : Service() {
 
         rootColumn.addView(frame, LinearLayout.LayoutParams(expandedSizePx, expandedSizePx))
 
+        // Manual Hold-to-Talk Mic Button (48dp touch target, sleek 34dp visual pill)
+        val holdTouchPx = (48f * density).toInt()
+        val holdVisualPx = (34f * density).toInt()
+        val holdBg = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.rgb(255, 215, 0))
+            setStroke((1.5f * density).toInt().coerceAtLeast(2), Color.argb(190, 255, 255, 255))
+        }
+        val holdIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_mic_hold)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            val iconPad = (7f * density).toInt()
+            setPadding(iconPad, iconPad, iconPad, iconPad)
+            contentDescription = null
+        }
+        val holdVisual = FrameLayout(this).apply {
+            background = holdBg
+            addView(
+                holdIcon,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+        val holdWrapper = FrameLayout(this).apply {
+            contentDescription = "Hold to speak"
+            isClickable = true
+            addView(
+                holdVisual,
+                FrameLayout.LayoutParams(holdVisualPx, holdVisualPx).apply {
+                    gravity = Gravity.CENTER
+                }
+            )
+            setOnTouchListener { v, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        v.animate().scaleX(1.08f).scaleY(1.08f).setDuration(80L).start()
+                        holdBg.setColor(Color.rgb(0, 255, 136))
+                        controller.startHoldToTalkFromOverlay()
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(80L).start()
+                        holdBg.setColor(Color.rgb(255, 215, 0))
+                        controller.releaseHoldToTalkFromOverlay()
+                        v.performClick()
+                        true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(80L).start()
+                        holdBg.setColor(Color.rgb(255, 215, 0))
+                        controller.releaseHoldToTalkFromOverlay()
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+        val holdWrapperParams = LinearLayout.LayoutParams(holdTouchPx, holdTouchPx).apply {
+            topMargin = (2f * density).toInt()
+        }
+        rootColumn.addView(holdWrapper, holdWrapperParams)
+
         // Exact Typewriter Caption directly BELOW the Orb:
         // WHITE ONLY (#FFFFFF), TRANSPARENT background (NO box/card), 12.5sp, centered, blinking cursor |
         val caption = TextView(this).apply {
@@ -431,14 +539,14 @@ class MarsFloatingService : Service() {
             maxWidth = (180f * density).toInt()
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
-            setShadowLayer(4f, 0f, 1.5f, Color.argb(220, 0, 0, 0))
+            setShadowLayer(1.5f, 0f, 1f, Color.argb(180, 0, 0, 0))
             visibility = View.GONE
         }
         val captionParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply {
-            topMargin = (4f * density).toInt()
+            topMargin = (2f * density).toInt()
         }
         rootColumn.addView(caption, captionParams)
 
@@ -503,10 +611,11 @@ class MarsFloatingService : Service() {
                             moved = true
                         }
                         if (moved) {
+                            val extraBottomPx = if (isMinimized) (36f * density).toInt() else (76f * density).toInt()
                             params.x = (startX + dx).coerceIn(0, (screenW - currentWidth).coerceAtLeast(0))
                             params.y = (startY + dy).coerceIn(
                                 (24f * density).toInt(),
-                                (screenH - currentWidth - (36f * density).toInt()).coerceAtLeast(0)
+                                (screenH - currentWidth - extraBottomPx).coerceAtLeast(0)
                             )
                             runCatching { windowManager.updateViewLayout(rootColumn, params) }
                         }
@@ -554,6 +663,8 @@ class MarsFloatingService : Service() {
         orbView = orb
         minimizeBtn = minBadge
         menuBtn = menuBadge
+        holdMicWrapper = holdWrapper
+        holdMicIcon = holdIcon
         captionView = caption
         cardContainer = cardsLayout
         cardParams = cParams
@@ -578,6 +689,7 @@ class MarsFloatingService : Service() {
         isOrbMenuOpen = false
         minimizeBtn?.visibility = View.GONE
         menuBtn?.visibility = View.GONE
+        holdMicWrapper?.visibility = View.GONE
         captionView?.visibility = View.GONE
 
         frame.layoutParams = (frame.layoutParams as LinearLayout.LayoutParams).apply {
@@ -603,6 +715,7 @@ class MarsFloatingService : Service() {
         isMinimized = false
         minimizeBtn?.visibility = View.VISIBLE
         menuBtn?.visibility = View.VISIBLE
+        holdMicWrapper?.visibility = View.VISIBLE
 
         frame.layoutParams = (frame.layoutParams as LinearLayout.LayoutParams).apply {
             width = expandedSizePx
@@ -625,9 +738,13 @@ class MarsFloatingService : Service() {
     }
 
     private fun pushOrbVisualState(state: JarvisUiState, minimized: Boolean) {
+        val thinkingYellow = state.aiRoutingState == AiRoutingState.Processing
         val listeningYellow = state.voiceActivationState == VoiceActivationState.LISTENING_COMMAND ||
-            state.isConversationModeActive
-        val speakingGreen = state.voiceActivationState == VoiceActivationState.SPEAKING && !listeningYellow
+            state.isConversationModeActive ||
+            state.isHoldToTalkActive
+        val speakingGreen = state.voiceActivationState == VoiceActivationState.SPEAKING &&
+            !listeningYellow &&
+            !thinkingYellow
         val working = state.isPlanRunning ||
             state.isStorageScanning ||
             state.aiRoutingState != AiRoutingState.Idle
@@ -636,10 +753,11 @@ class MarsFloatingService : Service() {
             isSpeaking = speakingGreen,
             isWorking = working,
             minimized = minimized,
-            rms = if (minimized) 0f else state.rmsLevel,
+            rms = if (minimized) 0f else controller.rmsLevel.value,
             alertPulse = state.floatingOrbAlertPulse,
             config = state.orbConfig,
-            showFaceWhenIdleOrSpeaking = true
+            showFaceWhenIdleOrSpeaking = true,
+            isThinkingYellow = thinkingYellow
         )
     }
 
@@ -661,15 +779,23 @@ class MarsFloatingService : Service() {
     private fun observeEngineState() {
         if (isObservingState) return
         isObservingState = true
-        serviceScope.launch {
-            controller.uiState.collect { state ->
-                applyUpdatedOrbSizeIfChanged(state.orbConfig.orbSizeDp.toFloat())
-                applyLockScreenWindowFlags(state.orbConfig.showOrbOnLockScreen)
-                pushOrbVisualState(state, minimized = isMinimized)
-                updateCaptionText(state.liveActionCaption)
-                syncStorageScanOverlay(state.isStorageScanning, state.storageScanProgress)
-                renderOverlayCards(state, forceRebuild = false)
+        rmsCollectJob?.cancel()
+        rmsCollectJob = serviceScope.launch {
+            controller.rmsLevel.collect { rms ->
+                orbView?.setRmsLevel(if (isMinimized) 0f else rms)
             }
+        }
+        serviceScope.launch {
+            controller.uiState
+                .distinctUntilChanged { a, b -> a.copy(rmsLevel = 0f) == b.copy(rmsLevel = 0f) }
+                .collect { state ->
+                    applyUpdatedOrbSizeIfChanged(state.orbConfig.orbSizeDp.toFloat())
+                    applyLockScreenWindowFlags(state.orbConfig.showOrbOnLockScreen)
+                    pushOrbVisualState(state, minimized = isMinimized)
+                    updateCaptionText(state.liveActionCaption)
+                    syncStorageScanOverlay(state.isStorageScanning, state.storageScanProgress)
+                    renderOverlayCards(state, forceRebuild = false)
+                }
         }
         serviceScope.launch {
             JarvisSystemBridge.visualGuideEvents.collect { command ->
@@ -1334,6 +1460,8 @@ class MarsFloatingService : Service() {
         val shouldRestart = !readUserRequestedStop()
         typewriterJob?.cancel()
         cursorBlinkJob?.cancel()
+        watchdogJob?.cancel()
+        rmsCollectJob?.cancel()
         serviceScope.cancel()
         if (receiverRegistered) {
             runCatching { unregisterReceiver(screenStateReceiver) }
@@ -1360,6 +1488,8 @@ class MarsFloatingService : Service() {
         orbView = null
         minimizeBtn = null
         menuBtn = null
+        holdMicWrapper = null
+        holdMicIcon = null
         captionView = null
         controller.setFloatingOrbState(active = false, minimized = false)
         super.onDestroy()
@@ -1399,25 +1529,82 @@ class MarsFloatingService : Service() {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
-        return builder
-            .setContentTitle("Mars is running")
-            .setContentText("Tap orb to speak • Double-tap to minimize")
+        builder
+            .setContentTitle("Mars is active")
+            .setContentText("Tap orb to speak • Hold mic • Say \"Hide Orb\"")
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentIntent(openAppIntent)
             .addAction(
                 Notification.Action.Builder(null, "Stop Orb", stopIntent).build()
             )
             .setOngoing(true)
-            .build()
+            .setAutoCancel(false)
+            .setCategory(Notification.CATEGORY_SERVICE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
+        return builder.build()
     }
 
     companion object {
         private const val CHANNEL_ID = "mars_floating_orb"
         private const val NOTIFICATION_ID = 4109
+        private const val RESTART_REQUEST_CODE = 4110
+        private const val WATCHDOG_INTERVAL_MS = 3_000L
         private const val PREFS_NAME = "mars_floating_service_prefs"
         private const val KEY_USER_REQUESTED_STOP = "user_requested_stop"
+        const val RESTART_DELAY_MS = 2_000L
         const val ACTION_STOP = "com.example.action.STOP_FLOATING_ORB"
         const val ACTION_MINIMIZE = "com.example.action.MINIMIZE_FLOATING_ORB"
         const val ACTION_EXPAND = "com.example.action.EXPAND_FLOATING_ORB"
+        const val ACTION_RESTART = "com.example.action.RESTART_FLOATING_ORB"
+
+        fun isUserRequestedStop(context: Context): Boolean {
+            return context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_USER_REQUESTED_STOP, false)
+        }
+
+        fun cancelRestartAndMarkStopped(context: Context) {
+            val appCtx = context.applicationContext
+            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_USER_REQUESTED_STOP, true)
+                .apply()
+            cancelScheduledRestart(appCtx)
+        }
+
+        private fun restartPendingIntent(context: Context): PendingIntent {
+            val intent = Intent(context.applicationContext, MarsOrbRestartReceiver::class.java).apply {
+                action = ACTION_RESTART
+            }
+            return PendingIntent.getBroadcast(
+                context.applicationContext,
+                RESTART_REQUEST_CODE,
+                intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+        }
+
+        fun scheduleRestartInTwoSeconds(context: Context) {
+            val appCtx = context.applicationContext
+            val alarmManager = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val triggerAt = SystemClock.elapsedRealtime() + RESTART_DELAY_MS
+            runCatching {
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    triggerAt,
+                    restartPendingIntent(appCtx)
+                )
+            }
+        }
+
+        fun cancelScheduledRestart(context: Context) {
+            val appCtx = context.applicationContext
+            val alarmManager = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            runCatching {
+                alarmManager.cancel(restartPendingIntent(appCtx))
+            }
+        }
     }
 }

@@ -15,6 +15,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -60,6 +61,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -72,8 +75,12 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -105,6 +112,8 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.voice.AppSection
 import com.example.voice.VoiceActivationState
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.acos
 import kotlin.math.cos
@@ -183,6 +192,7 @@ fun OrbitalCoreVisualizer(
     orbConfig: OrbVisualConfig = OrbVisualConfig(),
     showFaceWhenEligible: Boolean = true,
     isWorking: Boolean = false,
+    isThinkingYellow: Boolean = false,
     onClick: (() -> Unit)? = null
 ) {
     val resolvedSize = size ?: orbConfig.orbSizeDp.dp
@@ -221,7 +231,8 @@ fun OrbitalCoreVisualizer(
                     rms = rmsLevel,
                     alertPulse = false,
                     config = orbConfig,
-                    showFaceWhenIdleOrSpeaking = showFaceWhenEligible
+                    showFaceWhenIdleOrSpeaking = showFaceWhenEligible,
+                    isThinkingYellow = isThinkingYellow
                 )
             },
             modifier = Modifier.matchParentSize()
@@ -233,19 +244,23 @@ fun OrbitalCoreVisualizer(
 fun VoiceStatusPill(
     state: VoiceActivationState,
     wakeWord: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isThinking: Boolean = false,
+    isHoldToTalk: Boolean = false
 ) {
     val yellowColor = Color(0xFFFFE600)
     val yellowBg = Color(0x2EFFD700)
-    val (label, accent, bg) = when (state) {
-        VoiceActivationState.IDLE -> Triple("MARS GREEN CORE READY", OrbEmerald, SignalEmeraldContainer)
-        VoiceActivationState.STANDBY_WAKE_WORD -> Triple(
+    val (label, accent, bg) = when {
+        isHoldToTalk -> Triple("HOLDING MIC — RELEASE TO SEND", OrbEmerald, SignalEmeraldContainer)
+        isThinking -> Triple("WORKING ON IT...", yellowColor, yellowBg)
+        state == VoiceActivationState.IDLE -> Triple("MARS GREEN CORE READY", OrbEmerald, SignalEmeraldContainer)
+        state == VoiceActivationState.STANDBY_WAKE_WORD -> Triple(
             "SILENT WAKE READY: \"MARS\" / \"${wakeWord.uppercase()}\"",
             OrbEmerald,
             SignalEmeraldContainer
         )
-        VoiceActivationState.LISTENING_COMMAND -> Triple("YELLOW ORB LISTENING (5s)", yellowColor, yellowBg)
-        VoiceActivationState.SPEAKING -> Triple("Speaking...", OrbEmerald, SignalEmeraldContainer)
+        state == VoiceActivationState.LISTENING_COMMAND -> Triple("LISTENING...", yellowColor, yellowBg)
+        else -> Triple("Speaking...", OrbEmerald, SignalEmeraldContainer)
     }
 
     Surface(
@@ -399,8 +414,15 @@ fun HudBottomNavBar(
     onSelectSection: (AppSection) -> Unit,
     onCenterMicClick: () -> Unit,
     isListening: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onCenterMicHoldStart: (() -> Unit)? = null,
+    onCenterMicHoldEnd: (() -> Unit)? = null
 ) {
+    val micScope = rememberCoroutineScope()
+    val latestMicClick by rememberUpdatedState(onCenterMicClick)
+    val latestHoldStart by rememberUpdatedState(onCenterMicHoldStart)
+    val latestHoldEnd by rememberUpdatedState(onCenterMicHoldEnd)
+
     Surface(
         modifier = modifier.fillMaxWidth(),
         color = DeepSpaceSurface.copy(alpha = 0.98f),
@@ -429,7 +451,7 @@ fun HudBottomNavBar(
                 modifier = Modifier.weight(1f)
             )
 
-            // Center Big Gold Mic Button
+            // Center Big Gold Mic Button (tap to toggle, hold >= 180ms for hold-to-talk)
             Box(
                 modifier = Modifier
                     .weight(1.1f)
@@ -455,14 +477,45 @@ fun HudBottomNavBar(
                             }
                         )
                         .border(2.dp, TextPrimary.copy(alpha = 0.35f), CircleShape)
-                        .clickable(onClick = onCenterMicClick)
-                        .semantics { contentDescription = "Center Mars Voice Mic" }
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onPress = {
+                                    val startHold = latestHoldStart
+                                    val endHold = latestHoldEnd
+                                    if (startHold == null || endHold == null) {
+                                        if (tryAwaitRelease()) latestMicClick()
+                                        return@detectTapGestures
+                                    }
+                                    var startedHold = false
+                                    val holdJob = micScope.launch {
+                                        delay(180L)
+                                        startedHold = true
+                                        startHold()
+                                    }
+                                    val released = tryAwaitRelease()
+                                    holdJob.cancel()
+                                    if (startedHold) {
+                                        endHold()
+                                    } else if (released) {
+                                        latestMicClick()
+                                    }
+                                }
+                            )
+                        }
+                        .semantics {
+                            contentDescription = "Tap or hold mic to talk"
+                            role = Role.Button
+                            onClick {
+                                latestMicClick()
+                                true
+                            }
+                        }
                         .testTag("bottom_center_gold_mic"),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Mic,
-                        contentDescription = "Voice Mic",
+                        contentDescription = null,
                         tint = ObsidianVoid,
                         modifier = Modifier.size(28.dp)
                     )

@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.hardware.biometrics.BiometricManager
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -16,9 +17,11 @@ import android.provider.Settings
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.ai.AiManager
+import com.example.ai.AiResponseCacheHelper
 import com.example.ai.ConversationMemoryHelper
 import com.example.ai.ConversationMemorySnapshot
 import com.example.ai.ConversationMemoryStore
+import com.example.ai.DuplicateCommandGuard
 import com.example.ai.ExplainModeHelper
 import com.example.ai.ExplainRequest
 import com.example.ai.PlanStepStatus
@@ -58,12 +61,15 @@ import com.example.voice.JarvisSpeechManager
 import com.example.voice.LocalDeviceAction
 import com.example.voice.VoiceActivationState
 import com.example.voice.VoiceConfirmationDecision
+import com.example.voice.VoiceTurnGateHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -71,10 +77,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import java.util.UUID
 import kotlin.coroutines.resume
+import kotlin.math.abs
 
 private const val TAG = "JarvisEngineController"
 
@@ -115,6 +124,8 @@ class JarvisEngineController private constructor(
     }
 
     private var planExecutionJob: Job? = null
+    private var workingAnnouncementJob: Job? = null
+    private var statusRefreshJob: Job? = null
     private var captionClearJob: Job? = null
     private var storageScanJob: Job? = null
     private var liveShareJob: Job? = null
@@ -124,6 +135,9 @@ class JarvisEngineController private constructor(
     private var latestMemorySnapshot = ConversationMemorySnapshot()
     private var pendingUnlockAction: (suspend () -> Unit)? = null
     private var isAwaitingSystemUnlock = false
+    private val duplicateCommandGuard = DuplicateCommandGuard()
+    private var lastUiRmsEmitMs = 0L
+    private var lastUiRmsValue = 0f
 
     private val _uiState = MutableStateFlow(JarvisUiState())
     val uiState: StateFlow<JarvisUiState> = _uiState.asStateFlow()
@@ -146,6 +160,8 @@ class JarvisEngineController private constructor(
             }
         }
     )
+
+    val rmsLevel: StateFlow<Float> = speechManager.rmsLevel
 
     init {
         stepExecutor.showMousePointerProvider = { _uiState.value.memory.settings.showMousePointer }
@@ -181,22 +197,33 @@ class JarvisEngineController private constructor(
                 when (state) {
                     VoiceActivationState.LISTENING_COMMAND -> {
                         updateLiveCaption(
-                            if (_uiState.value.pendingConfirmationStep != null) {
-                                "Waiting for Yes/No..."
-                            } else {
-                                "Listening..."
+                            when {
+                                _uiState.value.isHoldToTalkActive -> "Hold to speak..."
+                                _uiState.value.pendingConfirmationStep != null -> "Waiting for Yes/No..."
+                                else -> "Listening..."
                             }
                         )
                     }
                     VoiceActivationState.SPEAKING -> {
-                        updateLiveCaption("Speaking...")
+                        if (_uiState.value.aiRoutingState != AiRoutingState.Processing) {
+                            updateLiveCaption("Speaking...")
+                        }
                     }
                     VoiceActivationState.IDLE -> {
-                        if (_uiState.value.liveActionCaption == "Speaking...") {
+                        val cap = _uiState.value.liveActionCaption
+                        if (cap == "Speaking..." || cap == "Hold to speak...") {
                             _uiState.update { it.copy(liveActionCaption = "", liveCaptionIsDone = false) }
                         }
                     }
                     else -> Unit
+                }
+            }
+        }
+        scope.launch {
+            speechManager.isHoldToTalkActive.collect { held ->
+                _uiState.update { it.copy(isHoldToTalkActive = held) }
+                if (held) {
+                    updateLiveCaption("Hold to speak...")
                 }
             }
         }
@@ -217,7 +244,14 @@ class JarvisEngineController private constructor(
         }
         scope.launch {
             speechManager.rmsLevel.collect { rms ->
-                _uiState.update { it.copy(rmsLevel = rms) }
+                val now = SystemClock.elapsedRealtime()
+                val shouldEmit = (rms == 0f && lastUiRmsValue != 0f) ||
+                    (now - lastUiRmsEmitMs >= 80L && abs(rms - lastUiRmsValue) >= 0.08f)
+                if (shouldEmit) {
+                    lastUiRmsEmitMs = now
+                    lastUiRmsValue = rms
+                    _uiState.update { it.copy(rmsLevel = rms) }
+                }
             }
         }
         scope.launch {
@@ -680,32 +714,64 @@ class JarvisEngineController private constructor(
         }
     }
 
-    fun refreshDeviceSystemStatus() {
-        val apps = runCatching { deviceExecutor.getInstalledLauncherApps() }.getOrElse { emptyList() }
-        val accEnabled = JarvisSystemBridge.isAccessibilityEnabledInSettings(appContext)
-        val notifEnabled = JarvisSystemBridge.isNotificationAccessEnabledInSettings(appContext)
-        val overlayEnabled = Settings.canDrawOverlays(appContext)
-        val hasMic = ContextCompat.checkSelfPermission(
+    private fun hasMicPermissionFast(): Boolean {
+        val granted = ContextCompat.checkSelfPermission(
             appContext,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
-        val hasStorage = storageScanner.hasStorageReadPermission()
-        val hasContacts = deviceExecutor.hasContactsPermission()
-        val hasCallPhone = deviceExecutor.hasCallPhonePermission()
-        val volSummary = deviceExecutor.getVolumeSummary()
-        _uiState.update {
-            it.copy(
-                installedApps = apps,
-                accessibilityEnabled = accEnabled,
-                notificationAccessEnabled = notifEnabled,
-                overlayPermissionGranted = overlayEnabled,
-                hasAudioPermission = hasMic,
-                hasStoragePermission = hasStorage,
-                hasContactsPermission = hasContacts,
-                hasCallPhonePermission = hasCallPhone,
-                screenCaptureReady = JarvisSystemBridge.screenCaptureReady.value,
-                mediaVolumeSummary = volSummary
-            )
+        if (_uiState.value.hasAudioPermission != granted) {
+            _uiState.update { it.copy(hasAudioPermission = granted) }
+        }
+        return granted
+    }
+
+    private fun cancelActiveThinkingForVoiceInput() {
+        workingAnnouncementJob?.cancel()
+        workingAnnouncementJob = null
+        if (_uiState.value.aiRoutingState == AiRoutingState.Processing) {
+            planExecutionJob?.cancel()
+            planExecutionJob = null
+            speechManager.cancelStreamingSpeech()
+            _uiState.update {
+                it.copy(
+                    aiRoutingState = AiRoutingState.Idle,
+                    isPlanRunning = false
+                )
+            }
+        }
+    }
+
+    fun refreshDeviceSystemStatus(forceRefreshApps: Boolean = false) {
+        statusRefreshJob?.cancel()
+        statusRefreshJob = scope.launch(Dispatchers.IO) {
+            val apps = runCatching {
+                deviceExecutor.getInstalledLauncherApps(forceRefresh = forceRefreshApps)
+            }.getOrElse { emptyList() }
+            val accEnabled = JarvisSystemBridge.isAccessibilityEnabledInSettings(appContext)
+            val notifEnabled = JarvisSystemBridge.isNotificationAccessEnabledInSettings(appContext)
+            val overlayEnabled = Settings.canDrawOverlays(appContext)
+            val hasMic = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            val hasStorage = storageScanner.hasStorageReadPermission()
+            val hasContacts = deviceExecutor.hasContactsPermission()
+            val hasCallPhone = deviceExecutor.hasCallPhonePermission()
+            val volSummary = deviceExecutor.getVolumeSummary()
+            _uiState.update {
+                it.copy(
+                    installedApps = apps,
+                    accessibilityEnabled = accEnabled,
+                    notificationAccessEnabled = notifEnabled,
+                    overlayPermissionGranted = overlayEnabled,
+                    hasAudioPermission = hasMic,
+                    hasStoragePermission = hasStorage,
+                    hasContactsPermission = hasContacts,
+                    hasCallPhonePermission = hasCallPhone,
+                    screenCaptureReady = JarvisSystemBridge.screenCaptureReady.value,
+                    mediaVolumeSummary = volSummary
+                )
+            }
         }
     }
 
@@ -734,14 +800,13 @@ class JarvisEngineController private constructor(
     }
 
     fun activateFromFloatingOrb() {
-        refreshDeviceSystemStatus()
         _uiState.update {
             it.copy(
                 floatingOrbMinimized = false,
                 floatingOrbAlertPulse = false
             )
         }
-        if (!_uiState.value.hasAudioPermission) {
+        if (!hasMicPermissionFast()) {
             val msg = "Please grant Microphone permission inside Mars Jarvis to speak to the Floating Orb."
             showBanner(msg)
             speechManager.speak(msg)
@@ -751,8 +816,32 @@ class JarvisEngineController private constructor(
         if (speechManager.isActivelyCapturingTapSpeech) {
             speechManager.stopPushToTalk()
         } else {
+            cancelActiveThinkingForVoiceInput()
             speechManager.startPushToTalk(true)
         }
+        refreshDeviceSystemStatus()
+    }
+
+    fun startHoldToTalkFromOverlay() {
+        _uiState.update {
+            it.copy(
+                floatingOrbMinimized = false,
+                floatingOrbAlertPulse = false
+            )
+        }
+        if (!hasMicPermissionFast()) {
+            val msg = "Please grant Microphone permission inside Mars Jarvis to speak to the Floating Orb."
+            showBanner(msg)
+            speechManager.speak(msg)
+            return
+        }
+        JarvisSystemBridge.emitVisualGuide(VisualGuideCommand.HideAll)
+        cancelActiveThinkingForVoiceInput()
+        speechManager.startHoldToTalk(true)
+    }
+
+    fun releaseHoldToTalkFromOverlay() {
+        speechManager.releaseHoldToTalk()
     }
 
     private fun syncSpeechPreferences() {
@@ -1210,13 +1299,26 @@ class JarvisEngineController private constructor(
     // --- Voice Controls ---
 
     fun triggerPushToTalk() {
-        refreshDeviceSystemStatus()
+        val hasMic = hasMicPermissionFast()
         JarvisSystemBridge.emitVisualGuide(VisualGuideCommand.HideAll)
         if (speechManager.isActivelyCapturingTapSpeech) {
             speechManager.stopPushToTalk()
         } else {
-            speechManager.startPushToTalk(_uiState.value.hasAudioPermission)
+            cancelActiveThinkingForVoiceInput()
+            speechManager.startPushToTalk(hasMic)
         }
+        refreshDeviceSystemStatus()
+    }
+
+    fun startHoldToTalk() {
+        val hasMic = hasMicPermissionFast()
+        JarvisSystemBridge.emitVisualGuide(VisualGuideCommand.HideAll)
+        cancelActiveThinkingForVoiceInput()
+        speechManager.startHoldToTalk(hasMic)
+    }
+
+    fun releaseHoldToTalk() {
+        speechManager.releaseHoldToTalk()
     }
 
     fun stopPushToTalk() {
@@ -1274,7 +1376,7 @@ class JarvisEngineController private constructor(
      * clean command-listening window without annoying TTS delays or repeated beeps.
      */
     fun wakeWithEdgeGlowAndListen(wakeWord: String) {
-        refreshDeviceSystemStatus()
+        val hasMic = hasMicPermissionFast()
         if (Settings.canDrawOverlays(appContext) && JarvisSystemBridge.wakeServiceRunning.value) {
             val glowIntent = Intent(appContext, JarvisWakeService::class.java).apply {
                 action = JarvisWakeService.ACTION_PULSE_EDGE_GLOW
@@ -1282,6 +1384,7 @@ class JarvisEngineController private constructor(
             }
             runCatching { appContext.startService(glowIntent) }
         }
+        cancelActiveThinkingForVoiceInput()
         _uiState.update {
             it.copy(
                 floatingOrbMinimized = false,
@@ -1291,7 +1394,8 @@ class JarvisEngineController private constructor(
                 liveCaptionIsDone = false
             )
         }
-        speechManager.startPushToTalk(_uiState.value.hasAudioPermission, playWakeChime = true)
+        speechManager.startPushToTalk(hasMic, playWakeChime = true)
+        refreshDeviceSystemStatus()
     }
 
     fun handleWakeServicePromptOnly(wakeWord: String) {
@@ -1337,6 +1441,44 @@ class JarvisEngineController private constructor(
         )
     }
 
+    private fun pauseForUserWait() {
+        workingAnnouncementJob?.cancel()
+        workingAnnouncementJob = null
+        planExecutionJob?.cancel()
+        planExecutionJob = null
+        speechManager.cancelStreamingSpeech()
+        val hasMic = hasMicPermissionFast()
+        val reply = "I'm listening"
+        _uiState.update {
+            it.copy(
+                aiRoutingState = AiRoutingState.Idle,
+                isPlanRunning = false,
+                lastSpokenResponse = reply,
+                liveActionCaption = reply,
+                liveCaptionIsDone = false
+            )
+        }
+        syncSpeechPreferences()
+        speechManager.speakAndThen(reply, lockManualMicAfter = true) {
+            if (!hasMic || !speechManager.isRecognitionAvailable) {
+                JarvisSystemBridge.setManualListeningActive(false)
+                return@speakAndThen
+            }
+            updateLiveCaption("I'm listening...")
+            speechManager.startFollowUpConversationListening(
+                hasPermission = true,
+                timeoutMs = VoiceTurnGateHelper.PAUSE_EXTEND_LISTEN_MS,
+                onTimeout = {
+                    if (_uiState.value.voiceActivationState == VoiceActivationState.IDLE) {
+                        _uiState.update {
+                            it.copy(liveActionCaption = "", liveCaptionIsDone = false)
+                        }
+                    }
+                }
+            )
+        }
+    }
+
     private fun processAndPersistCommand(
         rawInput: String,
         source: String,
@@ -1378,6 +1520,15 @@ class JarvisEngineController private constructor(
         }
 
         val inFollowUp = JarvisSystemBridge.conversationModeActive.value
+        val addressedMars = JarvisCommandProcessor.containsAnyWakeTrigger(rawInput, currentWake)
+
+        // 0C. Immediate pause when user says "Wait" or "Hold on"
+        if ((!requireWakeWord || inFollowUp || addressedMars) &&
+            VoiceTurnGateHelper.isPauseHoldOnPhrase(rawInput, currentWake)
+        ) {
+            pauseForUserWait()
+            return
+        }
         if ((!requireWakeWord || inFollowUp) &&
             JarvisCommandProcessor.isStopConversationPhrase(rawInput, currentWake)
         ) {
@@ -1554,7 +1705,8 @@ class JarvisEngineController private constructor(
                     stopLiveScreenSharing(announce = true)
                     return@launch
                 }
-                cleanLower in listOf("hide orb", "mars hide orb", "hide floating orb", "turn off floating orb", "disable floating orb") -> {
+                JarvisCommandProcessor.isHideOrbPhrase(rawInput, wakeWord) -> {
+                    MarsFloatingService.cancelRestartAndMarkStopped(appContext)
                     updateSettings { it.copy(floatingOrbEnabled = false) }
                     runCatching {
                         val stopIntent = Intent(appContext, MarsFloatingService::class.java).apply {
@@ -1568,7 +1720,7 @@ class JarvisEngineController private constructor(
                     speechManager.speak(msg)
                     return@launch
                 }
-                cleanLower in listOf("show orb", "mars show orb", "show floating orb", "turn on floating orb", "enable floating orb") -> {
+                JarvisCommandProcessor.isShowOrbPhrase(rawInput, wakeWord) -> {
                     updateSettings { it.copy(floatingOrbEnabled = true) }
                     if (Settings.canDrawOverlays(appContext)) {
                         runCatching {
@@ -1641,6 +1793,10 @@ class JarvisEngineController private constructor(
                     rawInput = cleanPrompt,
                     source = source
                 )
+                return@launch
+            }
+
+            if (duplicateCommandGuard.shouldSuppress(effectivePrompt)) {
                 return@launch
             }
 
@@ -1971,11 +2127,53 @@ class JarvisEngineController private constructor(
         val clean = command.trim()
         if (clean.isBlank()) return
 
+        workingAnnouncementJob?.cancel()
+        workingAnnouncementJob = null
         planExecutionJob?.cancel()
-        planExecutionJob = scope.launch {
+        planExecutionJob = scope.launch(Dispatchers.Default) {
             val isScreenQuestion = isScreenContextQuestion(clean)
+            val isLiveSharing = _uiState.value.isLiveScreenSharing
+
+            // 1. Check 0.5s-bounded response cache BEFORE any heavy Accessibility/Contacts/Screenshot IPC
+            val cached = aiManager.tryGetCachedResponse(
+                userMessage = clean,
+                isScreenQuestion = isScreenQuestion,
+                hasPronounReference = hasPronounReference,
+                hasScreenBitmap = isScreenQuestion || isLiveSharing
+            )
+            if (cached != null) {
+                _uiState.update {
+                    it.copy(
+                        aiRoutingState = AiRoutingState.Idle,
+                        pendingConfirmationStep = null,
+                        recoveryStep = null,
+                        recoveryPromptMessage = null,
+                        screenSuggestions = emptyList(),
+                        suggestionPrompt = null,
+                        lastSpokenResponse = cached.spokenReply,
+                        activeSection = if (switchToTasksTab) AppSection.TASKS else it.activeSection
+                    )
+                }
+                persistCommandResult(
+                    rawInput = displayUserText,
+                    source = "$source (${cached.providerUsed})",
+                    intentName = "GENERAL_ASSISTANT",
+                    spokenResponse = cached.spokenReply,
+                    updatedMemory = _uiState.value.memory,
+                    navigateTo = null,
+                    noteSearchQuery = null,
+                    useFollowUp = true,
+                    playConfirmationAfter = true
+                )
+                scope.launch(Dispatchers.IO) {
+                    conversationMemoryStore.recordTurn(displayUserText, cached.spokenReply)
+                }
+                return@launch
+            }
+
+            // 2. Cache miss -> pulse yellow orb immediately and announce "Working on it." in 0.2s
             updateLiveCaption(
-                if (isScreenQuestion) "Reading your screen context..." else "Thinking..."
+                if (isScreenQuestion) "Reading your screen context..." else "Working on it..."
             )
             _uiState.update {
                 it.copy(
@@ -1993,31 +2191,87 @@ class JarvisEngineController private constructor(
             val streamBuffer = StreamSpeechBuffer()
             val streamedDisplay = StringBuilder()
             var streamingSpeechStarted = false
+            var firstRealTokenReceived = false
+            var exitedThinkingVisual = false
+            var lastPreviewEmitMs = 0L
+
+            syncSpeechPreferences()
+            val announceJob = scope.launch(Dispatchers.Default) {
+                delay(200L)
+                val shouldSpeakWorking = synchronized(streamLock) {
+                    if (!firstRealTokenReceived && !streamingSpeechStarted && isActive) {
+                        streamingSpeechStarted = true
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldSpeakWorking) {
+                    speechManager.beginStreamingSpeech(lockManualMicAfter = true)
+                    speechManager.appendStreamingSpeechChunk("Working on it.")
+                }
+            }
+            workingAnnouncementJob = announceJob
 
             try {
-                // Capture fresh Accessibility text tree & optional screenshot context
-                val accService = JarvisSystemBridge.getAccessibilityService()
-                val freshLines = accService?.collectVisibleTextTree(45).orEmpty()
-                val currentScreenLines = freshLines.ifEmpty { _uiState.value.lastScreenLines }
-                val activePkg = JarvisSystemBridge.activeScreenPackage.value
-                    .ifBlank { _uiState.value.activeScreenPackage }
-                val screenBmp = if (isScreenQuestion || JarvisSystemBridge.screenCaptureReady.value) {
-                    visionLocator.captureCurrentScreen()
+                val state = _uiState.value
+                val needsDeviceContext = isScreenQuestion ||
+                    hasPronounReference ||
+                    isLiveSharing ||
+                    AiResponseCacheHelper.needsDeviceActionContext(clean)
+
+                val currentScreenLines: List<String>
+                val contactsSummary: String
+                val screenBmp: Bitmap?
+                val activePkg: String
+                if (needsDeviceContext) {
+                    activePkg = JarvisSystemBridge.activeScreenPackage.value
+                        .ifBlank { state.activeScreenPackage }
+                    val gathered = coroutineScope {
+                        val linesDeferred = async(Dispatchers.IO) {
+                            runCatching {
+                                JarvisSystemBridge.getAccessibilityService()?.collectVisibleTextTree(45).orEmpty()
+                            }.getOrElse { emptyList() }.ifEmpty { state.lastScreenLines }
+                        }
+                        val contactsDeferred = async(Dispatchers.IO) {
+                            runCatching {
+                                deviceExecutor.getContactsSummary(30).joinToString(", ")
+                            }.getOrElse { "" }
+                        }
+                        val bmpDeferred = async(Dispatchers.IO) {
+                            if (isScreenQuestion || isLiveSharing) {
+                                runCatching { visionLocator.captureCurrentScreen() }.getOrNull()
+                            } else {
+                                null
+                            }
+                        }
+                        Triple(linesDeferred.await(), contactsDeferred.await(), bmpDeferred.await())
+                    }
+                    currentScreenLines = gathered.first
+                    contactsSummary = gathered.second
+                    screenBmp = gathered.third
                 } else {
-                    null
+                    activePkg = ""
+                    currentScreenLines = emptyList()
+                    contactsSummary = ""
+                    screenBmp = null
                 }
 
-                val state = _uiState.value
-                val notesPreview = state.memory.notes.take(5).joinToString(", ") { it.title }
-                val tasksPreview = state.memory.tasks.filterNot { it.completed }.take(5).joinToString(", ") { it.title }
-                val contactsSummary = deviceExecutor.getContactsSummary(30).joinToString(", ")
-
-                syncSpeechPreferences()
+                val notesPreview = if (needsDeviceContext) {
+                    state.memory.notes.take(5).joinToString(", ") { it.title }
+                } else {
+                    ""
+                }
+                val tasksPreview = if (needsDeviceContext) {
+                    state.memory.tasks.filterNot { it.completed }.take(5).joinToString(", ") { it.title }
+                } else {
+                    ""
+                }
 
                 val response = aiManager.askGeneralAssistantStreaming(
                     userMessage = clean,
-                    installedApps = state.installedApps.map { it.label },
-                    recentContext = state.memory.contextSteps,
+                    installedApps = if (needsDeviceContext) state.installedApps.map { it.label } else emptyList(),
+                    recentContext = if (needsDeviceContext) state.memory.contextSteps else emptyList(),
                     recentConversations = state.memory.conversations.take(30),
                     conversationMemorySnapshot = latestMemorySnapshot,
                     activePackage = activePkg,
@@ -2033,12 +2287,26 @@ class JarvisEngineController private constructor(
                     onStreamDelta = { delta ->
                         val readyChunks: List<String>
                         val shouldBegin: Boolean
+                        val shouldExitThinking: Boolean
                         val livePreview: String?
+                        val cancelAnnounce: Boolean
                         synchronized(streamLock) {
+                            if (!firstRealTokenReceived && delta.isNotBlank()) {
+                                firstRealTokenReceived = true
+                                cancelAnnounce = true
+                            } else {
+                                cancelAnnounce = false
+                            }
                             readyChunks = streamBuffer.append(delta)
                             if (streamBuffer.mode == StreamSpeechBuffer.Mode.PLAIN_STREAM) {
                                 streamedDisplay.append(delta)
-                                livePreview = streamedDisplay.toString()
+                                val now = SystemClock.elapsedRealtime()
+                                livePreview = if (now - lastPreviewEmitMs >= 80L || readyChunks.isNotEmpty()) {
+                                    lastPreviewEmitMs = now
+                                    streamedDisplay.toString()
+                                } else {
+                                    null
+                                }
                             } else {
                                 livePreview = null
                             }
@@ -2048,6 +2316,22 @@ class JarvisEngineController private constructor(
                             } else {
                                 shouldBegin = false
                             }
+                            if (readyChunks.isNotEmpty() &&
+                                streamBuffer.mode == StreamSpeechBuffer.Mode.PLAIN_STREAM &&
+                                !exitedThinkingVisual
+                            ) {
+                                exitedThinkingVisual = true
+                                shouldExitThinking = true
+                            } else {
+                                shouldExitThinking = false
+                            }
+                        }
+                        if (cancelAnnounce) {
+                            announceJob.cancel()
+                        }
+                        if (shouldExitThinking) {
+                            _uiState.update { it.copy(aiRoutingState = AiRoutingState.Idle) }
+                            updateLiveCaption("Speaking...")
                         }
                         if (shouldBegin) {
                             speechManager.beginStreamingSpeech(lockManualMicAfter = true)
@@ -2066,26 +2350,36 @@ class JarvisEngineController private constructor(
                             streamedDisplay.setLength(0)
                             wasStarted = streamingSpeechStarted
                             streamingSpeechStarted = false
+                            exitedThinkingVisual = false
                         }
                         if (wasStarted) {
                             speechManager.cancelStreamingSpeech()
                         }
                     },
                     onRetrying = {
-                        updateLiveCaption("Thinking...")
+                        updateLiveCaption("Working on it...")
                         _uiState.update { it.copy(aiRoutingState = AiRoutingState.Processing) }
                     }
                 )
 
+                announceJob.cancel()
                 val didStartStreaming: Boolean
+                val didStreamPlainText: Boolean
+                val hadEmittedBeforeFlush: Boolean
                 val trailingChunks: List<String>
                 synchronized(streamLock) {
+                    firstRealTokenReceived = true
                     didStartStreaming = streamingSpeechStarted
-                    trailingChunks = if (streamingSpeechStarted) streamBuffer.flushRemaining() else emptyList()
+                    didStreamPlainText = streamBuffer.mode == StreamSpeechBuffer.Mode.PLAIN_STREAM
+                    hadEmittedBeforeFlush = streamBuffer.hasEmittedAny
+                    trailingChunks = if (streamingSpeechStarted && didStreamPlainText) {
+                        streamBuffer.flushRemaining()
+                    } else {
+                        emptyList()
+                    }
                 }
 
                 if (response.steps.isEmpty()) {
-                    conversationMemoryStore.recordTurn(displayUserText, response.spokenReply)
                     _uiState.update {
                         it.copy(
                             aiRoutingState = AiRoutingState.Idle,
@@ -2093,8 +2387,20 @@ class JarvisEngineController private constructor(
                         )
                     }
                     if (didStartStreaming && !response.fromCache) {
-                        trailingChunks.forEach { chunk ->
-                            speechManager.appendStreamingSpeechChunk(chunk)
+                        if (didStreamPlainText) {
+                            trailingChunks.forEach { chunk ->
+                                speechManager.appendStreamingSpeechChunk(chunk)
+                            }
+                            if (!hadEmittedBeforeFlush && trailingChunks.isEmpty() && response.spokenReply.isNotBlank()) {
+                                speechManager.appendStreamingSpeechChunk(response.spokenReply)
+                            }
+                        } else if (response.spokenReply.isNotBlank()) {
+                            // "Working on it." already queued while JSON_HOLD extracted spokenReply
+                            speechManager.appendStreamingSpeechChunk(response.spokenReply)
+                        }
+                        updateLiveCaption("Speaking...")
+                        speechManager.finishStreamingSpeech {
+                            openFiveSecondFollowUp(playConfirmationAfter = true)
                         }
                         persistCommandResult(
                             rawInput = displayUserText,
@@ -2107,10 +2413,10 @@ class JarvisEngineController private constructor(
                             useFollowUp = false,
                             suppressSpeech = true
                         )
-                        speechManager.finishStreamingSpeech {
-                            openFiveSecondFollowUp(playConfirmationAfter = true)
-                        }
                     } else {
+                        if (didStartStreaming) {
+                            speechManager.cancelStreamingSpeech()
+                        }
                         persistCommandResult(
                             rawInput = displayUserText,
                             source = "$source (${response.providerUsed})",
@@ -2122,6 +2428,9 @@ class JarvisEngineController private constructor(
                             useFollowUp = true,
                             playConfirmationAfter = true
                         )
+                    }
+                    scope.launch(Dispatchers.IO) {
+                        conversationMemoryStore.recordTurn(displayUserText, response.spokenReply)
                     }
                     return@launch
                 }
@@ -2135,7 +2444,6 @@ class JarvisEngineController private constructor(
                     summary = response.spokenReply,
                     steps = response.steps
                 )
-                conversationMemoryStore.recordTurn(displayUserText, plan.summary)
                 _uiState.update {
                     it.copy(
                         aiRoutingState = AiRoutingState.Idle,
@@ -2158,9 +2466,15 @@ class JarvisEngineController private constructor(
                     useFollowUp = false,
                     suppressSpeech = needsUnlock
                 )
+                scope.launch(Dispatchers.IO) {
+                    conversationMemoryStore.recordTurn(displayUserText, plan.summary)
+                }
 
-                executePlanFromIndex(startIndex = 0)
+                withContext(Dispatchers.Main.immediate) {
+                    executePlanFromIndex(startIndex = 0)
+                }
             } catch (e: TimeoutCancellationException) {
+                announceJob.cancel()
                 if (synchronized(streamLock) { streamingSpeechStarted }) {
                     speechManager.cancelStreamingSpeech()
                 }
@@ -2177,11 +2491,13 @@ class JarvisEngineController private constructor(
                 speakWithFollowUp(msg)
                 clearLiveCaptionSoon(msg)
             } catch (e: CancellationException) {
+                announceJob.cancel()
                 if (synchronized(streamLock) { streamingSpeechStarted }) {
                     speechManager.cancelStreamingSpeech()
                 }
                 throw e
             } catch (e: Exception) {
+                announceJob.cancel()
                 if (synchronized(streamLock) { streamingSpeechStarted }) {
                     speechManager.cancelStreamingSpeech()
                 }
@@ -2197,6 +2513,11 @@ class JarvisEngineController private constructor(
                 showBanner(msg)
                 speakWithFollowUp(msg)
                 clearLiveCaptionSoon(msg)
+            } finally {
+                announceJob.cancel()
+                if (workingAnnouncementJob === announceJob) {
+                    workingAnnouncementJob = null
+                }
             }
         }
     }
@@ -2933,11 +3254,11 @@ class JarvisEngineController private constructor(
         val withHistory = updatedMemory.copy(
             conversations = (listOf(entry) + updatedMemory.conversations).take(100)
         )
-        val saved = repository.saveMemory(withHistory)
-        refreshAfterMemoryChange(saved)
 
+        // Update UI and trigger speech immediately BEFORE disk persistence so cached/streamed replies never stall
         _uiState.update { state ->
             state.copy(
+                memory = withHistory,
                 lastSpokenResponse = spokenResponse,
                 activeSection = navigateTo ?: state.activeSection,
                 noteSearchQuery = noteSearchQuery ?: state.noteSearchQuery,
@@ -2951,6 +3272,11 @@ class JarvisEngineController private constructor(
             } else {
                 speechManager.speak(spokenResponse)
             }
+        }
+
+        scope.launch(Dispatchers.IO) {
+            val saved = repository.saveMemory(withHistory)
+            refreshAfterMemoryChange(saved)
         }
     }
 

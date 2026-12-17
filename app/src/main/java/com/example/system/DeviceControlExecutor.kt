@@ -56,11 +56,21 @@ class DeviceControlExecutor(private val context: Context) {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    fun getInstalledLauncherApps(): List<InstalledAppInfo> {
+    @Volatile
+    private var cachedLauncherApps: List<InstalledAppInfo>? = null
+    @Volatile
+    private var cachedLauncherAppsAtMs: Long = 0L
+
+    fun getInstalledLauncherApps(forceRefresh: Boolean = false): List<InstalledAppInfo> {
+        val now = System.currentTimeMillis()
+        val existing = cachedLauncherApps
+        if (!forceRefresh && existing != null && now - cachedLauncherAppsAtMs < 60_000L) {
+            return existing
+        }
         val pm = context.packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val resolved = pm.queryIntentActivities(intent, 0)
-        return resolved.mapNotNull { info ->
+        val fresh = resolved.mapNotNull { info ->
             val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
             if (pkg == context.packageName) return@mapNotNull null
             val label = info.loadLabel(pm).toString().trim()
@@ -68,6 +78,9 @@ class DeviceControlExecutor(private val context: Context) {
         }
             .distinctBy { it.packageName }
             .sortedBy { it.label.lowercase() }
+        cachedLauncherApps = fresh
+        cachedLauncherAppsAtMs = now
+        return fresh
     }
 
     fun openAppByName(query: String): DeviceActionOutcome {

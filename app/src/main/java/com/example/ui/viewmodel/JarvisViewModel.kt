@@ -147,6 +147,7 @@ data class JarvisUiState(
     val isWakeServiceRunning: Boolean = false,
     val isPassiveListeningActive: Boolean = false,
     val isConversationModeActive: Boolean = false,
+    val isHoldToTalkActive: Boolean = false,
     // 7. Learned Screen-Recording Skills
     val isLearningVideoSkill: Boolean = false,
     val videoLearningStatus: String = "",
@@ -180,6 +181,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun triggerPushToTalk() = controller.triggerPushToTalk()
     fun stopPushToTalk() = controller.stopPushToTalk()
+    fun startHoldToTalk() = controller.startHoldToTalk()
+    fun releaseHoldToTalk() = controller.releaseHoldToTalk()
     fun toggleContinuousListening() = controller.toggleContinuousListening()
     fun syncWakeServiceWithCurrentSettings() = controller.syncWakeServiceWithCurrentSettings()
     fun toggleMute() = controller.toggleMute()

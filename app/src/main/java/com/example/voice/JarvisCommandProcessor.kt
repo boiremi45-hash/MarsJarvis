@@ -165,6 +165,87 @@ object JarvisCommandProcessor {
         return clean in exactStopPhrases || clean.endsWith(" stop listening")
     }
 
+    fun isHideOrbPhrase(rawInput: String, wakeWord: String = "tony"): Boolean {
+        val rawNorm = rawInput.trim().lowercase()
+            .replace(Regex("[^a-z0-9\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (rawNorm.isBlank()) return false
+
+        val hasWake = containsAnyWakeTrigger(rawNorm, wakeWord)
+        val stripped = if (hasWake) {
+            stripAnyWakeTrigger(rawNorm, wakeWord)
+                .lowercase()
+                .replace(Regex("[^a-z0-9\\s]"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+        } else {
+            rawNorm
+        }
+
+        val explicitRaw = setOf(
+            "mars hide",
+            "hey mars hide",
+            "hide orb",
+            "hide the orb",
+            "mars hide orb",
+            "mars hide the orb",
+            "hey mars hide orb",
+            "hide floating orb",
+            "turn off orb",
+            "turn off the orb",
+            "turn off floating orb",
+            "disable floating orb",
+            "close orb",
+            "close floating orb",
+            "close the orb"
+        )
+        val explicitStripped = setOf(
+            "hide orb",
+            "hide the orb",
+            "hide floating orb",
+            "turn off orb",
+            "turn off the orb",
+            "turn off floating orb",
+            "disable floating orb",
+            "close orb",
+            "close floating orb",
+            "close the orb"
+        )
+        if (rawNorm in explicitRaw || stripped in explicitStripped) return true
+        // When user explicitly addresses Mars/wake trigger (e.g. "Mars hide"), stripped becomes "hide"
+        if (hasWake && (stripped == "hide" || stripped == "hide yourself")) return true
+        return false
+    }
+
+    fun isShowOrbPhrase(rawInput: String, wakeWord: String = "tony"): Boolean {
+        val rawNorm = rawInput.trim().lowercase()
+            .replace(Regex("[^a-z0-9\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (rawNorm.isBlank()) return false
+
+        val stripped = if (containsAnyWakeTrigger(rawNorm, wakeWord)) {
+            stripAnyWakeTrigger(rawNorm, wakeWord)
+                .lowercase()
+                .replace(Regex("[^a-z0-9\\s]"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+        } else {
+            rawNorm
+        }
+        val phrases = setOf(
+            "show orb",
+            "show the orb",
+            "mars show orb",
+            "show floating orb",
+            "turn on orb",
+            "turn on floating orb",
+            "enable floating orb"
+        )
+        return rawNorm in phrases || stripped in phrases
+    }
+
     fun findMatchingLearnedSkill(
         rawPrompt: String,
         skills: List<LearnedCommandSkill>
