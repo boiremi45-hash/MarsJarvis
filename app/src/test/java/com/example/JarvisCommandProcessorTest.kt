@@ -1121,4 +1121,113 @@ class JarvisCommandProcessorTest {
         )
         assertEquals("Waiting for messages in Telegram - 0 sent", waitingScope.bannerHeadline)
     }
+
+    @Test
+    fun screenCommandHelper_parsesCloseNowAndCurrentScreenActions() {
+        // Close now / force stop
+        assertTrue(com.example.voice.ScreenCommandHelper.isCloseNowCommand("Close now"))
+        assertTrue(com.example.voice.ScreenCommandHelper.isCloseNowCommand("Mars, close now!"))
+        assertTrue(com.example.voice.ScreenCommandHelper.isCloseNowCommand("Hey Mars force stop now"))
+        assertTrue(com.example.voice.ScreenCommandHelper.isCloseNowCommand("Close yourself now"))
+        assertFalse(com.example.voice.ScreenCommandHelper.isCloseNowCommand("Close YouTube"))
+        assertFalse(com.example.voice.ScreenCommandHelper.isCloseNowCommand("Close the ad on the current screen"))
+
+        // "[Action] on the current screen" / "on the screen"
+        val adReq = com.example.voice.ScreenCommandHelper.extractScreenAction("Cancel the ad on the current screen")
+        assertNotNull(adReq)
+        assertEquals(com.example.voice.ScreenActionVerb.DISMISS_AD, adReq!!.verb)
+
+        val playReq = com.example.voice.ScreenCommandHelper.extractScreenAction("Tap play on the screen")
+        assertNotNull(playReq)
+        assertEquals(com.example.voice.ScreenActionVerb.PLAY, playReq!!.verb)
+
+        val scrollReq = com.example.voice.ScreenCommandHelper.extractScreenAction("Scroll down on the current screen")
+        assertNotNull(scrollReq)
+        assertEquals(com.example.voice.ScreenActionVerb.SCROLL_DOWN, scrollReq!!.verb)
+
+        val backReq = com.example.voice.ScreenCommandHelper.extractScreenAction("Go back on the screen")
+        assertNotNull(backReq)
+        assertEquals(com.example.voice.ScreenActionVerb.BACK, backReq!!.verb)
+
+        val typeReq = com.example.voice.ScreenCommandHelper.extractScreenAction("Type hello world on the current screen")
+        assertNotNull(typeReq)
+        assertEquals(com.example.voice.ScreenActionVerb.TYPE, typeReq!!.verb)
+        assertEquals("hello world", typeReq.typeValue)
+
+        val genericReq = com.example.voice.ScreenCommandHelper.extractScreenAction("Press Continue on the current screen")
+        assertNotNull(genericReq)
+        assertEquals(com.example.voice.ScreenActionVerb.TAP, genericReq!!.verb)
+        assertEquals("Continue", genericReq.targetText)
+
+        // Explain mode must NOT be hijacked
+        assertNull(com.example.voice.ScreenCommandHelper.extractScreenAction("Explain what is on the screen"))
+
+        // Silent screen node matching
+        val nodes = listOf(
+            com.example.voice.SilentScreenNode(
+                label = "Sponsored Offer - Download Now to save 50 percent on your order today",
+                text = "Sponsored Offer - Download Now to save 50 percent on your order today",
+                centerX = 540,
+                centerY = 900,
+                isClickable = true
+            ),
+            com.example.voice.SilentScreenNode(
+                label = "Skip Ad",
+                text = "Skip Ad",
+                resourceId = "skip_ad_button",
+                centerX = 960,
+                centerY = 180,
+                isClickable = true
+            ),
+            com.example.voice.SilentScreenNode(
+                label = "Continue",
+                text = "Continue",
+                centerX = 540,
+                centerY = 1600,
+                isClickable = true
+            )
+        )
+        assertEquals(1, com.example.voice.ScreenCommandHelper.findBestMatchingNodeIndex(adReq, nodes))
+        assertEquals(2, com.example.voice.ScreenCommandHelper.findBestMatchingNodeIndex(genericReq, nodes))
+    }
+
+    @Test
+    fun uiRebuildVerifierAndParser_validateAccessKeyAndClampStyleTokens() {
+        assertTrue(com.example.ui.theme.UiRebuildKeyVerifier.verify("V-TYPEMARSREBUILDv8"))
+        assertTrue(com.example.ui.theme.UiRebuildKeyVerifier.verify("  V-TYPEMARSREBUILDv8  "))
+        assertFalse(com.example.ui.theme.UiRebuildKeyVerifier.verify("wrong-key"))
+        assertFalse(com.example.ui.theme.UiRebuildKeyVerifier.verify(""))
+        assertFalse(com.example.ui.theme.UiRebuildKeyVerifier.verify("v-typemarsrebuildv8"))
+
+        val parsed = com.example.ui.theme.UiRebuildParser.parseStyleJson(
+            rawText = """
+                ```json
+                {
+                  "styleName": "Sapphire Glass",
+                  "description": "Cool sapphire frosted cards with bright mint accents.",
+                  "primaryHex": "38bdf8",
+                  "onPrimaryHex": "#082F49",
+                  "secondaryHex": "#0EA5E9",
+                  "accentHex": "#34D399",
+                  "backgroundHex": "not-a-color",
+                  "cardSurfaceHex": "#0F172A",
+                  "textPrimaryHex": "#F8FAFC",
+                  "cornerRadiusDp": 99,
+                  "borderWidthDp": 5.0,
+                  "cardAlpha": 0.2,
+                  "fontStyle": "clean"
+                }
+                ```
+            """.trimIndent(),
+            fallbackPrompt = "Sapphire glass"
+        )
+        assertTrue(parsed.isCustomActive)
+        assertEquals("Sapphire Glass", parsed.styleName)
+        assertEquals("#38BDF8", parsed.primaryHex)
+        assertEquals("#070B14", parsed.backgroundHex) // invalid hex safely falls back
+        assertEquals(30, parsed.cornerRadiusDp) // clamped to 4..30
+        assertEquals(2.5f, parsed.borderWidthDp) // clamped to 0.5..2.5
+        assertEquals(0.65f, parsed.cardAlpha) // clamped to 0.65..0.98
+        assertEquals("clean", parsed.fontStyle)
+    }
 }

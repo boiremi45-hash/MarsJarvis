@@ -75,6 +75,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -96,6 +97,7 @@ import com.example.ui.components.HudBottomNavBar
 import com.example.ui.components.HudSidebarContent
 import com.example.ui.components.OrbitalCoreVisualizer
 import com.example.ui.components.TypewriterOrbCaption
+import com.example.ui.components.UiRebuildTransitionOverlay
 import com.example.ui.components.sectionDisplayLabel
 import com.example.ui.screens.DeviceScreen
 import com.example.ui.screens.HomeScreen
@@ -108,6 +110,7 @@ import com.example.ui.theme.GoldAmber
 import com.example.ui.theme.GoldPrimary
 import com.example.ui.theme.HudBorderMuted
 import com.example.ui.theme.HudGlassPanel
+import com.example.ui.theme.LocalMarsUiStyle
 import com.example.ui.theme.MarsJarvisTheme
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.OrbEmerald
@@ -137,8 +140,13 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.BLACK)
         )
         setContent {
-            MarsJarvisTheme {
-                MarsJarvisApp()
+            val vm: JarvisViewModel = viewModel()
+            val rootUiState by vm.uiState.collectAsStateWithLifecycle()
+            MarsJarvisTheme(customStyle = rootUiState.uiRebuildState.activeCustomStyle) {
+                MarsJarvisApp(
+                    viewModel = vm,
+                    onForceCloseActivity = { finishAndRemoveTask() }
+                )
             }
         }
     }
@@ -147,7 +155,8 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MarsJarvisApp(
-    viewModel: JarvisViewModel = viewModel()
+    viewModel: JarvisViewModel = viewModel(),
+    onForceCloseActivity: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -161,8 +170,31 @@ fun MarsJarvisApp(
     var pickedSkillVideoUriString by rememberSaveable { mutableStateOf<String?>(null) }
     var pickedSkillVideoName by rememberSaveable { mutableStateOf("") }
     var isPreparingSkillVideo by remember { mutableStateOf(false) }
+    var pickedUiRefUriString by rememberSaveable { mutableStateOf<String?>(null) }
+    var pickedUiRefName by rememberSaveable { mutableStateOf("") }
+    var pickedUiRefIsVideo by rememberSaveable { mutableStateOf(false) }
     val pickedSkillVideoUri = remember(pickedSkillVideoUriString) {
         pickedSkillVideoUriString?.let { runCatching { Uri.parse(it) }.getOrNull() }
+    }
+    val pickedUiRefUri = remember(pickedUiRefUriString) {
+        pickedUiRefUriString?.let { runCatching { Uri.parse(it) }.getOrNull() }
+    }
+
+    val uiRefMediaPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            val mime = context.contentResolver.getType(uri).orEmpty().lowercase()
+            val name = resolveVideoDisplayName(context, uri)
+            val isVideo = mime.startsWith("video/") ||
+                name.endsWith(".mp4", true) ||
+                name.endsWith(".mov", true) ||
+                name.endsWith(".mkv", true) ||
+                name.endsWith(".webm", true)
+            pickedUiRefIsVideo = isVideo
+            pickedUiRefName = name
+            pickedUiRefUriString = uri.toString()
+        }
     }
 
     val handleSelectedSkillVideo: (Uri?) -> Unit = { uri ->
@@ -517,6 +549,11 @@ fun MarsJarvisApp(
                 requestPhoneContactsPermission()
             }
         }
+        launch {
+            JarvisSystemBridge.closeAppSignal.collect {
+                onForceCloseActivity()
+            }
+        }
     }
 
     LaunchedEffect(uiState.statusBannerMessage) {
@@ -546,10 +583,18 @@ fun MarsJarvisApp(
         uiState.isConversationModeActive ||
         uiState.isHoldToTalkActive
 
+    val activeUiStyle = LocalMarsUiStyle.current
+    val backdropBrush = Brush.verticalGradient(
+        colors = listOf(
+            activeUiStyle.backgroundColor,
+            activeUiStyle.backdropEndColor
+        )
+    )
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(ObsidianVoid)
+            .background(backdropBrush)
     ) {
         val isWideScreen = maxWidth >= 720.dp
 
@@ -613,6 +658,26 @@ fun MarsJarvisApp(
                                 onBrowseVideoFileForSkill = {
                                     skillVideoBrowseLauncher.launch(arrayOf("video/*"))
                                 },
+                                selectedUiRefName = pickedUiRefName,
+                                selectedUiRefType = if (pickedUiRefIsVideo) "Video" else "Photo",
+                                onPickUiReferenceMedia = {
+                                    uiRefMediaPickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                                    )
+                                },
+                                onClearUiReferenceMedia = {
+                                    pickedUiRefUriString = null
+                                    pickedUiRefName = ""
+                                    pickedUiRefIsVideo = false
+                                },
+                                onTransformUiStyle = { prompt ->
+                                    viewModel.transformUiStyle(
+                                        prompt = prompt,
+                                        referenceUri = pickedUiRefUri,
+                                        isVideoReference = pickedUiRefIsVideo,
+                                        referenceLabel = pickedUiRefName
+                                    )
+                                },
                                 onOpenDrawer = null
                             )
                         }
@@ -623,7 +688,7 @@ fun MarsJarvisApp(
             ModalNavigationDrawer(
                 drawerState = drawerState,
                 drawerContent = {
-                    ModalDrawerSheet(drawerContainerColor = ObsidianVoid) {
+                    ModalDrawerSheet(drawerContainerColor = activeUiStyle.backgroundColor) {
                         HudSidebarContent(
                             activeSection = uiState.activeSection,
                             onSelectSection = { section ->
@@ -637,7 +702,7 @@ fun MarsJarvisApp(
                 }
             ) {
                 Scaffold(
-                    containerColor = ObsidianVoid,
+                    containerColor = Color.Transparent,
                     snackbarHost = { SnackbarHost(snackbarHostState) },
                     topBar = {
                         if (uiState.activeSection != AppSection.HOME) {
@@ -647,12 +712,12 @@ fun MarsJarvisApp(
                                         Text(
                                             text = "MARS JARVIS",
                                             style = MaterialTheme.typography.titleMedium,
-                                            color = GoldPrimary
+                                            color = activeUiStyle.primaryColor
                                         )
                                         Text(
                                             text = " // ${sectionDisplayLabel(uiState.activeSection).uppercase()}",
                                             style = MaterialTheme.typography.labelMedium,
-                                            color = GoldAmber
+                                            color = activeUiStyle.secondaryColor
                                         )
                                     }
                                 },
@@ -666,7 +731,7 @@ fun MarsJarvisApp(
                                         Icon(
                                             imageVector = Icons.Filled.Menu,
                                             contentDescription = stringResource(id = R.string.cd_open_drawer),
-                                            tint = GoldPrimary
+                                            tint = activeUiStyle.primaryColor
                                         )
                                     }
                                 },
@@ -719,7 +784,7 @@ fun MarsJarvisApp(
                                     }
                                 },
                                 colors = TopAppBarDefaults.topAppBarColors(
-                                    containerColor = ObsidianVoid
+                                    containerColor = activeUiStyle.surfaceColor
                                 )
                             )
                         }
@@ -786,6 +851,26 @@ fun MarsJarvisApp(
                             onBrowseVideoFileForSkill = {
                                 skillVideoBrowseLauncher.launch(arrayOf("video/*"))
                             },
+                            selectedUiRefName = pickedUiRefName,
+                            selectedUiRefType = if (pickedUiRefIsVideo) "Video" else "Photo",
+                            onPickUiReferenceMedia = {
+                                uiRefMediaPickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                                )
+                            },
+                            onClearUiReferenceMedia = {
+                                pickedUiRefUriString = null
+                                pickedUiRefName = ""
+                                pickedUiRefIsVideo = false
+                            },
+                            onTransformUiStyle = { prompt ->
+                                viewModel.transformUiStyle(
+                                    prompt = prompt,
+                                    referenceUri = pickedUiRefUri,
+                                    isVideoReference = pickedUiRefIsVideo,
+                                    referenceLabel = pickedUiRefName
+                                )
+                            },
                             onOpenDrawer = { scope.launch { drawerState.open() } }
                         )
                     }
@@ -798,6 +883,13 @@ fun MarsJarvisApp(
             isScanning = uiState.isStorageScanning,
             progress = uiState.storageScanProgress,
             captionText = uiState.liveActionCaption
+        )
+
+        // Full-Screen UI Rebuild Transformation Animation Overlay
+        UiRebuildTransitionOverlay(
+            isVisible = uiState.uiRebuildState.isTransforming,
+            progress = uiState.uiRebuildState.transformProgress,
+            statusText = uiState.uiRebuildState.transformStatus
         )
     }
 
@@ -908,6 +1000,11 @@ private fun JarvisSectionContent(
     isPreparingSkillVideo: Boolean,
     onPickVideoForSkill: () -> Unit,
     onBrowseVideoFileForSkill: () -> Unit,
+    selectedUiRefName: String,
+    selectedUiRefType: String,
+    onPickUiReferenceMedia: () -> Unit,
+    onClearUiReferenceMedia: () -> Unit,
+    onTransformUiStyle: (String) -> Unit,
     onOpenDrawer: (() -> Unit)?,
     modifier: Modifier = Modifier
 ) {
@@ -1050,7 +1147,15 @@ private fun JarvisSectionContent(
                 onStopAutoChat = viewModel::stopAutoChat,
                 onOpenAccessibilitySettings = { viewModel.openSettingsPanel("accessibility") },
                 onOpenNotificationSettings = { viewModel.openSettingsPanel("notification_access") },
-                onClearAutoChatDebugLog = viewModel::clearAutoChatDebugLog
+                onClearAutoChatDebugLog = viewModel::clearAutoChatDebugLog,
+                selectedUiRefName = selectedUiRefName,
+                selectedUiRefType = selectedUiRefType,
+                onUnlockUiRebuild = viewModel::unlockUiRebuildStudio,
+                onLockUiRebuild = viewModel::lockUiRebuildStudio,
+                onPickUiReferenceMedia = onPickUiReferenceMedia,
+                onClearUiReferenceMedia = onClearUiReferenceMedia,
+                onTransformUiStyle = onTransformUiStyle,
+                onResetUiToDefault = viewModel::resetUiToDefault
             )
         }
     }

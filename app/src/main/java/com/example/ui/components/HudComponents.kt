@@ -104,6 +104,7 @@ import com.example.ui.theme.HudBorderCyan
 import com.example.ui.theme.HudBorderMuted
 import com.example.ui.theme.HudGlassPanel
 import com.example.ui.theme.HudGlassPanelElevated
+import com.example.ui.theme.LocalMarsUiStyle
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.OrbEmerald
 import com.example.ui.theme.SignalEmeraldContainer
@@ -149,24 +150,32 @@ fun HudGlassCard(
     onClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    val shape = RoundedCornerShape(18.dp)
+    val style = LocalMarsUiStyle.current
+    val resolvedRadius = if (style.isCustomActive) style.cornerRadiusDp.dp else 18.dp
+    val resolvedBorderColor = if (style.isCustomActive && borderColor == HudBorderCyan) style.borderColor else borderColor
+    val resolvedBorderWidth = if (style.isCustomActive) style.borderWidthDp.dp else 1.dp
+    val resolvedTopBg = if (style.isCustomActive) style.cardElevatedColor else HudGlassPanelElevated
+    val resolvedBottomBg = if (style.isCustomActive) style.cardSurfaceColor else HudGlassPanel
+    val resolvedGlow = if (style.isCustomActive) style.primaryColor.copy(alpha = 0.25f) else GoldGlow
+
+    val shape = RoundedCornerShape(resolvedRadius)
     val baseModifier = modifier
         .shadow(
             elevation = 8.dp,
             shape = shape,
-            ambientColor = GoldGlow,
-            spotColor = GoldGlow
+            ambientColor = resolvedGlow,
+            spotColor = resolvedGlow
         )
         .clip(shape)
         .background(
             brush = Brush.verticalGradient(
                 colors = listOf(
-                    HudGlassPanelElevated,
-                    HudGlassPanel
+                    resolvedTopBg,
+                    resolvedBottomBg
                 )
             )
         )
-        .border(BorderStroke(1.dp, borderColor), shape)
+        .border(BorderStroke(resolvedBorderWidth, resolvedBorderColor), shape)
         .let { mod ->
             if (onClick != null) mod.clickable(onClick = onClick) else mod
         }
@@ -425,10 +434,14 @@ fun HudBottomNavBar(
     val latestHoldStart by rememberUpdatedState(onCenterMicHoldStart)
     val latestHoldEnd by rememberUpdatedState(onCenterMicHoldEnd)
 
+    val style = LocalMarsUiStyle.current
+    val navBg = if (style.isCustomActive) style.surfaceColor.copy(alpha = 0.96f) else DeepSpaceSurface.copy(alpha = 0.98f)
+    val navBorder = if (style.isCustomActive) style.borderColor.copy(alpha = 0.4f) else HudBorderMuted
+
     Surface(
         modifier = modifier.fillMaxWidth(),
-        color = DeepSpaceSurface.copy(alpha = 0.98f),
-        border = BorderStroke(1.dp, HudBorderMuted)
+        color = navBg,
+        border = BorderStroke(1.dp, navBorder)
     ) {
         Row(
             modifier = Modifier
@@ -467,18 +480,18 @@ fun HudBottomNavBar(
                         .shadow(
                             elevation = 16.dp,
                             shape = CircleShape,
-                            ambientColor = if (isListening) OrbEmerald else GoldPrimary,
-                            spotColor = if (isListening) OrbEmerald else GoldPrimary
+                            ambientColor = if (isListening) style.accentColor else style.primaryColor,
+                            spotColor = if (isListening) style.accentColor else style.primaryColor
                         )
                         .clip(CircleShape)
                         .background(
                             brush = if (isListening) {
-                                Brush.radialGradient(listOf(OrbEmerald, Color(0xFF00CC6A)))
+                                Brush.radialGradient(listOf(style.accentColor, style.accentColor.copy(alpha = 0.78f)))
                             } else {
-                                Brush.radialGradient(listOf(GoldPrimary, GoldAmber))
+                                Brush.radialGradient(listOf(style.primaryColor, style.secondaryColor))
                             }
                         )
-                        .border(2.dp, TextPrimary.copy(alpha = 0.35f), CircleShape)
+                        .border(2.dp, style.textPrimaryColor.copy(alpha = 0.35f), CircleShape)
                         .pointerInput(Unit) {
                             detectTapGestures(
                                 onPress = {
@@ -518,7 +531,7 @@ fun HudBottomNavBar(
                     Icon(
                         imageVector = Icons.Filled.Mic,
                         contentDescription = null,
-                        tint = ObsidianVoid,
+                        tint = style.onPrimaryColor,
                         modifier = Modifier.size(28.dp)
                     )
                 }
@@ -550,12 +563,15 @@ private fun BottomNavTabItem(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val tint = if (selected) GoldPrimary else TextSecondary
+    val style = LocalMarsUiStyle.current
+    val tint = if (selected) style.primaryColor else style.textSecondaryColor
+    val pillColor = if (selected) style.primaryColor.copy(alpha = 0.18f) else Color.Transparent
+    val radius = if (style.isCustomActive) (style.cornerRadiusDp * 0.7f).dp else 12.dp
     Column(
         modifier = modifier
             .minimumInteractiveComponentSize()
-            .clip(RoundedCornerShape(12.dp))
-            .background(if (selected) GoldContainer else Color.Transparent)
+            .clip(RoundedCornerShape(radius))
+            .background(pillColor)
             .clickable(onClick = onClick)
             .padding(vertical = 6.dp, horizontal = 4.dp)
             .testTag("nav_${section.name.lowercase()}"),
@@ -586,24 +602,25 @@ fun HudSidebarContent(
     pendingTaskCount: Int,
     modifier: Modifier = Modifier
 ) {
+    val style = LocalMarsUiStyle.current
     Column(
         modifier = modifier
             .fillMaxHeight()
             .width(248.dp)
-            .background(ObsidianVoid)
-            .border(BorderStroke(1.dp, HudBorderMuted))
+            .background(style.backgroundColor)
+            .border(BorderStroke(1.dp, style.borderColor.copy(alpha = 0.35f)))
             .padding(horizontal = 14.dp, vertical = 20.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Text(
             text = "MARS JARVIS",
             style = MaterialTheme.typography.headlineSmall,
-            color = GoldPrimary
+            color = style.primaryColor
         )
         Text(
-            text = "GOLD AI OS // UNIVERSAL V2",
+            text = if (style.isCustomActive) style.styleName.uppercase() else "GOLD AI OS // UNIVERSAL V2",
             style = MaterialTheme.typography.labelSmall,
-            color = GoldAmber
+            color = style.secondaryColor
         )
         Spacer(modifier = Modifier.height(12.dp))
 

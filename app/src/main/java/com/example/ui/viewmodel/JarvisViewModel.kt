@@ -26,6 +26,7 @@ import com.example.system.AutoChatUiState
 import com.example.system.InstalledAppInfo
 import com.example.system.JarvisEngineController
 import com.example.system.StorageScanResult
+import com.example.ui.theme.UiRebuildState
 import com.example.voice.AppSection
 import com.example.voice.TtsVoiceOption
 import com.example.voice.VoiceActivationState
@@ -161,7 +162,9 @@ data class JarvisUiState(
     val rememberedEntityLabel: String? = null,
     val conversationTurnCount: Int = 0,
     // 11. Available Android TTS Voices (for Mars & Luna voice pickers)
-    val availableTtsVoices: List<TtsVoiceOption> = emptyList()
+    val availableTtsVoices: List<TtsVoiceOption> = emptyList(),
+    // 12. Temporary UI Rebuild Studio (key-gated)
+    val uiRebuildState: UiRebuildState = UiRebuildState()
 )
 
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
@@ -309,4 +312,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun clearAutoChatDebugLog() = controller.clearAutoChatDebugLog()
     fun stopAutoChat() = controller.stopAutoChat()
     fun forgetEverything() = controller.forgetEverything()
+
+    // 10. UI Rebuild Studio & Force Close
+    fun unlockUiRebuildStudio(key: String) = controller.unlockUiRebuildStudio(key)
+    fun lockUiRebuildStudio() = controller.lockUiRebuildStudio()
+    fun transformUiStyle(prompt: String, referenceUri: Uri?, isVideoReference: Boolean, referenceLabel: String) =
+        controller.transformUiStyle(prompt, referenceUri, isVideoReference, referenceLabel)
+    fun resetUiToDefault() = controller.resetUiToDefault()
+    fun forceCloseMarsNow() = controller.closeMarsNow()
 }

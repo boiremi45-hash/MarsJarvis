@@ -20,6 +20,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import com.example.voice.SilentScreenNode
 import kotlin.coroutines.resume
 
 data class ActiveChatHeaderInfo(
@@ -97,6 +98,62 @@ class JarvisAccessibilityService : AccessibilityService() {
         JarvisSystemBridge.updateScreenSnapshot(pkg, lines)
         return lines
     }
+
+    /**
+     * Ultra-lightweight silent capture used by the 0.5s background screen watcher.
+     * Targets the real foreground application window (ignoring Mars floating orb overlay).
+     */
+    fun captureSilentScreenContext(maxNodes: Int = 48): Pair<String, List<SilentScreenNode>> {
+        val preferredPkg = JarvisSystemBridge.activeScreenPackage.value
+        val root = findApplicationRoot(preferredPkg) ?: rootInActiveWindow ?: return "" to emptyList()
+        val pkg = root.packageName?.toString().orEmpty()
+        val nodes = mutableListOf<SilentScreenNode>()
+        val seenKeys = HashSet<String>(maxNodes * 2)
+        val rect = Rect()
+
+        fun visit(node: AccessibilityNodeInfo, depth: Int) {
+            if (nodes.size >= maxNodes || depth > 14) return
+            if (node.isVisibleToUser) {
+                val rawText = node.text?.toString()?.trim().orEmpty()
+                val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
+                val rawRes = node.viewIdResourceName.orEmpty().substringAfterLast('/')
+                val isInteresting = node.isClickable || node.isEditable || rawText.isNotEmpty() || rawDesc.isNotEmpty()
+                if (isInteresting && (rawText.isNotEmpty() || rawDesc.isNotEmpty() || rawRes.isNotEmpty())) {
+                    node.getBoundsInScreen(rect)
+                    if (!rect.isEmpty && rect.width() > 4 && rect.height() > 4) {
+                        val label = rawText.ifBlank { rawDesc }.ifBlank { rawRes }.replace(Regex("\\s+"), " ").take(80)
+                        val dedupKey = "${label.lowercase(Locale.US)}|${rect.centerX() / 16}|${rect.centerY() / 16}"
+                        if (seenKeys.add(dedupKey)) {
+                            nodes.add(
+                                SilentScreenNode(
+                                    label = label,
+                                    text = rawText.take(80),
+                                    contentDescription = rawDesc.take(80),
+                                    resourceId = rawRes.take(48),
+                                    centerX = rect.centerX(),
+                                    centerY = rect.centerY(),
+                                    width = rect.width(),
+                                    height = rect.height(),
+                                    isClickable = node.isClickable || node.parent?.isClickable == true,
+                                    isEditable = node.isEditable
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                visit(child, depth + 1)
+                if (nodes.size >= maxNodes) break
+            }
+        }
+
+        visit(root, 0)
+        return pkg to nodes
+    }
+
+    fun pressBackGlobal(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
 
     /**
      * Hybrid Step A: Find node by text, contentDescription, resource-id, or semantic synonyms.

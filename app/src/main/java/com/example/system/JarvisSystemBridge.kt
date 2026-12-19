@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import com.example.voice.SilentScreenNode
 import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 
@@ -138,6 +139,31 @@ object JarvisSystemBridge {
 
     private val _unlockResultEvents = MutableSharedFlow<Boolean>(extraBufferCapacity = 8)
     val unlockResultEvents: SharedFlow<Boolean> = _unlockResultEvents.asSharedFlow()
+
+    private val _silentScreenNodes = MutableStateFlow<List<SilentScreenNode>>(emptyList())
+    val silentScreenNodes: StateFlow<List<SilentScreenNode>> = _silentScreenNodes.asStateFlow()
+
+    private val _lastSilentScanAtMs = MutableStateFlow(0L)
+    val lastSilentScanAtMs: StateFlow<Long> = _lastSilentScanAtMs.asStateFlow()
+
+    private val _closeAppSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    val closeAppSignal: SharedFlow<Unit> = _closeAppSignal.asSharedFlow()
+
+    fun updateSilentScreenNodes(
+        packageName: String,
+        nodes: List<SilentScreenNode>,
+        timestampMs: Long
+    ) {
+        if (packageName.isNotBlank()) {
+            _activeScreenPackage.value = packageName
+        }
+        _silentScreenNodes.value = nodes
+        _lastSilentScanAtMs.value = timestampMs
+    }
+
+    fun emitCloseAppNow() {
+        _closeAppSignal.tryEmit(Unit)
+    }
 
     fun setWakeServiceState(
         running: Boolean,

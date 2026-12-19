@@ -32,6 +32,7 @@ import com.example.ai.UniversalCommandPlanner
 import com.example.ai.UniversalExecutionPlan
 import com.example.ai.UniversalPlanStep
 import com.example.ai.UniversalVerb
+import com.example.ai.UiStyleRebuilder
 import com.example.ai.VideoCommandLearner
 import com.example.ai.VisionLocator
 import com.example.data.model.AssistantVoicePersona
@@ -56,10 +57,16 @@ import com.example.ui.viewmodel.IncomingMessageAlert
 import com.example.ui.viewmodel.JarvisUiState
 import com.example.ui.viewmodel.MemoryTab
 import com.example.ui.viewmodel.TaskStatusFilter
+import com.example.ui.theme.CustomUiStyle
+import com.example.ui.theme.UiRebuildKeyVerifier
+import com.example.ui.theme.UiRebuildState
 import com.example.voice.AppSection
 import com.example.voice.JarvisCommandProcessor
 import com.example.voice.JarvisSpeechManager
 import com.example.voice.LocalDeviceAction
+import com.example.voice.ScreenActionRequest
+import com.example.voice.ScreenActionVerb
+import com.example.voice.ScreenCommandHelper
 import com.example.voice.VoiceActivationState
 import com.example.voice.VoiceConfirmationDecision
 import com.example.voice.VoiceTurnGateHelper
@@ -103,6 +110,7 @@ class JarvisEngineController private constructor(
     private val storageScanner = StorageScanner(appContext)
     private val universalPlanner = UniversalCommandPlanner(appContext)
     private val videoCommandLearner = VideoCommandLearner(appContext)
+    private val uiStyleRebuilder = UiStyleRebuilder(appContext)
     private val stepExecutor = UniversalStepExecutor(appContext, deviceExecutor, visionLocator)
     private val taskCheckpointManager = TaskCheckpointManager(appContext)
     private val autoChatManager = AutoChatManager(
@@ -139,6 +147,10 @@ class JarvisEngineController private constructor(
     private var captionClearJob: Job? = null
     private var storageScanJob: Job? = null
     private var liveShareJob: Job? = null
+    private var silentScreenWatcherJob: Job? = null
+    private var uiTransformJob: Job? = null
+    @Volatile
+    private var isForceClosedByUser = false
     private var pendingLiveShareAfterConsent = false
     private var lastAutoScanEpochMs = 0L
     private var lastExternalAppBeforeAction = ""
@@ -364,6 +376,7 @@ class JarvisEngineController private constructor(
         }
         loadMemory()
         refreshDeviceSystemStatus()
+        startSilentScreenWatcher()
     }
 
     fun saveUserGeminiApiKey(rawKey: String) {
@@ -1513,6 +1526,12 @@ class JarvisEngineController private constructor(
         val currentWake = currentMem.settings.wakeWord.ifBlank { "tony" }
         val isAutoChatActive = _uiState.value.autoChatState.isActive
 
+        // 0. Immediate force-stop / close Mars Jarvis ("Close now")
+        if (ScreenCommandHelper.isCloseNowCommand(rawInput, currentWake)) {
+            closeMarsNow()
+            return
+        }
+
         // 0A. Auto Chat Mode Commands (Start / Scope / Group Reply / Inject / Stop)
         when (val acCmd = AutoChatParser.parseCommand(rawInput, currentWake, isAutoChatActive)) {
             AutoChatCommand.Stop -> {
@@ -1822,6 +1841,13 @@ class JarvisEngineController private constructor(
                     }
                     clearLiveCaptionSoon(out.message)
                 }
+                return@launch
+            }
+
+            // Direct action on whatever is currently visible on the screen ("[action] on the current screen")
+            val screenAction = ScreenCommandHelper.extractScreenAction(cleanPrompt, wakeWord)
+            if (screenAction != null) {
+                executeCurrentScreenAction(screenAction, rawInput = cleanPrompt, source = source)
                 return@launch
             }
 
@@ -3695,6 +3721,377 @@ class JarvisEngineController private constructor(
             appScope = AutoChatAppScope.fromStored(memory.settings.autoChatAppScope),
             replyToAllInGroup = memory.settings.autoChatReplyToAllInGroup
         )
+    }
+
+    /**
+     * Silently captures the active foreground screen node tree every 0.5 seconds so Mars Jarvis
+     * always knows what is on screen without speaking or updating status captions.
+     * Pauses automatically while Auto Chat is active or after "Close now".
+     */
+    private fun startSilentScreenWatcher() {
+        silentScreenWatcherJob?.cancel()
+        isForceClosedByUser = false
+        silentScreenWatcherJob = scope.launch(Dispatchers.IO) {
+            while (!isForceClosedByUser) {
+                runCatching {
+                    if (!JarvisSystemBridge.autoChatActive.value) {
+                        val acc = JarvisSystemBridge.getAccessibilityService()
+                        if (acc != null) {
+                            val (pkg, nodes) = acc.captureSilentScreenContext(maxNodes = 48)
+                            if (pkg.isNotBlank() && pkg != appContext.packageName) {
+                                JarvisSystemBridge.updateSilentScreenNodes(
+                                    packageName = pkg,
+                                    nodes = nodes,
+                                    timestampMs = SystemClock.elapsedRealtime()
+                                )
+                            } else if (nodes.isNotEmpty()) {
+                                JarvisSystemBridge.updateSilentScreenNodes(
+                                    packageName = pkg.ifBlank { JarvisSystemBridge.activeScreenPackage.value },
+                                    nodes = nodes,
+                                    timestampMs = SystemClock.elapsedRealtime()
+                                )
+                            }
+                        }
+                    }
+                }
+                delay(500L)
+            }
+        }
+    }
+
+    private suspend fun executeCurrentScreenAction(
+        request: ScreenActionRequest,
+        rawInput: String,
+        source: String
+    ) {
+        val acc = JarvisSystemBridge.getAccessibilityService()
+        val now = SystemClock.elapsedRealtime()
+        val ageMs = now - JarvisSystemBridge.lastSilentScanAtMs.value
+        val cachedNodes = if (ageMs <= 1_500L && JarvisSystemBridge.silentScreenNodes.value.isNotEmpty()) {
+            JarvisSystemBridge.silentScreenNodes.value
+        } else if (acc != null) {
+            val (pkg, freshNodes) = withContext(Dispatchers.IO) {
+                acc.captureSilentScreenContext(maxNodes = 48)
+            }
+            if (freshNodes.isNotEmpty()) {
+                JarvisSystemBridge.updateSilentScreenNodes(pkg, freshNodes, SystemClock.elapsedRealtime())
+            }
+            freshNodes
+        } else {
+            emptyList()
+        }
+
+        val showPointer = _uiState.value.memory.settings.showMousePointer
+        var succeeded = false
+        var reply = ""
+
+        when (request.verb) {
+            ScreenActionVerb.SCROLL_DOWN -> {
+                succeeded = acc?.scrollScreen(forward = true) == true
+                reply = if (succeeded) "Scrolled down." else "Enable Accessibility to scroll the screen."
+            }
+            ScreenActionVerb.SCROLL_UP -> {
+                succeeded = acc?.scrollScreen(forward = false) == true
+                reply = if (succeeded) "Scrolled up." else "Enable Accessibility to scroll the screen."
+            }
+            ScreenActionVerb.BACK -> {
+                succeeded = acc?.pressBackGlobal() == true
+                reply = if (succeeded) "Went back." else "Enable Accessibility to go back."
+            }
+            ScreenActionVerb.TYPE -> {
+                succeeded = acc?.typeIntoField(request.typeValue) == true
+                reply = if (succeeded) "Typed it on screen." else "I could not find an input field on the screen."
+            }
+            else -> {
+                // Step 1: Instant match against the live 0.5s silent screen node map
+                val matchIdx = ScreenCommandHelper.findBestMatchingNodeIndex(request, cachedNodes)
+                if (acc != null && matchIdx != null) {
+                    val node = cachedNodes[matchIdx]
+                    if (showPointer) {
+                        JarvisSystemBridge.emitVisualGuide(
+                            VisualGuideCommand.MoveAndTap(node.centerX.toFloat(), node.centerY.toFloat(), true)
+                        )
+                        delay(180L)
+                    }
+                    succeeded = acc.tapAtCoordinates(node.centerX.toFloat(), node.centerY.toFloat())
+                    if (!succeeded) {
+                        succeeded = acc.clickNodeByTarget(node.text.ifBlank { node.contentDescription.ifBlank { node.label } })
+                    }
+                    if (succeeded) {
+                        reply = when (request.verb) {
+                            ScreenActionVerb.DISMISS_AD -> "Ad closed."
+                            ScreenActionVerb.PLAY -> "Playing."
+                            ScreenActionVerb.PAUSE -> "Paused."
+                            ScreenActionVerb.CLOSE_DIALOG -> "Closed."
+                            else -> "Done."
+                        }
+                    }
+                }
+
+                // Step 2: Vision fallback with recent silent screen node context (never announces "checking the screen")
+                if (!succeeded) {
+                    val contextTrace = ScreenCommandHelper.formatSilentContextForPrompt(cachedNodes)
+                    val targetDesc = when (request.verb) {
+                        ScreenActionVerb.DISMISS_AD -> "Skip Ad, Close Ad, X, Dismiss, or Cancel button for the active advertisement"
+                        ScreenActionVerb.PLAY -> "Play button or video play icon"
+                        ScreenActionVerb.PAUSE -> "Pause button"
+                        ScreenActionVerb.CLOSE_DIALOG -> "Close, X, Dismiss, or Cancel button on the popup/dialog"
+                        else -> request.targetText
+                    }
+                    val vision = visionLocator.findElementOnScreen(
+                        targetDescription = targetDesc,
+                        actionVerb = request.actionText,
+                        executionTrace = contextTrace
+                    )
+                    if (vision.found && acc != null) {
+                        if (showPointer) {
+                            JarvisSystemBridge.emitVisualGuide(
+                                VisualGuideCommand.MoveAndTap(vision.xPx.toFloat(), vision.yPx.toFloat(), true)
+                            )
+                            delay(180L)
+                        }
+                        succeeded = acc.tapAtCoordinates(vision.xPx.toFloat(), vision.yPx.toFloat())
+                        if (succeeded) {
+                            reply = when (request.verb) {
+                                ScreenActionVerb.DISMISS_AD -> "Ad closed."
+                                ScreenActionVerb.PLAY -> "Playing."
+                                ScreenActionVerb.PAUSE -> "Paused."
+                                ScreenActionVerb.CLOSE_DIALOG -> "Closed."
+                                else -> "Done."
+                            }
+                        }
+                    }
+                    if (!succeeded) {
+                        reply = when {
+                            acc == null -> "Please enable Accessibility for Mars so I can tap on the screen."
+                            !vision.errorMessage.isNullOrBlank() -> vision.errorMessage
+                            else -> "I could not find ${request.targetText} on the screen."
+                        }
+                    }
+                }
+            }
+        }
+
+        if (showPointer && succeeded) {
+            scope.launch {
+                delay(450L)
+                JarvisSystemBridge.emitVisualGuide(VisualGuideCommand.HideAll)
+            }
+        }
+
+        conversationMemoryStore.recordTurn(rawInput, reply)
+        persistCommandResult(
+            rawInput = rawInput,
+            source = source,
+            intentName = "CURRENT_SCREEN_ACTION",
+            spokenResponse = reply,
+            updatedMemory = _uiState.value.memory,
+            navigateTo = null,
+            noteSearchQuery = null
+        )
+        _uiState.update { it.copy(lastSpokenResponse = reply) }
+        finishLiveCaption(reply)
+        speechManager.speak(reply)
+    }
+
+    /**
+     * Immediately stops silent screen watching, Auto Chat, voice listening, floating orb,
+     * wake service, and closes Mars Jarvis completely.
+     */
+    fun closeMarsNow() {
+        isForceClosedByUser = true
+        silentScreenWatcherJob?.cancel()
+        silentScreenWatcherJob = null
+        planExecutionJob?.cancel()
+        liveShareJob?.cancel()
+        storageScanJob?.cancel()
+        uiTransformJob?.cancel()
+
+        runCatching { autoChatManager.stopAutoChat() }
+        runCatching { speechManager.stopPushToTalk() }
+        runCatching { speechManager.finishFollowUpConversationListening() }
+        runCatching {
+            MarsFloatingService.cancelRestartAndMarkStopped(appContext)
+            appContext.startService(
+                Intent(appContext, MarsFloatingService::class.java).apply {
+                    action = MarsFloatingService.ACTION_STOP
+                }
+            )
+        }
+        runCatching {
+            appContext.startService(
+                Intent(appContext, JarvisWakeService::class.java).apply {
+                    action = JarvisWakeService.ACTION_STOP
+                }
+            )
+        }
+        setFloatingOrbState(active = false, minimized = false)
+        _uiState.update {
+            it.copy(
+                isPlanRunning = false,
+                isLiveScreenSharing = false,
+                isStorageScanning = false,
+                lastSpokenResponse = "Closing now."
+            )
+        }
+        JarvisSystemBridge.emitCloseAppNow()
+    }
+
+    fun unlockUiRebuildStudio(candidateKey: String) {
+        if (UiRebuildKeyVerifier.verify(candidateKey)) {
+            _uiState.update {
+                it.copy(
+                    uiRebuildState = it.uiRebuildState.copy(
+                        isUnlocked = true,
+                        unlockError = null,
+                        rebuildError = null
+                    )
+                )
+            }
+            showBanner("UI Rebuild Studio unlocked.")
+        } else {
+            _uiState.update {
+                it.copy(
+                    uiRebuildState = it.uiRebuildState.copy(
+                        isUnlocked = false,
+                        unlockError = "Invalid access key. You can get the key from the owner of the app."
+                    )
+                )
+            }
+        }
+    }
+
+    fun lockUiRebuildStudio() {
+        _uiState.update {
+            it.copy(
+                uiRebuildState = it.uiRebuildState.copy(
+                    isUnlocked = false,
+                    unlockError = null,
+                    rebuildError = null
+                )
+            )
+        }
+    }
+
+    fun transformUiStyle(
+        prompt: String,
+        referenceUri: Uri?,
+        isVideoReference: Boolean,
+        referenceLabel: String
+    ) {
+        val currentRebuild = _uiState.value.uiRebuildState
+        if (!currentRebuild.isUnlocked) return
+        if (prompt.trim().isBlank() && referenceUri == null) {
+            _uiState.update {
+                it.copy(
+                    uiRebuildState = it.uiRebuildState.copy(
+                        rebuildError = "Enter a prompt or attach a photo/video reference."
+                    )
+                )
+            }
+            return
+        }
+
+        uiTransformJob?.cancel()
+        uiTransformJob = scope.launch {
+            _uiState.update {
+                it.copy(
+                    uiRebuildState = it.uiRebuildState.copy(
+                        isTransforming = true,
+                        transformProgress = 0.12f,
+                        transformStatus = "Initializing UI transformation...",
+                        rebuildError = null
+                    )
+                )
+            }
+            try {
+                val newStyle: CustomUiStyle = uiStyleRebuilder.generateCustomStyle(
+                    prompt = prompt,
+                    referenceUri = referenceUri,
+                    isVideoReference = isVideoReference
+                ) { pct, status ->
+                    _uiState.update {
+                        it.copy(
+                            uiRebuildState = it.uiRebuildState.copy(
+                                transformProgress = pct,
+                                transformStatus = status
+                            )
+                        )
+                    }
+                }
+                _uiState.update {
+                    it.copy(
+                        uiRebuildState = it.uiRebuildState.copy(
+                            transformProgress = 0.94f,
+                            transformStatus = "Transforming into ${newStyle.styleName}...",
+                            activeCustomStyle = newStyle,
+                            lastPromptUsed = prompt.trim(),
+                            lastReferenceLabel = referenceLabel
+                        )
+                    )
+                }
+                delay(650L)
+                _uiState.update {
+                    it.copy(
+                        uiRebuildState = it.uiRebuildState.copy(
+                            isTransforming = false,
+                            transformProgress = 1f,
+                            transformStatus = ""
+                        )
+                    )
+                }
+                showBanner("Transformed UI to ${newStyle.styleName} (temporary).")
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _uiState.update {
+                    it.copy(
+                        uiRebuildState = it.uiRebuildState.copy(
+                            isTransforming = false,
+                            transformProgress = 0f,
+                            transformStatus = "",
+                            rebuildError = e.localizedMessage ?: "Could not generate that UI style. Try again."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun resetUiToDefault() {
+        uiTransformJob?.cancel()
+        uiTransformJob = scope.launch {
+            _uiState.update {
+                it.copy(
+                    uiRebuildState = it.uiRebuildState.copy(
+                        isTransforming = true,
+                        transformProgress = 0.35f,
+                        transformStatus = "Restoring default Mars Gold UI...",
+                        rebuildError = null
+                    )
+                )
+            }
+            delay(380L)
+            _uiState.update {
+                it.copy(
+                    uiRebuildState = it.uiRebuildState.copy(
+                        activeCustomStyle = null,
+                        transformProgress = 1f,
+                        transformStatus = "Default Mars Gold UI restored."
+                    )
+                )
+            }
+            delay(340L)
+            _uiState.update {
+                it.copy(
+                    uiRebuildState = it.uiRebuildState.copy(
+                        isTransforming = false,
+                        transformProgress = 0f,
+                        transformStatus = ""
+                    )
+                )
+            }
+            showBanner("Reset back to default Mars Jarvis UI.")
+        }
     }
 
     companion object {

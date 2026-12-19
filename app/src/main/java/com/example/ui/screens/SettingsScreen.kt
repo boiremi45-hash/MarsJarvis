@@ -79,6 +79,7 @@ import com.example.data.repository.OrbVisualConfig
 import com.example.ui.components.AutoChatSettingsCard
 import com.example.ui.components.HudGlassCard
 import com.example.ui.components.OrbitalCoreVisualizer
+import com.example.ui.components.UiRebuildSettingsCard
 import com.example.ui.theme.ArcCyan
 import com.example.ui.theme.DangerCrimson
 import com.example.ui.theme.DeepSpaceSurface
@@ -137,6 +138,14 @@ fun SettingsScreen(
     onOpenAccessibilitySettings: () -> Unit = {},
     onOpenNotificationSettings: () -> Unit = {},
     onClearAutoChatDebugLog: () -> Unit = {},
+    selectedUiRefName: String = "",
+    selectedUiRefType: String = "",
+    onUnlockUiRebuild: (String) -> Unit = {},
+    onLockUiRebuild: () -> Unit = {},
+    onPickUiReferenceMedia: () -> Unit = {},
+    onClearUiReferenceMedia: () -> Unit = {},
+    onTransformUiStyle: (String) -> Unit = {},
+    onResetUiToDefault: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -1268,6 +1277,21 @@ fun SettingsScreen(
                 onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                 onOpenNotificationSettings = onOpenNotificationSettings,
                 onClearDebugLog = onClearAutoChatDebugLog
+            )
+        }
+
+        // Key-Gated UI Rebuild Studio (Temporary prompt + photo/video style transformation)
+        item {
+            UiRebuildSettingsCard(
+                rebuildState = uiState.uiRebuildState,
+                selectedReferenceName = selectedUiRefName,
+                selectedReferenceType = selectedUiRefType,
+                onUnlockWithKey = onUnlockUiRebuild,
+                onLockStudio = onLockUiRebuild,
+                onPickReferenceMedia = onPickUiReferenceMedia,
+                onClearReferenceMedia = onClearUiReferenceMedia,
+                onTransformUi = onTransformUiStyle,
+                onResetToDefaultUi = onResetUiToDefault
             )
         }
 
