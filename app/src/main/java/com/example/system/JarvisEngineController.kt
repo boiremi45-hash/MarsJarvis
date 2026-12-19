@@ -4033,6 +4033,7 @@ class JarvisEngineController private constructor(
                 delay(650L)
                 _uiState.update {
                     it.copy(
+                        activeSection = AppSection.HOME,
                         uiRebuildState = it.uiRebuildState.copy(
                             isTransforming = false,
                             transformProgress = 1f,
@@ -4040,7 +4041,8 @@ class JarvisEngineController private constructor(
                         )
                     )
                 }
-                showBanner("Transformed UI to ${newStyle.styleName} (temporary).")
+                val noteSuffix = if (newStyle.referenceNote.isNotBlank()) " — ${newStyle.referenceNote}" else ""
+                showBanner("Rebuilt Mars Jarvis UI: ${newStyle.styleName}$noteSuffix")
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 _uiState.update {

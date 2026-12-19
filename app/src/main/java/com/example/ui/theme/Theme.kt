@@ -131,7 +131,7 @@ fun MarsJarvisTheme(
         )
     }
 
-    val radius = activeStyle.cornerRadiusDp.coerceIn(4, 30)
+    val radius = activeStyle.effectiveCardCornerDp.coerceIn(0, 30)
     val shapes = if (!activeStyle.isCustomActive) {
         MarsJarvisShapes
     } else {
@@ -148,14 +148,15 @@ fun MarsJarvisTheme(
         MarsJarvisTypography
     } else {
         val displayFamily: FontFamily = when (activeStyle.fontStyle) {
-            "clean" -> SpaceGroteskFontFamily
+            "clean", "rounded" -> SpaceGroteskFontFamily
             "mono" -> JetBrainsMonoFontFamily
             "editorial" -> FontFamily.Serif
+            "condensed" -> FontFamily.SansSerif
             else -> OrbitronFontFamily
         }
         val bodyFamily: FontFamily = when (activeStyle.fontStyle) {
             "mono" -> JetBrainsMonoFontFamily
-            "editorial" -> FontFamily.SansSerif
+            "editorial", "condensed" -> FontFamily.SansSerif
             else -> SpaceGroteskFontFamily
         }
         MarsJarvisTypography.copy(

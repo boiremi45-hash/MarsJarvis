@@ -94,6 +94,7 @@ import com.example.ui.theme.HudBorderCyan
 import com.example.ui.theme.HudBorderMuted
 import com.example.ui.theme.HudGlassPanel
 import com.example.ui.theme.HudGlassPanelElevated
+import com.example.ui.theme.LocalMarsUiStyle
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.OrbEmerald
 import com.example.ui.theme.SignalEmeraldContainer
@@ -154,6 +155,48 @@ fun HomeScreen(
         uiState.isLiveScreenSharing ||
         uiState.aiRoutingState == AiRoutingState.Processing ||
         uiState.voiceActivationState == VoiceActivationState.SPEAKING
+
+    val activeUiStyle = LocalMarsUiStyle.current
+    if (activeUiStyle.isCustomActive) {
+        RebuiltHomeScreen(
+            style = activeUiStyle,
+            uiState = uiState,
+            onExecuteCommand = onExecuteCommand,
+            onPushToTalk = onPushToTalk,
+            onToggleMute = onToggleMute,
+            onNavigate = onNavigate,
+            onToggleFloatingOrb = onToggleFloatingOrb,
+            onOpenNeuralLensSheet = { showNeuralLensSheet = true },
+            onScanPhoneStorage = onScanPhoneStorage,
+            onClearScannedStorageCache = onClearScannedStorageCache,
+            onLeaveStorageAsIs = onLeaveStorageAsIs,
+            onToggleLiveScreenSharing = onToggleLiveScreenSharing,
+            onStopLiveScreenSharing = onStopLiveScreenSharing,
+            onSelectScreenSuggestion = onSelectScreenSuggestion,
+            onDismissSuggestions = onDismissSuggestions,
+            onSuggestMessageReply = onSuggestMessageReply,
+            onPickSuggestedReply = onPickSuggestedReply,
+            onUserWillTypeReply = onUserWillTypeReply,
+            onDismissMessageAlert = onDismissMessageAlert,
+            onOpenLearnedSkills = onOpenLearnedSkills,
+            onStopAutoChat = onStopAutoChat,
+            onClearAutoChatDebugLog = onClearAutoChatDebugLog,
+            onOpenDrawer = onOpenDrawer,
+            modifier = modifier
+        )
+        if (showNeuralLensSheet) {
+            NeuralLensDialog(
+                uiState = uiState,
+                onCapturePhoto = onOpenNeuralLensCamera,
+                onScanScreen = onScanLiveScreenWithNeuralLens,
+                onDismiss = {
+                    showNeuralLensSheet = false
+                    onClearNeuralLens()
+                }
+            )
+        }
+        return
+    }
 
     LazyColumn(
         modifier = modifier

@@ -182,7 +182,7 @@ fun UiRebuildSettingsCard(
                 )
             } else {
                 Text(
-                    text = "Describe your dream UI style or attach a photo or video reference. Mars Jarvis transforms immediately while keeping all features intact. Custom styles are temporary until you reset.",
+                    text = "Describe any UI style or app name (e.g., ChatGPT, Gemini, TikTok, WhatsApp, retro terminal, or any custom vision) — or upload a photo/video reference to clone every visible section, layout, header, composer & nav. Mars Jarvis searches online screenshots automatically when you name an app.",
                     style = MaterialTheme.typography.bodySmall,
                     color = textSecondary
                 )
@@ -190,8 +190,8 @@ fun UiRebuildSettingsCard(
                 OutlinedTextField(
                     value = promptDraft,
                     onValueChange = { promptDraft = it },
-                    label = { Text("UI Style Prompt") },
-                    placeholder = { Text("e.g., Frosted sapphire glass cards with rounded neon mint accents") },
+                    label = { Text("UI Rebuild Prompt") },
+                    placeholder = { Text("e.g., ChatGPT style, TikTok style, WhatsApp dark, or Gemini") },
                     minLines = 2,
                     maxLines = 4,
                     colors = OutlinedTextFieldDefaults.colors(
@@ -334,6 +334,13 @@ fun UiRebuildSettingsCard(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = textSecondary
                             )
+                            if (activeStyle.referenceNote.isNotBlank()) {
+                                Text(
+                                    text = activeStyle.referenceNote,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = accent
+                                )
+                            }
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -353,7 +360,7 @@ fun UiRebuildSettingsCard(
                                     )
                                 }
                                 Text(
-                                    text = "${activeStyle.cornerRadiusDp}dp • ${activeStyle.fontStyle.uppercase()}",
+                                    text = "${activeStyle.blocks.size} blocks • ${activeStyle.cardStyle} • ${activeStyle.fontStyle.uppercase()}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = textSecondary,
                                     modifier = Modifier.padding(top = 4.dp)

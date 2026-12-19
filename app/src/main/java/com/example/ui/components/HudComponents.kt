@@ -151,21 +151,26 @@ fun HudGlassCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val style = LocalMarsUiStyle.current
-    val resolvedRadius = if (style.isCustomActive) style.cornerRadiusDp.dp else 18.dp
+    val resolvedRadius = if (style.isCustomActive) style.effectiveCardCornerDp.dp else 18.dp
     val resolvedBorderColor = if (style.isCustomActive && borderColor == HudBorderCyan) style.borderColor else borderColor
     val resolvedBorderWidth = if (style.isCustomActive) style.borderWidthDp.dp else 1.dp
     val resolvedTopBg = if (style.isCustomActive) style.cardElevatedColor else HudGlassPanelElevated
     val resolvedBottomBg = if (style.isCustomActive) style.cardSurfaceColor else HudGlassPanel
-    val resolvedGlow = if (style.isCustomActive) style.primaryColor.copy(alpha = 0.25f) else GoldGlow
+    val resolvedGlow = if (style.isCustomActive) style.primaryColor.copy(alpha = 0.18f) else GoldGlow
+    val showBorder = !style.isCustomActive || style.showCardBorder
 
     val shape = RoundedCornerShape(resolvedRadius)
     val baseModifier = modifier
-        .shadow(
-            elevation = 8.dp,
-            shape = shape,
-            ambientColor = resolvedGlow,
-            spotColor = resolvedGlow
-        )
+        .let { mod ->
+            if (!style.isCustomActive || style.cardStyle == "elevated_shadow" || style.cardStyle == "glass_blur") {
+                mod.shadow(
+                    elevation = 8.dp,
+                    shape = shape,
+                    ambientColor = resolvedGlow,
+                    spotColor = resolvedGlow
+                )
+            } else mod
+        }
         .clip(shape)
         .background(
             brush = Brush.verticalGradient(
@@ -175,7 +180,9 @@ fun HudGlassCard(
                 )
             )
         )
-        .border(BorderStroke(resolvedBorderWidth, resolvedBorderColor), shape)
+        .let { mod ->
+            if (showBorder) mod.border(BorderStroke(resolvedBorderWidth, resolvedBorderColor), shape) else mod
+        }
         .let { mod ->
             if (onClick != null) mod.clickable(onClick = onClick) else mod
         }
@@ -435,8 +442,19 @@ fun HudBottomNavBar(
     val latestHoldEnd by rememberUpdatedState(onCenterMicHoldEnd)
 
     val style = LocalMarsUiStyle.current
-    val navBg = if (style.isCustomActive) style.surfaceColor.copy(alpha = 0.96f) else DeepSpaceSurface.copy(alpha = 0.98f)
-    val navBorder = if (style.isCustomActive) style.borderColor.copy(alpha = 0.4f) else HudBorderMuted
+    if (style.isCustomActive) {
+        RebuiltBottomNavBar(
+            style = style,
+            activeSection = activeSection,
+            onSelectSection = onSelectSection,
+            onCenterActionClick = onCenterMicClick,
+            isListening = isListening,
+            modifier = modifier
+        )
+        return
+    }
+    val navBg = DeepSpaceSurface.copy(alpha = 0.98f)
+    val navBorder = HudBorderMuted
 
     Surface(
         modifier = modifier.fillMaxWidth(),

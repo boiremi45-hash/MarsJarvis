@@ -5,65 +5,293 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.util.Log
 import com.example.ui.theme.CustomUiStyle
 import com.example.ui.theme.UiRebuildParser
 import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+
+private const val TAG = "UiStyleRebuilder"
+private const val PRIMARY_TIMEOUT_MS = 28_000L
+private const val FALLBACK_TIMEOUT_MS = 35_000L
 
 class UiStyleRebuilder(private val context: Context) {
 
     private val aiManager = AiManager.getInstance(context.applicationContext)
 
+    private val chatBubbleSchema = Schema.obj(
+        properties = mapOf(
+            "role" to Schema.string(description = "user or assistant"),
+            "text" to Schema.string(description = "Visible sample message text matching the target style or uploaded reference."),
+            "timestamp" to Schema.string(description = "Optional short time label such as 09:41")
+        ),
+        optionalProperties = listOf("timestamp")
+    )
+
+    private val blockItemSchema = Schema.obj(
+        properties = mapOf(
+            "title" to Schema.string(description = "Exact visible card/row/chip title."),
+            "subtitle" to Schema.string(description = "Optional secondary line."),
+            "badge" to Schema.string(description = "Optional compact tag or metric badge."),
+            "iconName" to Schema.string(description = "One of: mic, sparkle, camera, lens, storage, share, chat, bolt, notes, apps, settings, search, play, heart, bookmark, send, plus, code, globe, shield, music, video, image, clock."),
+            "actionCommand" to Schema.string(description = "Optional Mars action: VOICE_MODE, NEURAL_LENS, SCAN_STORAGE, SHARE_SCREEN, OPEN_CHAT, OPEN_TRIGGERS, OPEN_NOTES, OPEN_APPS, OPEN_SETTINGS, TEACH_SKILL, or a natural voice command string."),
+            "accentHex" to Schema.string(description = "Optional #RRGGBB accent color for this item.")
+        ),
+        optionalProperties = listOf("subtitle", "badge", "iconName", "actionCommand", "accentHex")
+    )
+
+    private val sectionBlockSchema = Schema.obj(
+        properties = mapOf(
+            "type" to Schema.string(description = "One of: hero, composer, prompt_suggestions, feature_grid, action_buttons, telemetry_stats, quick_protocols, active_triggers, custom_cards, chat_feed, spacer."),
+            "layout" to Schema.string(description = "One of: grid_2x2, horizontal_scroll, vertical_list, compact_row, flow_chips, stacked_cards, centered_stack, bento."),
+            "title" to Schema.string(description = "Section heading (empty string to omit heading)."),
+            "subtitle" to Schema.string(description = "Optional section subheading."),
+            "items" to Schema.array(items = blockItemSchema, description = "Exact items for prompt_suggestions, custom_cards, or overridden quick chips.")
+        ),
+        optionalProperties = listOf("title", "subtitle", "items")
+    )
+
     private val styleSchema = Schema.obj(
         properties = mapOf(
-            "styleName" to Schema.string(description = "Short 2-4 word name for the rebuilt Mars Jarvis visual style."),
-            "description" to Schema.string(description = "Concise 1-sentence description of the palette, shape, and mood."),
-            "primaryHex" to Schema.string(description = "Main interactive accent hex color, e.g. #00E5FF."),
-            "onPrimaryHex" to Schema.string(description = "High-contrast text/icon hex placed on top of primaryHex."),
-            "secondaryHex" to Schema.string(description = "Secondary accent hex color."),
-            "accentHex" to Schema.string(description = "Highlight/status/glow accent hex color."),
-            "backgroundHex" to Schema.string(description = "Main app background hex color."),
-            "backdropEndHex" to Schema.string(description = "Gradient end background hex color."),
-            "surfaceHex" to Schema.string(description = "Top bar / sheet / bottom bar surface hex color."),
-            "cardSurfaceHex" to Schema.string(description = "Card gradient base hex color."),
-            "cardElevatedHex" to Schema.string(description = "Card gradient top elevated hex color."),
-            "borderHex" to Schema.string(description = "Card and input hairline border hex color."),
-            "textPrimaryHex" to Schema.string(description = "High-contrast primary text hex color."),
-            "textSecondaryHex" to Schema.string(description = "Readable secondary text hex color."),
-            "cornerRadiusDp" to Schema.integer(description = "Card and control corner radius in dp from 4 (sharp) to 30 (soft pill)."),
-            "borderWidthDp" to Schema.double(description = "Card border thickness in dp from 0.5 to 2.5."),
-            "cardAlpha" to Schema.double(description = "Card surface opacity from 0.65 (frosted glass) to 0.98 (solid)."),
-            "fontStyle" to Schema.string(description = "One of: hud, clean, mono, editorial.")
+            "styleName" to Schema.string(description = "Short 2-4 word name for the rebuilt UI."),
+            "description" to Schema.string(description = "1-sentence summary of the rebuilt layout, geometry, and palette."),
+            "primaryHex" to Schema.string(description = "Primary accent hex #RRGGBB."),
+            "onPrimaryHex" to Schema.string(description = "High-contrast text/icon hex on top of primaryHex."),
+            "secondaryHex" to Schema.string(description = "Secondary accent hex #RRGGBB."),
+            "accentHex" to Schema.string(description = "Highlight/status/glow hex #RRGGBB."),
+            "backgroundHex" to Schema.string(description = "Main screen background hex #RRGGBB."),
+            "backdropEndHex" to Schema.string(description = "Gradient end background hex #RRGGBB."),
+            "surfaceHex" to Schema.string(description = "App bar / surface hex #RRGGBB."),
+            "cardSurfaceHex" to Schema.string(description = "Card surface hex #RRGGBB."),
+            "cardElevatedHex" to Schema.string(description = "Elevated card surface hex #RRGGBB."),
+            "borderHex" to Schema.string(description = "Border hex #RRGGBB."),
+            "textPrimaryHex" to Schema.string(description = "Primary readable text hex #RRGGBB."),
+            "textSecondaryHex" to Schema.string(description = "Secondary readable text hex #RRGGBB."),
+            "inputBgHex" to Schema.string(description = "Composer input background hex #RRGGBB."),
+            "inputBorderHex" to Schema.string(description = "Composer input border hex #RRGGBB."),
+            "topBarBgHex" to Schema.string(description = "Top bar background hex #RRGGBB."),
+            "bottomBarBgHex" to Schema.string(description = "Bottom nav background hex #RRGGBB."),
+            "userBubbleHex" to Schema.string(description = "User chat bubble hex #RRGGBB."),
+            "assistantBubbleHex" to Schema.string(description = "Assistant chat bubble hex #RRGGBB."),
+            "backgroundPattern" to Schema.string(description = "One of: solid, vertical_gradient, radial_glow, mesh_aurora, grid_cyber, split_header, starfield, paper_grain."),
+            "cardStyle" to Schema.string(description = "One of: outlined, filled_flat, elevated_shadow, glass_blur, brutalist_offset, underline_only, chat_bubble, pill_soft."),
+            "showCardBorder" to Schema.boolean(description = "Whether cards display visible outlines."),
+            "sharpCorners" to Schema.boolean(description = "True for sharp 0dp corners (brutalist/terminal/editorial)."),
+            "cornerRadiusDp" to Schema.integer(description = "Corner radius dp between 4 and 30."),
+            "borderWidthDp" to Schema.double(description = "Border width dp between 0.5 and 2.5."),
+            "cardAlpha" to Schema.double(description = "Card opacity between 0.65 and 0.98."),
+            "spacingDp" to Schema.integer(description = "Vertical spacing between sections in dp (6 to 24)."),
+            "contentPaddingDp" to Schema.integer(description = "Horizontal screen padding in dp (8 to 24)."),
+            "titleScale" to Schema.double(description = "Heading scale multiplier (0.85 to 1.45)."),
+            "uppercaseHeaders" to Schema.boolean(description = "Uppercase section headers if true."),
+            "letterSpacingSp" to Schema.double(description = "Heading letter spacing in sp (0.0 to 3.0)."),
+            "fontStyle" to Schema.string(description = "One of: hud, clean, mono, editorial, rounded, condensed."),
+            "topBar" to Schema.obj(
+                properties = mapOf(
+                    "style" to Schema.string(description = "One of: mars_logo, minimal_centered_pill, left_title_icons, floating_tabs, whatsapp_header, search_bar_header, editorial_large, hidden."),
+                    "title" to Schema.string(description = "Header title, e.g. Mars 4o, Mars, For You, or exact title from reference."),
+                    "subtitle" to Schema.string(description = "Optional header subtitle."),
+                    "tabs" to Schema.array(items = Schema.string(), description = "Optional top bar tabs (e.g. Following, For You)."),
+                    "showMenuButton" to Schema.boolean(),
+                    "showMuteButton" to Schema.boolean(),
+                    "showDeviceButton" to Schema.boolean(),
+                    "showSettingsButton" to Schema.boolean(),
+                    "showStatusBadge" to Schema.boolean(),
+                    "compactHeight" to Schema.boolean(),
+                    "showDivider" to Schema.boolean()
+                ),
+                optionalProperties = listOf("subtitle", "tabs")
+            ),
+            "bottomNav" to Schema.obj(
+                properties = mapOf(
+                    "style" to Schema.string(description = "One of: mars_center_orb_mic, flat_minimal_bar, floating_pill_dock, tiktok_black_plus, whatsapp_pill_indicator, hidden."),
+                    "showLabels" to Schema.boolean(),
+                    "showCenterActionButton" to Schema.boolean(),
+                    "centerButtonShape" to Schema.string(description = "One of: circle, rounded_square, pill, diamond, none."),
+                    "centerButtonIcon" to Schema.string(description = "One of: mic, plus, sparkle, waveform, send."),
+                    "tabLabels" to Schema.array(items = Schema.string(), description = "4 custom tab labels mapping to Home, Chat, Triggers, Settings."),
+                    "floatingMarginDp" to Schema.integer(description = "0 for docked, 10..20 for floating dock."),
+                    "cornerRadiusDp" to Schema.integer(description = "0 for flat bar, 24..36 for floating pill dock.")
+                ),
+                optionalProperties = listOf("tabLabels")
+            ),
+            "hero" to Schema.obj(
+                properties = mapOf(
+                    "style" to Schema.string(description = "One of: mars_orb_center, minimal_logo_greeting, left_gradient_greeting, chat_starter_screen, tiktok_immersive_stage, whatsapp_chat_thread, dashboard_banner, compact_strip, ascii_terminal, hidden."),
+                    "showOrb" to Schema.boolean(),
+                    "orbScale" to Schema.double(description = "0.25 (tiny emblem) to 1.3 (large centerpiece)."),
+                    "orbPosition" to Schema.string(description = "One of: center, top_left, top_right, inline_header, hidden."),
+                    "orbStyleOverride" to Schema.string(description = "One of: particle_face, sparkle_emblem, ring_pulse, minimal_dot, waveform_bars, square_avatar, hidden."),
+                    "greetingTitle" to Schema.string(description = "Main greeting/headline text."),
+                    "greetingSubtitle" to Schema.string(description = "Subtitle text below greeting."),
+                    "greetingAlign" to Schema.string(description = "One of: center, start, end."),
+                    "showStatusPill" to Schema.boolean(),
+                    "statusPillText" to Schema.string(description = "Optional custom badge label."),
+                    "showLiveCaption" to Schema.boolean(),
+                    "showSideActionRail" to Schema.boolean(description = "True for TikTok/Reels style right-side vertical floating action rail."),
+                    "sampleBubbles" to Schema.array(items = chatBubbleSchema, description = "Optional chat bubbles for chat-style UIs.")
+                ),
+                optionalProperties = listOf("greetingSubtitle", "statusPillText", "sampleBubbles")
+            ),
+            "composer" to Schema.obj(
+                properties = mapOf(
+                    "style" to Schema.string(description = "One of: mars_pill_dual_btn, chatgpt_floating_bar, gemini_glow_pill, whatsapp_chat_bar, terminal_prompt, tiktok_comment_bar, docked_flat."),
+                    "position" to Schema.string(description = "One of: bottom_pinned, inline_middle, top_search."),
+                    "placeholder" to Schema.string(description = "Input placeholder text."),
+                    "showLeadingPlus" to Schema.boolean(),
+                    "showMicButton" to Schema.boolean(),
+                    "showWaveformIcon" to Schema.boolean(),
+                    "sendButtonShape" to Schema.string(description = "One of: circle, rounded_square, pill, text_only."),
+                    "cornerRadiusDp" to Schema.integer(description = "0 to 36."),
+                    "elevated" to Schema.boolean(),
+                    "showBorder" to Schema.boolean()
+                )
+            ),
+            "blocks" to Schema.array(
+                items = sectionBlockSchema,
+                description = "Ordered list of Home sections from top to bottom. Reorder, reshape, hide, or add custom_cards to match the prompt or reference exactly."
+            )
+        ),
+        optionalProperties = listOf(
+            "inputBgHex", "inputBorderHex", "topBarBgHex", "bottomBarBgHex",
+            "userBubbleHex", "assistantBubbleHex", "showCardBorder", "sharpCorners",
+            "spacingDp", "contentPaddingDp", "titleScale", "uppercaseHeaders", "letterSpacingSp"
         )
     )
 
     private val restStyleSchema: JSONObject by lazy {
+        fun strProp() = JSONObject().put("type", "STRING")
+        fun boolProp() = JSONObject().put("type", "BOOLEAN")
+        fun intProp() = JSONObject().put("type", "INTEGER")
+        fun numProp() = JSONObject().put("type", "NUMBER")
+        fun strArrProp() = JSONObject().put("type", "ARRAY").put("items", strProp())
+
         JSONObject().apply {
             put("type", "OBJECT")
             put("properties", JSONObject().apply {
                 listOf(
                     "styleName", "description", "primaryHex", "onPrimaryHex", "secondaryHex",
                     "accentHex", "backgroundHex", "backdropEndHex", "surfaceHex", "cardSurfaceHex",
-                    "cardElevatedHex", "borderHex", "textPrimaryHex", "textSecondaryHex", "fontStyle"
-                ).forEach { key ->
-                    put(key, JSONObject().put("type", "STRING"))
-                }
-                put("cornerRadiusDp", JSONObject().put("type", "INTEGER"))
-                put("borderWidthDp", JSONObject().put("type", "NUMBER"))
-                put("cardAlpha", JSONObject().put("type", "NUMBER"))
+                    "cardElevatedHex", "borderHex", "textPrimaryHex", "textSecondaryHex",
+                    "inputBgHex", "inputBorderHex", "topBarBgHex", "bottomBarBgHex",
+                    "userBubbleHex", "assistantBubbleHex", "backgroundPattern", "cardStyle", "fontStyle"
+                ).forEach { put(it, strProp()) }
+                put("showCardBorder", boolProp())
+                put("sharpCorners", boolProp())
+                put("uppercaseHeaders", boolProp())
+                put("cornerRadiusDp", intProp())
+                put("spacingDp", intProp())
+                put("contentPaddingDp", intProp())
+                put("borderWidthDp", numProp())
+                put("cardAlpha", numProp())
+                put("titleScale", numProp())
+                put("letterSpacingSp", numProp())
+
+                put("topBar", JSONObject().put("type", "OBJECT").put("properties", JSONObject().apply {
+                    put("style", strProp())
+                    put("title", strProp())
+                    put("subtitle", strProp())
+                    put("tabs", strArrProp())
+                    put("showMenuButton", boolProp())
+                    put("showMuteButton", boolProp())
+                    put("showDeviceButton", boolProp())
+                    put("showSettingsButton", boolProp())
+                    put("showStatusBadge", boolProp())
+                    put("compactHeight", boolProp())
+                    put("showDivider", boolProp())
+                }))
+
+                put("bottomNav", JSONObject().put("type", "OBJECT").put("properties", JSONObject().apply {
+                    put("style", strProp())
+                    put("showLabels", boolProp())
+                    put("showCenterActionButton", boolProp())
+                    put("centerButtonShape", strProp())
+                    put("centerButtonIcon", strProp())
+                    put("tabLabels", strArrProp())
+                    put("floatingMarginDp", intProp())
+                    put("cornerRadiusDp", intProp())
+                }))
+
+                put("hero", JSONObject().put("type", "OBJECT").put("properties", JSONObject().apply {
+                    put("style", strProp())
+                    put("showOrb", boolProp())
+                    put("orbScale", numProp())
+                    put("orbPosition", strProp())
+                    put("orbStyleOverride", strProp())
+                    put("greetingTitle", strProp())
+                    put("greetingSubtitle", strProp())
+                    put("greetingAlign", strProp())
+                    put("showStatusPill", boolProp())
+                    put("statusPillText", strProp())
+                    put("showLiveCaption", boolProp())
+                    put("showSideActionRail", boolProp())
+                    put("sampleBubbles", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "OBJECT").put("properties", JSONObject().apply {
+                        put("role", strProp())
+                        put("text", strProp())
+                        put("timestamp", strProp())
+                    })))
+                }))
+
+                put("composer", JSONObject().put("type", "OBJECT").put("properties", JSONObject().apply {
+                    put("style", strProp())
+                    put("position", strProp())
+                    put("placeholder", strProp())
+                    put("showLeadingPlus", boolProp())
+                    put("showMicButton", boolProp())
+                    put("showWaveformIcon", boolProp())
+                    put("sendButtonShape", strProp())
+                    put("cornerRadiusDp", intProp())
+                    put("elevated", boolProp())
+                    put("showBorder", boolProp())
+                }))
+
+                put("blocks", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "OBJECT").put("properties", JSONObject().apply {
+                    put("type", strProp())
+                    put("layout", strProp())
+                    put("title", strProp())
+                    put("subtitle", strProp())
+                    put("items", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "OBJECT").put("properties", JSONObject().apply {
+                        put("title", strProp())
+                        put("subtitle", strProp())
+                        put("badge", strProp())
+                        put("iconName", strProp())
+                        put("actionCommand", strProp())
+                        put("accentHex", strProp())
+                    })))
+                })))
             })
         }
     }
+
+    private fun buildModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = styleSchema
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig { thinkingLevel = level }
+            }
+        )
+
+    private val primaryModel by lazy { buildModel("gemini-4-hydrogen", ThinkingLevel.LOW) }
+    private val fallbackModel by lazy { buildModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL) }
 
     suspend fun generateCustomStyle(
         prompt: String,
@@ -77,38 +305,80 @@ class UiStyleRebuilder(private val context: Context) {
         }
 
         val referenceBitmaps = mutableListOf<Bitmap>()
+        var sourceMode = "prompt"
+        var referenceNote = ""
+
         try {
             if (referenceUri != null) {
-                onProgress(0.22f, if (isVideoReference) "Reading video style frames..." else "Reading photo reference...")
+                sourceMode = if (isVideoReference) "reference_video" else "reference_photo"
+                onProgress(
+                    0.18f,
+                    if (isVideoReference) "Scanning video reference frames..." else "Scanning uploaded reference layout..."
+                )
                 if (isVideoReference) {
                     referenceBitmaps.addAll(extractVideoFrames(referenceUri))
+                    referenceNote = "Cloned from uploaded video reference (${referenceBitmaps.size} frames)"
                 } else {
                     decodeScaledPhoto(referenceUri)?.let { referenceBitmaps.add(it) }
+                    referenceNote = "Cloned from uploaded photo reference"
+                }
+            } else {
+                val appQuery = AppStyleReferenceFetcher.detectAppStyleQuery(cleanPrompt)
+                if (!appQuery.isNullOrBlank()) {
+                    onProgress(0.20f, "Searching online for $appQuery UI screenshots...")
+                    val fetched = AppStyleReferenceFetcher.fetchOnlineScreenshots(appQuery, maxImages = 2)
+                    if (fetched.bitmaps.isNotEmpty()) {
+                        referenceBitmaps.addAll(fetched.bitmaps)
+                        sourceMode = "web_search_scan"
+                        referenceNote = fetched.sourceSummary
+                        onProgress(0.42f, "Scanning ${fetched.bitmaps.size} $appQuery screenshot(s)...")
+                    } else {
+                        referenceNote = "Built from prompt structure ($appQuery style)"
+                    }
                 }
             }
 
-            onProgress(0.52f, "Synthesizing color palette, shapes & layout...")
+            onProgress(
+                0.58f,
+                "Rebuilding Home layout, header, composer & navigation..."
+            )
+
+            val hasReferenceImages = referenceBitmaps.isNotEmpty()
+            val isUploadedExactClone = sourceMode == "reference_photo" || sourceMode == "reference_video"
 
             val systemPrompt = """
-                You are Mars Jarvis UI Style Architect.
-                Design a cohesive, high-contrast Android Jetpack Compose theme inspired by the user's prompt${if (referenceBitmaps.isNotEmpty()) " and the attached visual reference" else ""}.
-                Make sure:
-                - All hex colors are valid 6-digit #RRGGBB values.
-                - Contrast is ALWAYS crisp and readable: textPrimaryHex must contrast strongly with cardSurfaceHex and backgroundHex; onPrimaryHex must contrast strongly with primaryHex.
-                - Respect light OR dark themes if the user requests them (e.g., white/cream/minimal light or obsidian/neon/cyberpunk dark).
-                - Match geometry to the mood: sharp brutalist/cyber = 4..10dp, balanced modern = 14..18dp, soft glass/luxury = 22..28dp.
-                - Output ONLY valid JSON matching the schema.
+                You are Mars Jarvis FULL UI ARCHITECT — you DO NOT merely change colors!
+                You COMPLETELY RESHAPE and REBUILD Mars Jarvis's entire Home screen layout, Top Bar, Hero stage, Orb presence/style, Greeting, Input Composer, Content Sections, Custom Cards, Typography, Geometry, Background pattern, and Bottom Navigation Bar to match the user's request${if (isUploadedExactClone) " and EXACTLY CLONE every visible element, text label, card, tab, icon, alignment, spacing, and layout in the attached reference" else if (hasReferenceImages) " and visually replicate the attached online app UI screenshots" else ""}.
+
+                CRITICAL ARCHITECTURAL RULES:
+                1. NEVER keep the default Mars gold HUD layout when the user requests another style! Reshape `topBar`, `hero`, `composer`, `bottomNav`, `backgroundPattern`, `cardStyle`, `fontStyle`, and `blocks` dramatically to authentically feel like the requested app or vision.
+                2. Example structural fidelity (apply the SAME level of accuracy to ANY app or impossible prompt):
+                   - ChatGPT style: `backgroundHex` #212121 (or #FFFFFF light if asked), `topBar.style = "minimal_centered_pill"` with title like "Mars 4o ▾", `hero.style = "chat_starter_screen"` with `showOrb = false` or `orbStyleOverride = "minimal_dot"` (`orbScale = 0.28`), `greetingTitle = "What can I help with?"`, `composer.style = "chatgpt_floating_bar"` `position = "bottom_pinned"` `showLeadingPlus = true` `showWaveformIcon = true` `cornerRadiusDp = 28`, `bottomNav.style = "flat_minimal_bar"` (no big center gold mic!), `blocks`: `hero`, `prompt_suggestions` (`layout = "grid_2x2"` with 4 clean prompt cards), `feature_grid` (`layout = "horizontal_scroll"`).
+                   - Gemini style: deep blue-black #0E1117 / #131314 (or crisp light #F8FAFD), `backgroundPattern = "mesh_aurora"`, `topBar.style = "left_title_icons"` title="Mars" subtitle="", `hero.style = "left_gradient_greeting"` `greetingAlign = "start"` `orbStyleOverride = "sparkle_emblem"` `orbPosition = "top_left"`, `greetingTitle = "Hello, Tony"`, `greetingSubtitle = "How can I help today?"`, `composer.style = "gemini_glow_pill"` `position = "bottom_pinned"`, `blocks`: `hero`, `prompt_suggestions` (`layout = "horizontal_scroll"`), `feature_grid` (`layout = "compact_row"`), `telemetry_stats` (`layout = "compact_row"`).
+                   - TikTok style: pure `#000000`, `topBar.style = "floating_tabs"` `tabs = ["Following", "For You"]`, `hero.style = "tiktok_immersive_stage"` `showSideActionRail = true` `greetingAlign = "start"`, `bottomNav.style = "tiktok_black_plus"` `centerButtonShape = "rounded_square"` `centerButtonIcon = "plus"` `showCenterActionButton = true`, `composer.style = "tiktok_comment_bar"` `position = "bottom_pinned"`.
+                   - WhatsApp style: deep `#0B141A` dark or `#ECE5DD` light, `primaryHex = "#00A884"`, `topBar.style = "whatsapp_header"` title="Mars Jarvis" subtitle="online", `hero.style = "whatsapp_chat_thread"` with realistic `sampleBubbles`, `composer.style = "whatsapp_chat_bar"` `position = "bottom_pinned"` `showLeadingPlus = true` `showMicButton = true`, `bottomNav.style = "whatsapp_pill_indicator"` `showCenterActionButton = false`, `blocks`: `chat_feed`, `hero`, `feature_grid` (`layout = "vertical_list"`).
+                   - Impossible / creative / brutalist / retro / terminal / sci-fi prompts: invent bold `sharpCorners`, `cardStyle = "brutalist_offset"` or `"underline_only"` or `"glass_blur"`, `fontStyle = "mono"` / `"editorial"` / `"condensed"`, `backgroundPattern = "grid_cyber"` / `"starfield"` / `"paper_grain"`, and expressive `custom_cards`!
+                ${if (isUploadedExactClone) """
+                3. EXACT REFERENCE CLONING MODE (HIGHEST PRIORITY):
+                   - Carefully scan EVERY visible region of the attached photo/video from top to bottom.
+                   - Copy EVERY exact visible title, tab name, button label, placeholder text, greeting, stat, and card text into `topBar`, `hero`, `composer`, `bottomNav`, and `blocks` (`custom_cards` + `prompt_suggestions` + `sampleBubbles`).
+                   - Match exact dark vs light polarity, exact colors, border presence/thickness, corner radius, spacing, alignment, and component order.
+                   - Every clickable `custom_cards` item should carry a useful `actionCommand` (VOICE_MODE, NEURAL_LENS, SCAN_STORAGE, SHARE_SCREEN, OPEN_CHAT, OPEN_TRIGGERS, OPEN_NOTES, OPEN_APPS, OPEN_SETTINGS, or a short natural prompt matching the card).
+                """ else ""}
+                4. Contrast rule: ALWAYS keep `textPrimaryHex` strongly readable over `backgroundHex` and `cardSurfaceHex`, and `onPrimaryHex` readable over `primaryHex`.
+                5. Always output 4..8 meaningful `blocks` matching the target layout order. Output ONLY valid JSON conforming to the schema.
             """.trimIndent()
 
             val userMessage = buildString {
                 if (cleanPrompt.isNotBlank()) {
-                    appendLine("Style Prompt: $cleanPrompt")
+                    appendLine("User Style Request: $cleanPrompt")
                 } else {
-                    appendLine("Style Prompt: Match the exact color palette, mood, contrast, surface depth, and visual geometry of the attached reference.")
+                    appendLine("User Style Request: Clone EVERY single exact visible element, text label, card, tab, icon, layout order, shape, and color from the attached reference.")
                 }
-                if (referenceBitmaps.isNotEmpty()) {
-                    appendLine("Reference Frames Attached: ${referenceBitmaps.size} (${if (isVideoReference) "video" else "photo"})")
+                if (hasReferenceImages) {
+                    appendLine("Reference Source: $sourceMode ($referenceNote, ${referenceBitmaps.size} image(s) attached). Analyze every visible detail in the image(s) before generating the JSON blueprint.")
                 }
+                appendLine("Remember: Mars Jarvis keeps real actions wired behind every element (Voice, Lens, Storage, Share Screen, Chat, Triggers, Notes, Apps, Settings). Wire item actionCommand cleanly.")
             }
 
             val rawJson = aiManager.generateWithProviderRouting(
@@ -117,14 +387,19 @@ class UiStyleRebuilder(private val context: Context) {
                 imageBitmaps = referenceBitmaps,
                 responseMimeType = "application/json",
                 responseSchemaJson = restStyleSchema,
-                maxTokens = 1536,
+                maxTokens = 4096,
                 firebaseBuiltInFallback = {
                     callFirebaseAiStyle(systemPrompt, userMessage, referenceBitmaps)
                 }
             )
 
-            onProgress(0.84f, "Applying transformation tokens...")
-            UiRebuildParser.parseStyleJson(rawJson, fallbackPrompt = cleanPrompt)
+            onProgress(0.86f, "Reshaping Home, bars & components...")
+            UiRebuildParser.parseStyleJson(
+                rawText = rawJson,
+                fallbackPrompt = cleanPrompt,
+                sourceMode = sourceMode,
+                referenceNote = referenceNote
+            )
         } finally {
             referenceBitmaps.forEach { bmp ->
                 if (!bmp.isRecycled) bmp.recycle()
@@ -141,37 +416,30 @@ class UiStyleRebuilder(private val context: Context) {
             bitmaps.forEach { bmp -> image(bmp) }
             text("$systemPrompt\n\n$userMessage")
         }
-        val primary = Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = styleSchema
-                maxOutputTokens = 2048
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
-            }
-        )
-        return try {
-            val sb = StringBuilder()
-            primary.generateContentStream(promptContent).collect { chunk ->
-                chunk.text?.let { sb.append(it) }
-            }
-            sb.toString()
-        } catch (_: Exception) {
-            val fallback = Firebase.ai.generativeModel(
-                modelName = "gemini-3.5-flash-lite",
-                generationConfig = generationConfig {
-                    responseMimeType = "application/json"
-                    responseSchema = styleSchema
-                    maxOutputTokens = 2048
-                    thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
-                }
-            )
-            val sb = StringBuilder()
-            fallback.generateContentStream(promptContent).collect { chunk ->
-                chunk.text?.let { sb.append(it) }
-            }
-            sb.toString()
+        try {
+            return withTimeout(PRIMARY_TIMEOUT_MS) { streamCollect(primaryModel, promptContent) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Primary UI architect timed out; trying fallback model", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val msg = e.message.orEmpty().lowercase()
+            if ("app check" in msg || Regex("\\b(?:400|401|403)\\b").containsMatchIn(msg)) throw e
+            Log.w(TAG, "Primary UI architect hit transient error; trying fallback model", e)
         }
+        return withTimeout(FALLBACK_TIMEOUT_MS) { streamCollect(fallbackModel, promptContent) }
+    }
+
+    private suspend fun streamCollect(
+        model: GenerativeModel,
+        promptContent: com.google.firebase.ai.type.Content
+    ): String {
+        val sb = StringBuilder()
+        model.generateContentStream(promptContent).collect { chunk ->
+            chunk.text?.let { sb.append(it) }
+        }
+        return sb.toString()
     }
 
     private fun decodeScaledPhoto(uri: Uri): Bitmap? {

@@ -96,6 +96,7 @@ import com.example.ui.components.GreenLaserScanOverlay
 import com.example.ui.components.HudBottomNavBar
 import com.example.ui.components.HudSidebarContent
 import com.example.ui.components.OrbitalCoreVisualizer
+import com.example.ui.components.RebuiltBackdropLayer
 import com.example.ui.components.TypewriterOrbCaption
 import com.example.ui.components.UiRebuildTransitionOverlay
 import com.example.ui.components.sectionDisplayLabel
@@ -594,8 +595,11 @@ fun MarsJarvisApp(
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(backdropBrush)
+            .let { mod -> if (activeUiStyle.isCustomActive) mod else mod.background(backdropBrush) }
     ) {
+        if (activeUiStyle.isCustomActive) {
+            RebuiltBackdropLayer(style = activeUiStyle)
+        }
         val isWideScreen = maxWidth >= 720.dp
 
         if (isWideScreen) {

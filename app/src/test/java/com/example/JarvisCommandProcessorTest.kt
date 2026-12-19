@@ -1230,4 +1230,95 @@ class JarvisCommandProcessorTest {
         assertEquals(0.65f, parsed.cardAlpha) // clamped to 0.65..0.98
         assertEquals("clean", parsed.fontStyle)
     }
+
+    @Test
+    fun appStyleReferenceDetector_andFullBlueprintParser_workForAnyAppStyle() {
+        assertEquals("ChatGPT", com.example.ai.AppStyleReferenceFetcher.detectAppStyleQuery("build like ChatGPT style"))
+        assertEquals("TikTok", com.example.ai.AppStyleReferenceFetcher.detectAppStyleQuery("TikTok style"))
+        assertEquals("Whatsapp", com.example.ai.AppStyleReferenceFetcher.detectAppStyleQuery("Whatsapp style"))
+        assertEquals("Gemini", com.example.ai.AppStyleReferenceFetcher.detectAppStyleQuery("Gemini"))
+        assertEquals("Spotify", com.example.ai.AppStyleReferenceFetcher.detectAppStyleQuery("make it look like Spotify"))
+        assertEquals("Discord", com.example.ai.AppStyleReferenceFetcher.detectAppStyleQuery("clone Discord UI"))
+        assertNull(com.example.ai.AppStyleReferenceFetcher.detectAppStyleQuery("dark blue minimal glass"))
+
+        val blueprint = com.example.ui.theme.UiRebuildParser.parseStyleJson(
+            rawText = """
+                {
+                  "styleName": "ChatGPT Dark",
+                  "description": "Minimal dark chat starter layout with floating pill composer.",
+                  "primaryHex": "#FFFFFF",
+                  "onPrimaryHex": "#000000",
+                  "backgroundHex": "#212121",
+                  "cardSurfaceHex": "#2F2F2F",
+                  "backgroundPattern": "solid",
+                  "cardStyle": "filled_flat",
+                  "showCardBorder": false,
+                  "sharpCorners": false,
+                  "fontStyle": "clean",
+                  "topBar": {
+                    "style": "minimal_centered_pill",
+                    "title": "Mars 4o",
+                    "showMenuButton": true,
+                    "showSettingsButton": true
+                  },
+                  "bottomNav": {
+                    "style": "flat_minimal_bar",
+                    "showCenterActionButton": false,
+                    "tabLabels": ["Home", "Chats", "Tasks", "You"]
+                  },
+                  "hero": {
+                    "style": "chat_starter_screen",
+                    "showOrb": false,
+                    "greetingTitle": "What can I help with?",
+                    "greetingAlign": "center",
+                    "sampleBubbles": [
+                      {"role": "assistant", "text": "Ready to assist.", "timestamp": "09:41"}
+                    ]
+                  },
+                  "composer": {
+                    "style": "chatgpt_floating_bar",
+                    "position": "bottom_pinned",
+                    "placeholder": "Ask anything",
+                    "showLeadingPlus": true,
+                    "showWaveformIcon": true,
+                    "cornerRadiusDp": 28
+                  },
+                  "blocks": [
+                    {"type": "hero", "layout": "centered_stack"},
+                    {
+                      "type": "prompt_suggestions",
+                      "layout": "grid_2x2",
+                      "title": "Try asking",
+                      "items": [
+                        {"title": "Scan storage", "subtitle": "Free space", "iconName": "storage", "actionCommand": "SCAN_STORAGE"},
+                        {"title": "Open lens", "subtitle": "See screen", "iconName": "lens", "actionCommand": "NEURAL_LENS"}
+                      ]
+                    }
+                  ]
+                }
+            """.trimIndent(),
+            fallbackPrompt = "ChatGPT style",
+            sourceMode = "web_search_scan",
+            referenceNote = "Scanned 2 online ChatGPT UI screenshots"
+        )
+
+        assertEquals("minimal_centered_pill", blueprint.topBar.style)
+        assertEquals("Mars 4o", blueprint.topBar.title)
+        assertEquals("flat_minimal_bar", blueprint.bottomNav.style)
+        assertFalse(blueprint.bottomNav.showCenterActionButton)
+        assertEquals("Chats", blueprint.bottomNav.tabLabels[1])
+        assertEquals("chat_starter_screen", blueprint.hero.style)
+        assertFalse(blueprint.hero.showOrb)
+        assertEquals("What can I help with?", blueprint.hero.greetingTitle)
+        assertEquals(1, blueprint.hero.sampleBubbles.size)
+        assertEquals("chatgpt_floating_bar", blueprint.composer.style)
+        assertEquals("bottom_pinned", blueprint.composer.position)
+        assertTrue(blueprint.composer.showLeadingPlus)
+        assertTrue(blueprint.composer.showWaveformIcon)
+        assertEquals(2, blueprint.blocks.size)
+        assertEquals("grid_2x2", blueprint.blocks[1].layout)
+        assertEquals(2, blueprint.blocks[1].items.size)
+        assertEquals("web_search_scan", blueprint.sourceMode)
+        assertFalse(blueprint.showCardBorder)
+    }
 }
