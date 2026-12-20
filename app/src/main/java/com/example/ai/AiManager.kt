@@ -184,18 +184,29 @@ class AiManager private constructor(context: Context) {
         firebaseBuiltInFallback: (suspend () -> String)?
     ): String {
         if (!geminiKey.isNullOrBlank()) {
-            val out = DirectGeminiClient.generateContentWithKey(
-                apiKey = geminiKey,
-                systemInstruction = systemPrompt,
-                userText = userMessage,
-                imageBitmap = imageBitmap,
-                imageBitmaps = imageBitmaps,
-                responseMimeType = responseMimeType,
-                responseSchemaJson = responseSchemaJson,
-                maxOutputTokens = maxTokens
-            )
-            _activeProviderStatus.value = "Using Gemini"
-            return out
+            try {
+                val out = DirectGeminiClient.generateContentWithKey(
+                    apiKey = geminiKey,
+                    systemInstruction = systemPrompt,
+                    userText = userMessage,
+                    imageBitmap = imageBitmap,
+                    imageBitmaps = imageBitmaps,
+                    responseMimeType = responseMimeType,
+                    responseSchemaJson = responseSchemaJson,
+                    maxOutputTokens = maxTokens
+                )
+                _activeProviderStatus.value = "Using Gemini"
+                return out
+            } catch (directErr: Exception) {
+                if (directErr is CancellationException) throw directErr
+                if (firebaseBuiltInFallback != null) {
+                    Log.w(TAG, "Direct Gemini key call failed (${directErr.message}); trying built-in Gemini before OpenRouter.")
+                    val out = firebaseBuiltInFallback()
+                    _activeProviderStatus.value = "Using Gemini"
+                    return out
+                }
+                throw directErr
+            }
         }
         if (firebaseBuiltInFallback != null) {
             val out = firebaseBuiltInFallback()
@@ -306,22 +317,41 @@ class AiManager private constructor(context: Context) {
         suspend fun runGeminiStream(): String {
             val gKey = creds.effectiveGeminiKey
             if (!gKey.isNullOrBlank()) {
-                val out = streamWithSingleRetry(
-                    onToken = onToken,
-                    onResetStream = onResetStream,
-                    onRetrying = onRetrying
-                ) { emit ->
-                    DirectGeminiClient.streamGenerateContentWithKey(
-                        apiKey = gKey,
-                        systemInstruction = systemPrompt,
-                        userText = userMessage,
-                        imageBitmap = imageBitmap,
-                        maxOutputTokens = maxTokens,
-                        onToken = emit
-                    )
+                val emittedAny = AtomicBoolean(false)
+                val trackedOnToken: (String) -> Unit = { delta ->
+                    if (delta.isNotEmpty()) emittedAny.set(true)
+                    onToken(delta)
                 }
-                _activeProviderStatus.value = "Using Gemini"
-                return out
+                try {
+                    val out = streamWithSingleRetry(
+                        onToken = trackedOnToken,
+                        onResetStream = onResetStream,
+                        onRetrying = onRetrying
+                    ) { emit ->
+                        DirectGeminiClient.streamGenerateContentWithKey(
+                            apiKey = gKey,
+                            systemInstruction = systemPrompt,
+                            userText = userMessage,
+                            imageBitmap = imageBitmap,
+                            maxOutputTokens = maxTokens,
+                            onToken = emit
+                        )
+                    }
+                    _activeProviderStatus.value = "Using Gemini"
+                    return out
+                } catch (directErr: Exception) {
+                    if (directErr is CancellationException && directErr !is TimeoutCancellationException) throw directErr
+                    if (!emittedAny.get() && firebaseBuiltInFallback != null) {
+                        Log.w(TAG, "Direct Gemini stream failed (${directErr.message}); trying built-in Gemini before OpenRouter.")
+                        onResetStream()
+                        onRetrying()
+                        val out = executeNonStreamWithSilentRetry { firebaseBuiltInFallback() }
+                        _activeProviderStatus.value = "Using Gemini"
+                        if (out.isNotEmpty()) onToken(out)
+                        return out
+                    }
+                    throw directErr
+                }
             }
             if (firebaseBuiltInFallback != null) {
                 val out = executeNonStreamWithSilentRetry { firebaseBuiltInFallback() }

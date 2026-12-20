@@ -1,7 +1,9 @@
 package com.example.ui.components
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -51,6 +53,7 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Schedule
@@ -77,7 +80,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -120,6 +126,7 @@ fun resolveBlueprintIcon(name: String): ImageVector = when (name.lowercase()) {
 @Composable
 fun RebuiltBackdropLayer(
     style: CustomUiStyle,
+    referenceBackgroundBitmap: Bitmap? = null,
     modifier: Modifier = Modifier
 ) {
     val bg = style.backgroundColor
@@ -127,9 +134,33 @@ fun RebuiltBackdropLayer(
     val primary = style.primaryColor
     val secondary = style.secondaryColor
     val accent = style.accentColor
+    val showRefBg = style.useReferenceBackground && referenceBackgroundBitmap != null && !referenceBackgroundBitmap.isRecycled
 
     Box(modifier = modifier.fillMaxSize()) {
-        when (style.backgroundPattern) {
+        if (showRefBg && referenceBackgroundBitmap != null) {
+            Box(Modifier.fillMaxSize().background(bg))
+            Image(
+                bitmap = referenceBackgroundBitmap.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                alpha = style.referenceBackgroundAlpha.coerceIn(0.25f, 0.90f),
+                modifier = Modifier.fillMaxSize()
+            )
+            // Soft readability scrim over reference art so cloned text & icons stay crisp
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                bg.copy(alpha = 0.28f),
+                                bg.copy(alpha = 0.16f),
+                                bg.copy(alpha = 0.42f)
+                            )
+                        )
+                    )
+            )
+        } else when (style.backgroundPattern) {
             "solid" -> Box(Modifier.fillMaxSize().background(bg))
             "radial_glow" -> Box(
                 Modifier.fillMaxSize().background(
@@ -221,6 +252,23 @@ fun RebuiltBackdropLayer(
                 }
             }
             else -> Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(bg, bgEnd))))
+        }
+
+        if (style.outerFrameBorderHex.isNotBlank() && style.outerFrameBorderWidthDp > 0f) {
+            val frameColor = CustomUiStyle.parseHexColor(style.outerFrameBorderHex, primary)
+            val strokeDp = style.outerFrameBorderWidthDp.coerceIn(1.5f, 6f).dp
+            Canvas(Modifier.fillMaxSize()) {
+                val strokePx = strokeDp.toPx()
+                val glowPx = strokePx * 2.8f
+                drawRect(
+                    color = frameColor.copy(alpha = 0.30f),
+                    style = Stroke(width = glowPx)
+                )
+                drawRect(
+                    color = frameColor,
+                    style = Stroke(width = strokePx)
+                )
+            }
         }
     }
 }
@@ -314,6 +362,7 @@ fun RebuiltTopBar(
     onOpenDevice: () -> Unit,
     onOpenSettings: () -> Unit,
     onStartChat: () -> Unit,
+    onOpenNotifications: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val tb = style.topBar
@@ -364,13 +413,20 @@ fun RebuiltTopBar(
                             Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = style.textSecondaryColor, modifier = Modifier.size(16.dp))
                         }
                     }
-                    if (tb.showSettingsButton) {
-                        IconButton(onClick = onOpenSettings, modifier = Modifier.minimumInteractiveComponentSize()) {
-                            Icon(Icons.Filled.Settings, contentDescription = "Settings", tint = style.textPrimaryColor)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (tb.showBellButton && onOpenNotifications != null) {
+                            IconButton(onClick = onOpenNotifications, modifier = Modifier.minimumInteractiveComponentSize()) {
+                                Icon(Icons.Filled.Notifications, contentDescription = "Notifications", tint = style.textPrimaryColor)
+                            }
                         }
-                    } else {
-                        IconButton(onClick = onStartChat, modifier = Modifier.minimumInteractiveComponentSize()) {
-                            Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = "New Chat", tint = style.textPrimaryColor)
+                        if (tb.showSettingsButton) {
+                            IconButton(onClick = onOpenSettings, modifier = Modifier.minimumInteractiveComponentSize()) {
+                                Icon(Icons.Filled.Settings, contentDescription = "Settings", tint = style.textPrimaryColor)
+                            }
+                        } else {
+                            IconButton(onClick = onStartChat, modifier = Modifier.minimumInteractiveComponentSize()) {
+                                Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = "New Chat", tint = style.textPrimaryColor)
+                            }
                         }
                     }
                 }
@@ -570,6 +626,11 @@ fun RebuiltTopBar(
                         if (tb.showDeviceButton) {
                             IconButton(onClick = onOpenDevice, modifier = Modifier.minimumInteractiveComponentSize()) {
                                 Icon(Icons.Filled.Devices, contentDescription = "Device", tint = style.primaryColor)
+                            }
+                        }
+                        if (tb.showBellButton && onOpenNotifications != null) {
+                            IconButton(onClick = onOpenNotifications, modifier = Modifier.minimumInteractiveComponentSize()) {
+                                Icon(Icons.Filled.Notifications, contentDescription = "Notifications", tint = style.textPrimaryColor)
                             }
                         }
                         if (tb.showSettingsButton) {

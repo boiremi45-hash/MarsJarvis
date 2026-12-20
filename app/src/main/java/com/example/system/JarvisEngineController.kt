@@ -71,6 +71,7 @@ import com.example.voice.VoiceActivationState
 import com.example.voice.VoiceConfirmationDecision
 import com.example.voice.VoiceTurnGateHelper
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -98,7 +99,15 @@ private const val TAG = "JarvisEngineController"
 class JarvisEngineController private constructor(
     private val appContext: Context
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scopeExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        if (throwable is CancellationException) return@CoroutineExceptionHandler
+        Log.e(TAG, "Uncaught engine coroutine error: ${throwable.message}", throwable)
+        runCatching {
+            _uiState.update { it.copy(aiRoutingState = AiRoutingState.Idle) }
+            showBanner("Mars caught an error and stayed active.")
+        }
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + scopeExceptionHandler)
 
     private val repository = JarvisMemoryRepository(appContext)
     private val orbPreferencesRepository = OrbPreferencesRepository(appContext)
@@ -838,48 +847,59 @@ class JarvisEngineController private constructor(
     }
 
     fun activateFromFloatingOrb() {
-        _uiState.update {
-            it.copy(
-                floatingOrbMinimized = false,
-                floatingOrbAlertPulse = false
-            )
+        runCatching {
+            _uiState.update {
+                it.copy(
+                    floatingOrbMinimized = false,
+                    floatingOrbAlertPulse = false
+                )
+            }
+            if (!hasMicPermissionFast()) {
+                val msg = "Please grant Microphone permission inside Mars Jarvis to speak to the Floating Orb."
+                showBanner(msg)
+                speechManager.speak(msg)
+                return
+            }
+            JarvisSystemBridge.emitVisualGuide(VisualGuideCommand.HideAll)
+            if (speechManager.isActivelyCapturingTapSpeech) {
+                speechManager.stopPushToTalk()
+            } else {
+                cancelActiveThinkingForVoiceInput()
+                speechManager.startPushToTalk(true)
+            }
+            refreshDeviceSystemStatus()
+        }.onFailure { err ->
+            Log.e(TAG, "activateFromFloatingOrb failed: ${err.message}", err)
+            showBanner("Could not activate voice right now.")
         }
-        if (!hasMicPermissionFast()) {
-            val msg = "Please grant Microphone permission inside Mars Jarvis to speak to the Floating Orb."
-            showBanner(msg)
-            speechManager.speak(msg)
-            return
-        }
-        JarvisSystemBridge.emitVisualGuide(VisualGuideCommand.HideAll)
-        if (speechManager.isActivelyCapturingTapSpeech) {
-            speechManager.stopPushToTalk()
-        } else {
-            cancelActiveThinkingForVoiceInput()
-            speechManager.startPushToTalk(true)
-        }
-        refreshDeviceSystemStatus()
     }
 
     fun startHoldToTalkFromOverlay() {
-        _uiState.update {
-            it.copy(
-                floatingOrbMinimized = false,
-                floatingOrbAlertPulse = false
-            )
+        runCatching {
+            _uiState.update {
+                it.copy(
+                    floatingOrbMinimized = false,
+                    floatingOrbAlertPulse = false
+                )
+            }
+            if (!hasMicPermissionFast()) {
+                val msg = "Please grant Microphone permission inside Mars Jarvis to speak to the Floating Orb."
+                showBanner(msg)
+                speechManager.speak(msg)
+                return
+            }
+            JarvisSystemBridge.emitVisualGuide(VisualGuideCommand.HideAll)
+            cancelActiveThinkingForVoiceInput()
+            speechManager.startHoldToTalk(true)
+        }.onFailure { err ->
+            Log.e(TAG, "startHoldToTalkFromOverlay failed: ${err.message}", err)
+            showBanner("Could not start Hold to Speak right now.")
         }
-        if (!hasMicPermissionFast()) {
-            val msg = "Please grant Microphone permission inside Mars Jarvis to speak to the Floating Orb."
-            showBanner(msg)
-            speechManager.speak(msg)
-            return
-        }
-        JarvisSystemBridge.emitVisualGuide(VisualGuideCommand.HideAll)
-        cancelActiveThinkingForVoiceInput()
-        speechManager.startHoldToTalk(true)
     }
 
     fun releaseHoldToTalkFromOverlay() {
-        speechManager.releaseHoldToTalk()
+        runCatching { speechManager.releaseHoldToTalk() }
+            .onFailure { Log.e(TAG, "releaseHoldToTalkFromOverlay failed: ${it.message}", it) }
     }
 
     private fun syncSpeechPreferences() {
@@ -3764,93 +3784,71 @@ class JarvisEngineController private constructor(
         rawInput: String,
         source: String
     ) {
-        val acc = JarvisSystemBridge.getAccessibilityService()
-        val now = SystemClock.elapsedRealtime()
-        val ageMs = now - JarvisSystemBridge.lastSilentScanAtMs.value
-        val cachedNodes = if (ageMs <= 1_500L && JarvisSystemBridge.silentScreenNodes.value.isNotEmpty()) {
-            JarvisSystemBridge.silentScreenNodes.value
-        } else if (acc != null) {
-            val (pkg, freshNodes) = withContext(Dispatchers.IO) {
-                acc.captureSilentScreenContext(maxNodes = 48)
-            }
-            if (freshNodes.isNotEmpty()) {
-                JarvisSystemBridge.updateSilentScreenNodes(pkg, freshNodes, SystemClock.elapsedRealtime())
-            }
-            freshNodes
-        } else {
-            emptyList()
-        }
-
-        val showPointer = _uiState.value.memory.settings.showMousePointer
         var succeeded = false
         var reply = ""
+        val showPointer = _uiState.value.memory.settings.showMousePointer
 
-        when (request.verb) {
-            ScreenActionVerb.SCROLL_DOWN -> {
-                succeeded = acc?.scrollScreen(forward = true) == true
-                reply = if (succeeded) "Scrolled down." else "Enable Accessibility to scroll the screen."
-            }
-            ScreenActionVerb.SCROLL_UP -> {
-                succeeded = acc?.scrollScreen(forward = false) == true
-                reply = if (succeeded) "Scrolled up." else "Enable Accessibility to scroll the screen."
-            }
-            ScreenActionVerb.BACK -> {
-                succeeded = acc?.pressBackGlobal() == true
-                reply = if (succeeded) "Went back." else "Enable Accessibility to go back."
-            }
-            ScreenActionVerb.TYPE -> {
-                succeeded = acc?.typeIntoField(request.typeValue) == true
-                reply = if (succeeded) "Typed it on screen." else "I could not find an input field on the screen."
-            }
-            else -> {
-                // Step 1: Instant match against the live 0.5s silent screen node map
-                val matchIdx = ScreenCommandHelper.findBestMatchingNodeIndex(request, cachedNodes)
-                if (acc != null && matchIdx != null) {
-                    val node = cachedNodes[matchIdx]
-                    if (showPointer) {
-                        JarvisSystemBridge.emitVisualGuide(
-                            VisualGuideCommand.MoveAndTap(node.centerX.toFloat(), node.centerY.toFloat(), true)
-                        )
-                        delay(180L)
-                    }
-                    succeeded = acc.tapAtCoordinates(node.centerX.toFloat(), node.centerY.toFloat())
-                    if (!succeeded) {
-                        succeeded = acc.clickNodeByTarget(node.text.ifBlank { node.contentDescription.ifBlank { node.label } })
-                    }
-                    if (succeeded) {
-                        reply = when (request.verb) {
-                            ScreenActionVerb.DISMISS_AD -> "Ad closed."
-                            ScreenActionVerb.PLAY -> "Playing."
-                            ScreenActionVerb.PAUSE -> "Paused."
-                            ScreenActionVerb.CLOSE_DIALOG -> "Closed."
-                            else -> "Done."
+        try {
+            val acc = JarvisSystemBridge.getAccessibilityService()
+            val now = SystemClock.elapsedRealtime()
+            val ageMs = now - JarvisSystemBridge.lastSilentScanAtMs.value
+            val cachedNodes = if (ageMs <= 1_500L && JarvisSystemBridge.silentScreenNodes.value.isNotEmpty()) {
+                JarvisSystemBridge.silentScreenNodes.value
+            } else if (acc != null) {
+                val freshPair = withContext(Dispatchers.IO) {
+                    runCatching { acc.captureSilentScreenContext(maxNodes = 48) }
+                        .getOrElse { err ->
+                            Log.w(TAG, "captureSilentScreenContext failed: ${err.message}")
+                            "" to emptyList()
                         }
-                    }
                 }
+                if (freshPair.second.isNotEmpty()) {
+                    JarvisSystemBridge.updateSilentScreenNodes(freshPair.first, freshPair.second, SystemClock.elapsedRealtime())
+                }
+                freshPair.second
+            } else {
+                emptyList()
+            }
 
-                // Step 2: Vision fallback with recent silent screen node context (never announces "checking the screen")
-                if (!succeeded) {
-                    val contextTrace = ScreenCommandHelper.formatSilentContextForPrompt(cachedNodes)
-                    val targetDesc = when (request.verb) {
-                        ScreenActionVerb.DISMISS_AD -> "Skip Ad, Close Ad, X, Dismiss, or Cancel button for the active advertisement"
-                        ScreenActionVerb.PLAY -> "Play button or video play icon"
-                        ScreenActionVerb.PAUSE -> "Pause button"
-                        ScreenActionVerb.CLOSE_DIALOG -> "Close, X, Dismiss, or Cancel button on the popup/dialog"
-                        else -> request.targetText
-                    }
-                    val vision = visionLocator.findElementOnScreen(
-                        targetDescription = targetDesc,
-                        actionVerb = request.actionText,
-                        executionTrace = contextTrace
-                    )
-                    if (vision.found && acc != null) {
+            when (request.verb) {
+                ScreenActionVerb.SCROLL_DOWN -> {
+                    succeeded = runCatching { acc?.scrollScreen(forward = true) == true }.getOrDefault(false)
+                    reply = if (succeeded) "Scrolled down." else "Enable Accessibility to scroll the screen."
+                }
+                ScreenActionVerb.SCROLL_UP -> {
+                    succeeded = runCatching { acc?.scrollScreen(forward = false) == true }.getOrDefault(false)
+                    reply = if (succeeded) "Scrolled up." else "Enable Accessibility to scroll the screen."
+                }
+                ScreenActionVerb.BACK -> {
+                    succeeded = runCatching { acc?.pressBackGlobal() == true }.getOrDefault(false)
+                    reply = if (succeeded) "Went back." else "Enable Accessibility to go back."
+                }
+                ScreenActionVerb.TYPE -> {
+                    succeeded = runCatching { acc?.typeIntoField(request.typeValue) == true }.getOrDefault(false)
+                    reply = if (succeeded) "Typed it on screen." else "I could not find an input field on the screen."
+                }
+                else -> {
+                    // Step 1: Instant match against the live 0.5s silent screen node map
+                    val matchIdx = runCatching { ScreenCommandHelper.findBestMatchingNodeIndex(request, cachedNodes) }.getOrNull()
+                    if (acc != null && matchIdx != null) {
+                        val node = cachedNodes[matchIdx]
                         if (showPointer) {
                             JarvisSystemBridge.emitVisualGuide(
-                                VisualGuideCommand.MoveAndTap(vision.xPx.toFloat(), vision.yPx.toFloat(), true)
+                                VisualGuideCommand.MoveAndTap(node.centerX.toFloat(), node.centerY.toFloat(), true)
                             )
                             delay(180L)
                         }
-                        succeeded = acc.tapAtCoordinates(vision.xPx.toFloat(), vision.yPx.toFloat())
+                        succeeded = runCatching {
+                            acc.tapAtCoordinates(node.centerX.toFloat(), node.centerY.toFloat())
+                        }.getOrElse { e ->
+                            if (e is CancellationException) throw e
+                            Log.w(TAG, "tapAtCoordinates failed: ${e.message}")
+                            false
+                        }
+                        if (!succeeded) {
+                            val fallbackLabel = node.text.ifBlank { node.contentDescription.ifBlank { node.label } }
+                            succeeded = runCatching { acc.clickNodeByTarget(fallbackLabel) }.getOrDefault(false)
+                        }
                         if (succeeded) {
                             reply = when (request.verb) {
                                 ScreenActionVerb.DISMISS_AD -> "Ad closed."
@@ -3861,15 +3859,68 @@ class JarvisEngineController private constructor(
                             }
                         }
                     }
+
+                    // Step 2: Vision fallback with recent silent screen node context (never announces "checking the screen")
                     if (!succeeded) {
-                        reply = when {
-                            acc == null -> "Please enable Accessibility for Mars so I can tap on the screen."
-                            !vision.errorMessage.isNullOrBlank() -> vision.errorMessage
-                            else -> "I could not find ${request.targetText} on the screen."
+                        val contextTrace = ScreenCommandHelper.formatSilentContextForPrompt(cachedNodes)
+                        val targetDesc = when (request.verb) {
+                            ScreenActionVerb.DISMISS_AD -> "Skip Ad, Close Ad, X, Dismiss, or Cancel button for the active advertisement"
+                            ScreenActionVerb.PLAY -> "Play button or video play icon"
+                            ScreenActionVerb.PAUSE -> "Pause button"
+                            ScreenActionVerb.CLOSE_DIALOG -> "Close, X, Dismiss, or Cancel button on the popup/dialog"
+                            else -> request.targetText
+                        }
+                        val vision = try {
+                            visionLocator.findElementOnScreen(
+                                targetDescription = targetDesc,
+                                actionVerb = request.actionText,
+                                executionTrace = contextTrace
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(TAG, "visionLocator.findElementOnScreen failed: ${e.message}", e)
+                            null
+                        }
+                        if (vision != null && vision.found && acc != null) {
+                            if (showPointer) {
+                                JarvisSystemBridge.emitVisualGuide(
+                                    VisualGuideCommand.MoveAndTap(vision.xPx.toFloat(), vision.yPx.toFloat(), true)
+                                )
+                                delay(180L)
+                            }
+                            succeeded = runCatching {
+                                acc.tapAtCoordinates(vision.xPx.toFloat(), vision.yPx.toFloat())
+                            }.getOrElse { e ->
+                                if (e is CancellationException) throw e
+                                Log.w(TAG, "Vision tapAtCoordinates failed: ${e.message}")
+                                false
+                            }
+                            if (succeeded) {
+                                reply = when (request.verb) {
+                                    ScreenActionVerb.DISMISS_AD -> "Ad closed."
+                                    ScreenActionVerb.PLAY -> "Playing."
+                                    ScreenActionVerb.PAUSE -> "Paused."
+                                    ScreenActionVerb.CLOSE_DIALOG -> "Closed."
+                                    else -> "Done."
+                                }
+                            }
+                        }
+                        if (!succeeded) {
+                            reply = when {
+                                acc == null -> "Please enable Accessibility for Mars so I can tap on the screen."
+                                vision != null && !vision.errorMessage.isNullOrBlank() -> vision.errorMessage
+                                else -> "I could not find ${request.targetText} on the screen."
+                            }
                         }
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "executeCurrentScreenAction error: ${e.message}", e)
+            reply = "I could not complete that screen action right now."
         }
 
         if (showPointer && succeeded) {
@@ -3879,16 +3930,18 @@ class JarvisEngineController private constructor(
             }
         }
 
-        conversationMemoryStore.recordTurn(rawInput, reply)
-        persistCommandResult(
-            rawInput = rawInput,
-            source = source,
-            intentName = "CURRENT_SCREEN_ACTION",
-            spokenResponse = reply,
-            updatedMemory = _uiState.value.memory,
-            navigateTo = null,
-            noteSearchQuery = null
-        )
+        runCatching {
+            conversationMemoryStore.recordTurn(rawInput, reply)
+            persistCommandResult(
+                rawInput = rawInput,
+                source = source,
+                intentName = "CURRENT_SCREEN_ACTION",
+                spokenResponse = reply,
+                updatedMemory = _uiState.value.memory,
+                navigateTo = null,
+                noteSearchQuery = null
+            )
+        }.onFailure { Log.w(TAG, "persistCommandResult failed for screen action: ${it.message}") }
         _uiState.update { it.copy(lastSpokenResponse = reply) }
         finishLiveCaption(reply)
         speechManager.speak(reply)
@@ -3967,7 +4020,8 @@ class JarvisEngineController private constructor(
                 uiRebuildState = it.uiRebuildState.copy(
                     isUnlocked = false,
                     unlockError = null,
-                    rebuildError = null
+                    rebuildError = null,
+                    referenceBackgroundBitmap = null
                 )
             )
         }
@@ -4005,7 +4059,7 @@ class JarvisEngineController private constructor(
                 )
             }
             try {
-                val newStyle: CustomUiStyle = uiStyleRebuilder.generateCustomStyle(
+                val result = uiStyleRebuilder.generateCustomStyle(
                     prompt = prompt,
                     referenceUri = referenceUri,
                     isVideoReference = isVideoReference
@@ -4019,12 +4073,14 @@ class JarvisEngineController private constructor(
                         )
                     }
                 }
+                val newStyle = result.style
                 _uiState.update {
                     it.copy(
                         uiRebuildState = it.uiRebuildState.copy(
                             transformProgress = 0.94f,
                             transformStatus = "Transforming into ${newStyle.styleName}...",
                             activeCustomStyle = newStyle,
+                            referenceBackgroundBitmap = result.referenceBackgroundBitmap,
                             lastPromptUsed = prompt.trim(),
                             lastReferenceLabel = referenceLabel
                         )
@@ -4041,8 +4097,7 @@ class JarvisEngineController private constructor(
                         )
                     )
                 }
-                val noteSuffix = if (newStyle.referenceNote.isNotBlank()) " — ${newStyle.referenceNote}" else ""
-                showBanner("Rebuilt Mars Jarvis UI: ${newStyle.styleName}$noteSuffix")
+                showBanner("Rebuilt UI: ${newStyle.styleName}")
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 _uiState.update {
@@ -4077,6 +4132,7 @@ class JarvisEngineController private constructor(
                 it.copy(
                     uiRebuildState = it.uiRebuildState.copy(
                         activeCustomStyle = null,
+                        referenceBackgroundBitmap = null,
                         transformProgress = 1f,
                         transformStatus = "Default Mars Gold UI restored."
                     )

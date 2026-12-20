@@ -118,7 +118,8 @@ fun RebuiltHomeScreen(
                 onToggleMute = onToggleMute,
                 onOpenDevice = { onNavigate(AppSection.DEVICE) },
                 onOpenSettings = { onNavigate(AppSection.SETTINGS) },
-                onStartChat = { onNavigate(AppSection.VOICE) }
+                onStartChat = { onNavigate(AppSection.VOICE) },
+                onOpenNotifications = { onExecuteCommand("read notifications") }
             )
 
             if (composerPos == "top_search") {

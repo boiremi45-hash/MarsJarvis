@@ -61,6 +61,11 @@ object AppStyleReferenceFetcher {
         "123rf.", "dreamstime.", "vecteezy.", "flaticon.", "iconfinder."
     )
 
+    private val deprioritizedConceptHosts = listOf(
+        "behance.", "dribbble.", "freepik.", "pinterest.", "pinimg.",
+        "deviantart.", "artstation.", "mockupworld.", "uplabs.", "figma."
+    )
+
     fun detectAppStyleQuery(rawPrompt: String): String? {
         val prompt = rawPrompt.trim()
         if (prompt.isBlank()) return null
@@ -114,7 +119,7 @@ object AppStyleReferenceFetcher {
         appQuery: String,
         maxImages: Int = 2
     ): FetchedStyleReference = withContext(Dispatchers.IO) {
-        val searchTerm = "$appQuery mobile app ui screenshot"
+        val searchTerm = "$appQuery official app interface screenshot android"
         val candidateUrls = LinkedHashSet<String>()
 
         runCatching {
@@ -131,16 +136,29 @@ object AppStyleReferenceFetcher {
             }
         }
 
+        val orderedUrls = candidateUrls
+            .filter { url ->
+                val lower = url.lowercase(Locale.US)
+                lower.startsWith("https://") &&
+                    !lower.endsWith(".svg") &&
+                    !lower.endsWith(".gif") &&
+                    !lower.endsWith(".ico") &&
+                    skippedHosts.none { it in lower }
+            }
+            .sortedBy { url ->
+                val lower = url.lowercase(Locale.US)
+                when {
+                    deprioritizedConceptHosts.any { it in lower } -> 2
+                    listOf("play-lh.googleusercontent", "is1-ssl.mzstatic", "is2-ssl.mzstatic", "is3-ssl.mzstatic", "is4-ssl.mzstatic", "is5-ssl.mzstatic", "apkmirror", "uptodown", "softonic", "9to5", "theverge", "techcrunch", "androidpolice").any { it in lower } -> 0
+                    else -> 1
+                }
+            }
+
         val bitmaps = mutableListOf<Bitmap>()
         val hosts = mutableListOf<String>()
 
-        for (url in candidateUrls.take(14)) {
+        for (url in orderedUrls.take(16)) {
             if (bitmaps.size >= maxImages) break
-            val lower = url.lowercase(Locale.US)
-            if (!lower.startsWith("https://")) continue
-            if (lower.endsWith(".svg") || lower.endsWith(".gif") || lower.endsWith(".ico")) continue
-            if (skippedHosts.any { it in lower }) continue
-
             val bmp = downloadAndDecodeBitmap(url) ?: continue
             bitmaps.add(bmp)
             val host = runCatching { java.net.URI(url).host.orEmpty().removePrefix("www.") }.getOrDefault("")

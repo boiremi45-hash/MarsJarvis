@@ -104,53 +104,59 @@ class JarvisAccessibilityService : AccessibilityService() {
      * Targets the real foreground application window (ignoring Mars floating orb overlay).
      */
     fun captureSilentScreenContext(maxNodes: Int = 48): Pair<String, List<SilentScreenNode>> {
-        val preferredPkg = JarvisSystemBridge.activeScreenPackage.value
-        val root = findApplicationRoot(preferredPkg) ?: rootInActiveWindow ?: return "" to emptyList()
-        val pkg = root.packageName?.toString().orEmpty()
-        val nodes = mutableListOf<SilentScreenNode>()
-        val seenKeys = HashSet<String>(maxNodes * 2)
-        val rect = Rect()
+        return runCatching {
+            val preferredPkg = JarvisSystemBridge.activeScreenPackage.value
+            val root = findApplicationRoot(preferredPkg) ?: rootInActiveWindow ?: return@runCatching "" to emptyList<SilentScreenNode>()
+            val pkg = runCatching { root.packageName?.toString().orEmpty() }.getOrDefault("")
+            val nodes = mutableListOf<SilentScreenNode>()
+            val seenKeys = HashSet<String>(maxNodes * 2)
+            val rect = Rect()
 
-        fun visit(node: AccessibilityNodeInfo, depth: Int) {
-            if (nodes.size >= maxNodes || depth > 14) return
-            if (node.isVisibleToUser) {
-                val rawText = node.text?.toString()?.trim().orEmpty()
-                val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
-                val rawRes = node.viewIdResourceName.orEmpty().substringAfterLast('/')
-                val isInteresting = node.isClickable || node.isEditable || rawText.isNotEmpty() || rawDesc.isNotEmpty()
-                if (isInteresting && (rawText.isNotEmpty() || rawDesc.isNotEmpty() || rawRes.isNotEmpty())) {
-                    node.getBoundsInScreen(rect)
-                    if (!rect.isEmpty && rect.width() > 4 && rect.height() > 4) {
-                        val label = rawText.ifBlank { rawDesc }.ifBlank { rawRes }.replace(Regex("\\s+"), " ").take(80)
-                        val dedupKey = "${label.lowercase(Locale.US)}|${rect.centerX() / 16}|${rect.centerY() / 16}"
-                        if (seenKeys.add(dedupKey)) {
-                            nodes.add(
-                                SilentScreenNode(
-                                    label = label,
-                                    text = rawText.take(80),
-                                    contentDescription = rawDesc.take(80),
-                                    resourceId = rawRes.take(48),
-                                    centerX = rect.centerX(),
-                                    centerY = rect.centerY(),
-                                    width = rect.width(),
-                                    height = rect.height(),
-                                    isClickable = node.isClickable || node.parent?.isClickable == true,
-                                    isEditable = node.isEditable
-                                )
-                            )
+            fun visit(node: AccessibilityNodeInfo, depth: Int) {
+                if (nodes.size >= maxNodes || depth > 14) return
+                runCatching {
+                    if (node.isVisibleToUser) {
+                        val rawText = node.text?.toString()?.trim().orEmpty()
+                        val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
+                        val rawRes = node.viewIdResourceName.orEmpty().substringAfterLast('/')
+                        val isInteresting = node.isClickable || node.isEditable || rawText.isNotEmpty() || rawDesc.isNotEmpty()
+                        if (isInteresting && (rawText.isNotEmpty() || rawDesc.isNotEmpty() || rawRes.isNotEmpty())) {
+                            node.getBoundsInScreen(rect)
+                            if (!rect.isEmpty && rect.width() > 4 && rect.height() > 4) {
+                                val label = rawText.ifBlank { rawDesc }.ifBlank { rawRes }.replace(Regex("\\s+"), " ").take(80)
+                                val dedupKey = "${label.lowercase(Locale.US)}|${rect.centerX() / 16}|${rect.centerY() / 16}"
+                                if (seenKeys.add(dedupKey)) {
+                                    val parentClickable = runCatching { node.parent?.isClickable == true }.getOrDefault(false)
+                                    nodes.add(
+                                        SilentScreenNode(
+                                            label = label,
+                                            text = rawText.take(80),
+                                            contentDescription = rawDesc.take(80),
+                                            resourceId = rawRes.take(48),
+                                            centerX = rect.centerX(),
+                                            centerY = rect.centerY(),
+                                            width = rect.width(),
+                                            height = rect.height(),
+                                            isClickable = node.isClickable || parentClickable,
+                                            isEditable = node.isEditable
+                                        )
+                                    )
+                                }
+                            }
                         }
+                    }
+                    val count = node.childCount
+                    for (i in 0 until count) {
+                        val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                        visit(child, depth + 1)
+                        if (nodes.size >= maxNodes) break
                     }
                 }
             }
-            for (i in 0 until node.childCount) {
-                val child = node.getChild(i) ?: continue
-                visit(child, depth + 1)
-                if (nodes.size >= maxNodes) break
-            }
-        }
 
-        visit(root, 0)
-        return pkg to nodes
+            visit(root, 0)
+            pkg to nodes
+        }.getOrDefault("" to emptyList())
     }
 
     fun pressBackGlobal(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
@@ -159,29 +165,33 @@ class JarvisAccessibilityService : AccessibilityService() {
      * Hybrid Step A: Find node by text, contentDescription, resource-id, or semantic synonyms.
      */
     fun clickNodeByTarget(targetText: String): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val candidates = buildSearchCandidates(targetText)
+        return runCatching {
+            val root = rootInActiveWindow ?: return@runCatching false
+            val candidates = buildSearchCandidates(targetText)
 
-        for (candidate in candidates) {
-            val byText = root.findAccessibilityNodeInfosByText(candidate)
-            for (node in byText) {
-                if (tryClickUpTree(node)) return true
+            for (candidate in candidates) {
+                val byText = runCatching { root.findAccessibilityNodeInfosByText(candidate) }.getOrNull().orEmpty()
+                for (node in byText) {
+                    if (runCatching { tryClickUpTree(node) }.getOrDefault(false)) return@runCatching true
+                }
             }
-        }
 
-        // Match by contentDescription, text, or resource-id substring
-        for (candidate in candidates) {
-            val hit = findNodeMatching(root) { node ->
-                val text = node.text?.toString().orEmpty()
-                val desc = node.contentDescription?.toString().orEmpty()
-                val resId = node.viewIdResourceName.orEmpty().substringAfterLast('/')
-                text.contains(candidate, ignoreCase = true) ||
-                    desc.contains(candidate, ignoreCase = true) ||
-                    resId.contains(candidate, ignoreCase = true)
+            // Match by contentDescription, text, or resource-id substring
+            for (candidate in candidates) {
+                val hit = runCatching {
+                    findNodeMatching(root) { node ->
+                        val text = node.text?.toString().orEmpty()
+                        val desc = node.contentDescription?.toString().orEmpty()
+                        val resId = node.viewIdResourceName.orEmpty().substringAfterLast('/')
+                        text.contains(candidate, ignoreCase = true) ||
+                            desc.contains(candidate, ignoreCase = true) ||
+                            resId.contains(candidate, ignoreCase = true)
+                    }
+                }.getOrNull()
+                if (hit != null && runCatching { tryClickUpTree(hit) }.getOrDefault(false)) return@runCatching true
             }
-            if (hit != null && tryClickUpTree(hit)) return true
-        }
-        return false
+            false
+        }.getOrDefault(false)
     }
 
     fun clickNodeByText(targetText: String): Boolean = clickNodeByTarget(targetText)
@@ -561,27 +571,35 @@ class JarvisAccessibilityService : AccessibilityService() {
      * Hybrid Step C: Tap exact screen coordinates using AccessibilityService dispatchGesture.
      */
     suspend fun tapAtCoordinates(x: Float, y: Float): Boolean = suspendCancellableCoroutine { cont ->
-        val safeX = x.coerceAtLeast(1f)
-        val safeY = y.coerceAtLeast(1f)
-        val path = Path().apply {
-            moveTo(safeX, safeY)
+        if (!x.isFinite() || !y.isFinite()) {
+            if (cont.isActive) cont.resume(false)
+            return@suspendCancellableCoroutine
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 65L)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        val dm = resources.displayMetrics
+        val maxW = dm.widthPixels.toFloat().coerceAtLeast(2f)
+        val maxH = dm.heightPixels.toFloat().coerceAtLeast(2f)
+        val safeX = x.coerceIn(1f, maxW - 1f)
+        val safeY = y.coerceIn(1f, maxH - 1f)
+        val dispatched = runCatching {
+            val path = Path().apply {
+                moveTo(safeX, safeY)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 65L)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        if (cont.isActive) cont.resume(true)
+                    }
 
-        val dispatched = dispatchGesture(
-            gesture,
-            object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    if (cont.isActive) cont.resume(true)
-                }
-
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    if (cont.isActive) cont.resume(false)
-                }
-            },
-            null
-        )
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        if (cont.isActive) cont.resume(false)
+                    }
+                },
+                null
+            )
+        }.getOrDefault(false)
         if (!dispatched && cont.isActive) {
             cont.resume(false)
         }
@@ -591,38 +609,40 @@ class JarvisAccessibilityService : AccessibilityService() {
      * Universal directional swipe / scroll via dispatchGesture so it works even on custom/canvas feeds (TikTok, Reels, etc.).
      */
     suspend fun swipeDirection(direction: String): Boolean = suspendCancellableCoroutine { cont ->
-        val dm = resources.displayMetrics
-        val w = dm.widthPixels.toFloat().coerceAtLeast(480f)
-        val h = dm.heightPixels.toFloat().coerceAtLeast(800f)
+        val dispatched = runCatching {
+            val dm = resources.displayMetrics
+            val w = dm.widthPixels.toFloat().coerceAtLeast(480f)
+            val h = dm.heightPixels.toFloat().coerceAtLeast(800f)
 
-        val (startX, startY, endX, endY) = when (direction.lowercase()) {
-            "up" -> listOf(w * 0.5f, h * 0.28f, w * 0.5f, h * 0.78f)      // pull content down (scroll up)
-            "down" -> listOf(w * 0.5f, h * 0.78f, w * 0.5f, h * 0.26f)    // push content up (scroll down)
-            "left" -> listOf(w * 0.82f, h * 0.5f, w * 0.18f, h * 0.5f)
-            "right" -> listOf(w * 0.18f, h * 0.5f, w * 0.82f, h * 0.5f)
-            else -> listOf(w * 0.5f, h * 0.75f, w * 0.5f, h * 0.28f)
-        }
+            val (startX, startY, endX, endY) = when (direction.lowercase()) {
+                "up" -> listOf(w * 0.5f, h * 0.28f, w * 0.5f, h * 0.78f)      // pull content down (scroll up)
+                "down" -> listOf(w * 0.5f, h * 0.78f, w * 0.5f, h * 0.26f)    // push content up (scroll down)
+                "left" -> listOf(w * 0.82f, h * 0.5f, w * 0.18f, h * 0.5f)
+                "right" -> listOf(w * 0.18f, h * 0.5f, w * 0.82f, h * 0.5f)
+                else -> listOf(w * 0.5f, h * 0.75f, w * 0.5f, h * 0.28f)
+            }
 
-        val path = Path().apply {
-            moveTo(startX, startY)
-            lineTo(endX, endY)
-        }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 280L)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            val path = Path().apply {
+                moveTo(startX, startY)
+                lineTo(endX, endY)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 280L)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
 
-        val dispatched = dispatchGesture(
-            gesture,
-            object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    if (cont.isActive) cont.resume(true)
-                }
+            dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        if (cont.isActive) cont.resume(true)
+                    }
 
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    if (cont.isActive) cont.resume(false)
-                }
-            },
-            null
-        )
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        if (cont.isActive) cont.resume(false)
+                    }
+                },
+                null
+            )
+        }.getOrDefault(false)
         if (!dispatched && cont.isActive) {
             cont.resume(false)
         }
@@ -632,28 +652,30 @@ class JarvisAccessibilityService : AccessibilityService() {
      * Gentle small downward scroll used as a loading-retry fallback when an element is just below the fold.
      */
     suspend fun scrollDownSmall(): Boolean = suspendCancellableCoroutine { cont ->
-        val dm = resources.displayMetrics
-        val w = dm.widthPixels.toFloat().coerceAtLeast(480f)
-        val h = dm.heightPixels.toFloat().coerceAtLeast(800f)
-        val path = Path().apply {
-            moveTo(w * 0.5f, h * 0.62f)
-            lineTo(w * 0.5f, h * 0.42f)
-        }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 240L)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        val dispatched = dispatchGesture(
-            gesture,
-            object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    if (cont.isActive) cont.resume(true)
-                }
+        val dispatched = runCatching {
+            val dm = resources.displayMetrics
+            val w = dm.widthPixels.toFloat().coerceAtLeast(480f)
+            val h = dm.heightPixels.toFloat().coerceAtLeast(800f)
+            val path = Path().apply {
+                moveTo(w * 0.5f, h * 0.62f)
+                lineTo(w * 0.5f, h * 0.42f)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 240L)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        if (cont.isActive) cont.resume(true)
+                    }
 
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    if (cont.isActive) cont.resume(false)
-                }
-            },
-            null
-        )
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        if (cont.isActive) cont.resume(false)
+                    }
+                },
+                null
+            )
+        }.getOrDefault(false)
         if (!dispatched && cont.isActive) {
             cont.resume(false)
         }
@@ -704,19 +726,19 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun scrollScreen(forward: Boolean): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val scrollable = findNodeMatching(root) { it.isScrollable } ?: return false
+    fun scrollScreen(forward: Boolean): Boolean = runCatching {
+        val root = rootInActiveWindow ?: return@runCatching false
+        val scrollable = findNodeMatching(root) { it.isScrollable } ?: return@runCatching false
         val action = if (forward) {
             AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
         } else {
             AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
         }
-        return scrollable.performAction(action)
-    }
+        scrollable.performAction(action)
+    }.getOrDefault(false)
 
-    fun typeIntoField(text: String, targetHint: String? = null): Boolean {
-        val root = rootInActiveWindow ?: return false
+    fun typeIntoField(text: String, targetHint: String? = null): Boolean = runCatching {
+        val root = rootInActiveWindow ?: return@runCatching false
         val targetNode = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
             ?: if (!targetHint.isNullOrBlank()) {
                 findNodeMatching(root) { node ->
@@ -736,7 +758,7 @@ class JarvisAccessibilityService : AccessibilityService() {
                 null
             }
             ?: findNodeMatching(root) { it.isEditable }
-            ?: return false
+            ?: return@runCatching false
 
         targetNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         val args = Bundle().apply {
@@ -745,8 +767,8 @@ class JarvisAccessibilityService : AccessibilityService() {
                 text
             )
         }
-        return targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-    }
+        targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    }.getOrDefault(false)
 
     fun typeIntoFocusedField(text: String): Boolean = typeIntoField(text, null)
 
@@ -754,10 +776,10 @@ class JarvisAccessibilityService : AccessibilityService() {
      * Reads ONLY the top toolbar title of the active external app window (never message bubbles)
      * so the Auto Chat banner shows the real contact or group name instead of "this contact".
      */
-    fun getActiveChatHeaderInfo(preferredPackage: String = ""): ActiveChatHeaderInfo? {
-        val root = findApplicationRoot(preferredPackage) ?: return null
+    fun getActiveChatHeaderInfo(preferredPackage: String = ""): ActiveChatHeaderInfo? = runCatching {
+        val root = findApplicationRoot(preferredPackage) ?: return@runCatching null
         val pkg = root.packageName?.toString().orEmpty()
-        if (pkg.isBlank() || isIgnoredOverlayOrImePackage(pkg)) return null
+        if (pkg.isBlank() || isIgnoredOverlayOrImePackage(pkg)) return@runCatching null
 
         val dm = resources.displayMetrics
         val screenH = dm.heightPixels.coerceAtLeast(800)
@@ -774,20 +796,22 @@ class JarvisAccessibilityService : AccessibilityService() {
         fun inspectKnownIds(node: AccessibilityNodeInfo) {
             if (visited >= 120 || (matchedTitle.isNotBlank() && matchedSubtitle.isNotBlank())) return
             visited++
-            val resName = node.viewIdResourceName.orEmpty().substringAfterLast('/').lowercase(Locale.US)
-            if (resName.isNotEmpty()) {
-                val txt = node.text?.toString()?.trim().orEmpty()
-                if (txt.isNotBlank()) {
-                    if (matchedTitle.isBlank() && HEADER_TITLE_IDS.any { resName == it || resName.endsWith(it) }) {
-                        if (isPlausibleChatTitle(txt)) matchedTitle = txt
-                    } else if (matchedSubtitle.isBlank() && HEADER_SUBTITLE_IDS.any { resName == it || resName.endsWith(it) }) {
-                        matchedSubtitle = txt
+            runCatching {
+                val resName = node.viewIdResourceName.orEmpty().substringAfterLast('/').lowercase(Locale.US)
+                if (resName.isNotEmpty()) {
+                    val txt = node.text?.toString()?.trim().orEmpty()
+                    if (txt.isNotBlank()) {
+                        if (matchedTitle.isBlank() && HEADER_TITLE_IDS.any { resName == it || resName.endsWith(it) }) {
+                            if (isPlausibleChatTitle(txt)) matchedTitle = txt
+                        } else if (matchedSubtitle.isBlank() && HEADER_SUBTITLE_IDS.any { resName == it || resName.endsWith(it) }) {
+                            matchedSubtitle = txt
+                        }
                     }
                 }
-            }
-            for (i in 0 until node.childCount) {
-                val child = node.getChild(i) ?: continue
-                inspectKnownIds(child)
+                for (i in 0 until node.childCount) {
+                    val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                    inspectKnownIds(child)
+                }
             }
         }
         inspectKnownIds(root)
@@ -801,21 +825,23 @@ class JarvisAccessibilityService : AccessibilityService() {
             fun scanToolbar(node: AccessibilityNodeInfo) {
                 if (count >= 160 || candidates.size >= 8) return
                 count++
-                if (!node.isVisibleToUser) return
-                node.getBoundsInScreen(rect)
-                if (rect.top > maxBottomPx) return
-                val txt = node.text?.toString()?.trim().orEmpty()
-                if (txt.length in 2..48 &&
-                    !node.isEditable &&
-                    rect.bottom >= minBottomPx &&
-                    rect.bottom <= maxBottomPx &&
-                    rect.left <= maxLeftPx
-                ) {
-                    candidates.add(HeaderCandidate(txt, rect.top, rect.left, rect.height()))
-                }
-                for (i in 0 until node.childCount) {
-                    val child = node.getChild(i) ?: continue
-                    scanToolbar(child)
+                runCatching {
+                    if (!node.isVisibleToUser) return@runCatching
+                    node.getBoundsInScreen(rect)
+                    if (rect.top > maxBottomPx) return@runCatching
+                    val txt = node.text?.toString()?.trim().orEmpty()
+                    if (txt.length in 2..48 &&
+                        !node.isEditable &&
+                        rect.bottom >= minBottomPx &&
+                        rect.bottom <= maxBottomPx &&
+                        rect.left <= maxLeftPx
+                    ) {
+                        candidates.add(HeaderCandidate(txt, rect.top, rect.left, rect.height()))
+                    }
+                    for (i in 0 until node.childCount) {
+                        val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                        scanToolbar(child)
+                    }
                 }
             }
             scanToolbar(root)
@@ -838,12 +864,12 @@ class JarvisAccessibilityService : AccessibilityService() {
             subLower.startsWith("you") ||
             subLower.endsWith("you")
 
-        return ActiveChatHeaderInfo(
+        ActiveChatHeaderInfo(
             packageName = pkg,
             chatTitle = matchedTitle,
             isLikelyGroup = isLikelyGroup
         )
-    }
+    }.getOrNull()
 
     /**
      * Auto Chat 3-step Accessibility send:
@@ -861,7 +887,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             return ChatSendResult(false, "Reply text was empty", "type")
         }
         val blockedMsg = "App blocked auto-reply"
-        val initialRoot = findApplicationRoot(targetPackage)
+        val initialRoot = runCatching { findApplicationRoot(targetPackage) }.getOrNull()
             ?: return ChatSendResult(
                 sent = false,
                 error = if (isRestrictedSocialApp) blockedMsg else "Chat window not open",
@@ -869,22 +895,23 @@ class JarvisAccessibilityService : AccessibilityService() {
             )
 
         // Step 1: Locate & tap the message box
-        val messageBox = findBestMessageInputNode(initialRoot)
+        val messageBox = runCatching { findBestMessageInputNode(initialRoot) }.getOrNull()
             ?: return ChatSendResult(
                 sent = false,
                 error = if (isRestrictedSocialApp) blockedMsg else "Message box not found",
                 failedStep = "tap_box"
             )
 
-        val tappedBox = messageBox.performAction(AccessibilityNodeInfo.ACTION_CLICK) ||
-            tryClickUpTree(messageBox) ||
+        val tappedBox = runCatching { messageBox.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false) ||
+            runCatching { tryClickUpTree(messageBox) }.getOrDefault(false) ||
             run {
                 val r = Rect()
-                messageBox.getBoundsInScreen(r)
+                runCatching { messageBox.getBoundsInScreen(r) }
                 !r.isEmpty && tapAtCoordinates(r.exactCenterX(), r.exactCenterY())
             }
-        messageBox.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-        if (!tappedBox && !messageBox.isFocused) {
+        runCatching { messageBox.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+        val isFocusedNow = runCatching { messageBox.isFocused }.getOrDefault(false)
+        if (!tappedBox && !isFocusedNow) {
             return ChatSendResult(
                 sent = false,
                 error = if (isRestrictedSocialApp) blockedMsg else "Could not tap message box",
@@ -895,17 +922,19 @@ class JarvisAccessibilityService : AccessibilityService() {
         delay(130L)
 
         // Step 2: Type reply into the message box
-        val activeBox = findApplicationRoot(targetPackage)?.let { r ->
-            r.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
-                ?: findBestMessageInputNode(r)
-        } ?: messageBox
+        val activeBox = runCatching {
+            findApplicationRoot(targetPackage)?.let { r ->
+                r.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
+                    ?: findBestMessageInputNode(r)
+            }
+        }.getOrNull() ?: messageBox
 
         val setArgs = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, cleanReply)
         }
-        var typed = activeBox.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
+        var typed = runCatching { activeBox.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs) }.getOrDefault(false)
         if (!typed) {
-            typed = pasteViaClipboardFallback(activeBox, cleanReply)
+            typed = runCatching { pasteViaClipboardFallback(activeBox, cleanReply) }.getOrDefault(false)
         }
         if (!typed) {
             return ChatSendResult(
@@ -919,8 +948,8 @@ class JarvisAccessibilityService : AccessibilityService() {
         var sendNode: AccessibilityNodeInfo? = null
         for (attempt in 0 until 2) {
             delay(if (attempt == 0) 190L else 220L)
-            val freshRoot = findApplicationRoot(targetPackage) ?: continue
-            sendNode = findBestSendButtonNode(freshRoot)
+            val freshRoot = runCatching { findApplicationRoot(targetPackage) }.getOrNull() ?: continue
+            sendNode = runCatching { findBestSendButtonNode(freshRoot) }.getOrNull()
             if (sendNode != null) break
         }
         if (sendNode == null) {
@@ -931,10 +960,10 @@ class JarvisAccessibilityService : AccessibilityService() {
             )
         }
 
-        val clickedSend = tryClickUpTree(sendNode) ||
+        val clickedSend = runCatching { tryClickUpTree(sendNode) }.getOrDefault(false) ||
             run {
                 val r = Rect()
-                sendNode.getBoundsInScreen(r)
+                runCatching { sendNode.getBoundsInScreen(r) }
                 !r.isEmpty && tapAtCoordinates(r.exactCenterX(), r.exactCenterY())
             }
         if (!clickedSend) {

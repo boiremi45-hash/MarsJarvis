@@ -1,5 +1,6 @@
 package com.example.ui.theme
 
+import android.graphics.Bitmap
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.graphics.Color
 import com.squareup.moshi.Moshi
@@ -16,6 +17,7 @@ internal data class TopBarPayload(
     val showMuteButton: Boolean? = null,
     val showDeviceButton: Boolean? = null,
     val showSettingsButton: Boolean? = null,
+    val showBellButton: Boolean? = null,
     val showStatusBadge: Boolean? = null,
     val compactHeight: Boolean? = null,
     val showDivider: Boolean? = null
@@ -122,7 +124,11 @@ internal data class UiRebuildStylePayload(
     val bottomNav: BottomNavPayload? = null,
     val hero: HeroPayload? = null,
     val composer: ComposerPayload? = null,
-    val blocks: List<SectionBlockPayload>? = null
+    val blocks: List<SectionBlockPayload>? = null,
+    val outerFrameBorderHex: String? = null,
+    val outerFrameBorderWidthDp: Double? = null,
+    val useReferenceBackground: Boolean? = null,
+    val referenceBackgroundAlpha: Double? = null
 )
 
 data class TopBarBlueprint(
@@ -134,6 +140,7 @@ data class TopBarBlueprint(
     val showMuteButton: Boolean = true,
     val showDeviceButton: Boolean = true,
     val showSettingsButton: Boolean = true,
+    val showBellButton: Boolean = false,
     val showStatusBadge: Boolean = true,
     val compactHeight: Boolean = false,
     val showDivider: Boolean = false
@@ -244,6 +251,10 @@ data class CustomUiStyle(
     val hero: HeroBlueprint = HeroBlueprint(),
     val composer: ComposerBlueprint = ComposerBlueprint(),
     val blocks: List<UiSectionBlock> = emptyList(),
+    val outerFrameBorderHex: String = "",
+    val outerFrameBorderWidthDp: Float = 0f,
+    val useReferenceBackground: Boolean = false,
+    val referenceBackgroundAlpha: Float = 0.52f,
     val isCustomActive: Boolean = false
 ) {
     val primaryColor: Color get() = parseHexColor(primaryHex, GoldPrimary)
@@ -289,6 +300,7 @@ data class UiRebuildState(
     val transformStatus: String = "",
     val rebuildError: String? = null,
     val activeCustomStyle: CustomUiStyle? = null,
+    val referenceBackgroundBitmap: Bitmap? = null,
     val lastPromptUsed: String = "",
     val lastReferenceLabel: String = ""
 )
@@ -346,7 +358,9 @@ object UiRebuildParser {
         "tiktok_immersive_stage", "whatsapp_chat_thread", "dashboard_banner", "compact_strip", "ascii_terminal", "hidden"
     )
     private val allowedOrbPositions = setOf("center", "top_left", "top_right", "inline_header", "hidden")
-    private val allowedOrbOverrides = setOf("particle_face", "sparkle_emblem", "ring_pulse", "minimal_dot", "waveform_bars", "square_avatar", "hidden")
+    private val allowedOrbOverrides = setOf(
+        "particle_face", "sparkle_emblem", "ring_pulse", "minimal_dot", "waveform_bars", "square_avatar", "diamond_emblem", "hidden"
+    )
     private val allowedAlignments = setOf("center", "start", "end")
     private val allowedComposerStyles = setOf(
         "mars_pill_dual_btn", "chatgpt_floating_bar", "gemini_glow_pill", "whatsapp_chat_bar",
@@ -432,6 +446,7 @@ object UiRebuildParser {
             showMuteButton = tb?.showMuteButton ?: false,
             showDeviceButton = tb?.showDeviceButton ?: false,
             showSettingsButton = tb?.showSettingsButton ?: true,
+            showBellButton = tb?.showBellButton ?: false,
             showStatusBadge = tb?.showStatusBadge ?: false,
             compactHeight = tb?.compactHeight ?: false,
             showDivider = tb?.showDivider ?: false
@@ -472,7 +487,7 @@ object UiRebuildParser {
             orbScale = (h?.orbScale ?: 0.72).toFloat().coerceIn(0.25f, 1.3f),
             orbPosition = pickEnum(h?.orbPosition, allowedOrbPositions, "center"),
             orbStyleOverride = pickEnum(h?.orbStyleOverride, allowedOrbOverrides, "particle_face"),
-            greetingTitle = h?.greetingTitle?.trim()?.take(60).orEmpty().ifBlank { "What can I help with?" },
+            greetingTitle = h?.greetingTitle?.trim()?.take(60).orEmpty().ifBlank { styleName },
             greetingSubtitle = h?.greetingSubtitle?.trim()?.take(110).orEmpty(),
             greetingAlign = pickEnum(h?.greetingAlign, allowedAlignments, "center"),
             showStatusPill = h?.showStatusPill ?: false,
@@ -580,6 +595,13 @@ object UiRebuildParser {
             hero = hero,
             composer = composer,
             blocks = effectiveBlocks,
+            outerFrameBorderHex = obj.outerFrameBorderHex?.trim().orEmpty()
+                .takeIf { it.isNotBlank() }
+                ?.let { validHex(it, "") }
+                .orEmpty(),
+            outerFrameBorderWidthDp = (obj.outerFrameBorderWidthDp ?: 0.0).toFloat().coerceIn(0f, 8f),
+            useReferenceBackground = obj.useReferenceBackground ?: (sourceMode == "reference_photo"),
+            referenceBackgroundAlpha = (obj.referenceBackgroundAlpha ?: 0.56).toFloat().coerceIn(0.25f, 0.90f),
             isCustomActive = true
         )
     }

@@ -329,8 +329,19 @@ object OpenRouterClient {
             val errObj = root.optJSONObject("error")
             val msg = errObj?.optString("message")?.trim().orEmpty()
             val rawMeta = errObj?.optJSONObject("metadata")?.optString("raw")?.trim().orEmpty()
+            val cleanMeta = if (rawMeta.startsWith("{")) {
+                runCatching {
+                    JSONObject(rawMeta).optJSONObject("error")?.optString("message")?.trim().orEmpty()
+                        .ifBlank { JSONObject(rawMeta).optString("message").trim() }
+                }.getOrDefault("")
+            } else {
+                rawMeta
+            }.take(120)
             when {
-                msg.isNotBlank() && rawMeta.isNotBlank() && !msg.contains(rawMeta) -> "$msg ($rawMeta)"
+                cleanMeta.isNotBlank() && !cleanMeta.equals(msg, ignoreCase = true) && msg.equals("Provider returned error", ignoreCase = true) ->
+                    "AI provider error: $cleanMeta"
+                cleanMeta.isNotBlank() && msg.isNotBlank() && !msg.contains(cleanMeta, ignoreCase = true) ->
+                    "$msg — $cleanMeta"
                 msg.isNotBlank() -> msg
                 else -> ""
             }

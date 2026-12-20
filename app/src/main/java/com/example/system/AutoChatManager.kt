@@ -12,6 +12,7 @@ import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -54,7 +55,14 @@ class AutoChatManager(
     private val replyToAllProvider: () -> Boolean = { false },
     private val onStatusUpdate: (caption: String, spokenAnnouncement: String?, playTone: Boolean) -> Unit
 ) {
-    private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        if (throwable is CancellationException) return@CoroutineExceptionHandler
+        val reason = (throwable.localizedMessage ?: throwable.message ?: "Unexpected Auto Chat error").take(72)
+        Log.e(AUTO_CHAT_TAG, "Uncaught Auto Chat coroutine error: $reason", throwable)
+        _stateFlow.update { cur -> cur.copy(lastError = reason) }
+        appendDebugLog("[${nowTime()}] Error -> $reason")
+    }
+    private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeExceptionHandler)
     private val sendMutex = Mutex()
     private val dedupLock = Any()
 
@@ -110,10 +118,11 @@ class AutoChatManager(
 
     fun startCurrentScreenChat() {
         bgScope.launch {
-            if (!ensurePermissionsReady()) return@launch
+            try {
+                if (!ensurePermissionsReady()) return@launch
 
-            val acc = JarvisSystemBridge.getAccessibilityService()
-            val header = runCatching { acc?.getActiveChatHeaderInfo() }.getOrNull()
+                val acc = JarvisSystemBridge.getAccessibilityService()
+                val header = runCatching { acc?.getActiveChatHeaderInfo() }.getOrNull()
             val activePkg = header?.packageName
                 ?.takeIf { it.isNotBlank() && it != appContext.packageName }
                 ?: JarvisSystemBridge.activeScreenPackage.value
@@ -173,54 +182,84 @@ class AutoChatManager(
                     isGroupChat = false
                 )
             }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val reason = (e.localizedMessage ?: e.message ?: "Could not start Auto Chat").take(72)
+                Log.e(AUTO_CHAT_TAG, "startCurrentScreenChat failed: $reason", e)
+                appendDebugLog("[${nowTime()}] Start failed -> $reason")
+                _stateFlow.update { it.copy(isActive = false, lastError = reason) }
+                JarvisSystemBridge.setAutoChatActive(false)
+                notifyStatus(caption = "Auto Chat error: $reason", spoken = "Could not start Auto Chat.")
+            }
         }
     }
 
     fun startForAppScope(scopeOverride: AutoChatAppScope? = null) {
         bgScope.launch {
-            if (!ensurePermissionsReady()) return@launch
-            val chosenScope = scopeOverride ?: appScopeProvider()
-            activateSession(
-                appScope = chosenScope,
-                pinnedContactName = "",
-                pinnedAppPackage = "",
-                displayContact = "",
-                displayAppLabel = chosenScope.label,
-                displayAppPackage = "",
-                isGroupChat = false
-            )
+            try {
+                if (!ensurePermissionsReady()) return@launch
+                val chosenScope = scopeOverride ?: appScopeProvider()
+                activateSession(
+                    appScope = chosenScope,
+                    pinnedContactName = "",
+                    pinnedAppPackage = "",
+                    displayContact = "",
+                    displayAppLabel = chosenScope.label,
+                    displayAppPackage = "",
+                    isGroupChat = false
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val reason = (e.localizedMessage ?: e.message ?: "Could not start Auto Chat").take(72)
+                Log.e(AUTO_CHAT_TAG, "startForAppScope failed: $reason", e)
+                appendDebugLog("[${nowTime()}] Start failed -> $reason")
+                _stateFlow.update { it.copy(isActive = false, lastError = reason) }
+                JarvisSystemBridge.setAutoChatActive(false)
+            }
         }
     }
 
     fun startNamedContactChat(contactName: String, appHint: String) {
         bgScope.launch {
-            if (!ensurePermissionsReady()) return@launch
-            val cleanContact = contactName.trim()
-            val cleanAppHint = appHint.trim().ifBlank { "WhatsApp" }
-            val resolvedPkg = resolveAppPackageHint(cleanAppHint)
-            if (AutoChatPolicy.isBankingOrSecureApp(resolvedPkg, cleanAppHint)) {
-                appendDebugLog("[${nowTime()}] Start blocked -> Banking/secure app ($cleanAppHint) is protected.")
-                _stateFlow.update { it.copy(lastError = "Blocked on banking/secure app") }
-                notifyStatus(
-                    caption = "Auto Chat disabled on $cleanAppHint",
-                    spoken = "Auto Chat is disabled for banking and secure apps."
+            try {
+                if (!ensurePermissionsReady()) return@launch
+                val cleanContact = contactName.trim()
+                val cleanAppHint = appHint.trim().ifBlank { "WhatsApp" }
+                val resolvedPkg = resolveAppPackageHint(cleanAppHint)
+                if (AutoChatPolicy.isBankingOrSecureApp(resolvedPkg, cleanAppHint)) {
+                    appendDebugLog("[${nowTime()}] Start blocked -> Banking/secure app ($cleanAppHint) is protected.")
+                    _stateFlow.update { it.copy(lastError = "Blocked on banking/secure app") }
+                    notifyStatus(
+                        caption = "Auto Chat disabled on $cleanAppHint",
+                        spoken = "Auto Chat is disabled for banking and secure apps."
+                    )
+                    return@launch
+                }
+                val friendlyLabel = if (resolvedPkg.isNotBlank()) {
+                    AutoChatParser.friendlyAppLabel(resolvedPkg, cleanAppHint)
+                } else {
+                    cleanAppHint
+                }
+                activateSession(
+                    appScope = appScopeProvider(),
+                    pinnedContactName = cleanContact,
+                    pinnedAppPackage = resolvedPkg,
+                    displayContact = cleanContact,
+                    displayAppLabel = friendlyLabel,
+                    displayAppPackage = resolvedPkg,
+                    isGroupChat = false
                 )
-                return@launch
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val reason = (e.localizedMessage ?: e.message ?: "Could not start Auto Chat").take(72)
+                Log.e(AUTO_CHAT_TAG, "startNamedContactChat failed: $reason", e)
+                appendDebugLog("[${nowTime()}] Start failed -> $reason")
+                _stateFlow.update { it.copy(isActive = false, lastError = reason) }
+                JarvisSystemBridge.setAutoChatActive(false)
             }
-            val friendlyLabel = if (resolvedPkg.isNotBlank()) {
-                AutoChatParser.friendlyAppLabel(resolvedPkg, cleanAppHint)
-            } else {
-                cleanAppHint
-            }
-            activateSession(
-                appScope = appScopeProvider(),
-                pinnedContactName = cleanContact,
-                pinnedAppPackage = resolvedPkg,
-                displayContact = cleanContact,
-                displayAppLabel = friendlyLabel,
-                displayAppPackage = resolvedPkg,
-                isGroupChat = false
-            )
         }
     }
 
@@ -423,7 +462,15 @@ class AutoChatManager(
             JarvisSystemBridge.incomingMessageEvents.collect { info ->
                 if (!_stateFlow.value.isActive) return@collect
                 launch {
-                    handleIncomingNotification(info)
+                    try {
+                        handleIncomingNotification(info)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val reason = (e.localizedMessage ?: e.message ?: "Notification error").take(64)
+                        Log.e(AUTO_CHAT_TAG, "handleIncomingNotification failed: $reason", e)
+                        appendDebugLog("[${nowTime()}] Incoming error -> $reason")
+                    }
                 }
             }
         }
@@ -657,15 +704,24 @@ class AutoChatManager(
         }
 
         // Primary: Accessibility Service 3-step send (Tap box -> Type -> Tap Send)
-        var result = acc.sendChatMessageViaAccessibility(
-            targetPackage = info.appPackage,
-            replyText = replyText,
-            isRestrictedSocialApp = isRestrictedSocial
-        )
+        var result = runCatching {
+            acc.sendChatMessageViaAccessibility(
+                targetPackage = info.appPackage,
+                replyText = replyText,
+                isRestrictedSocialApp = isRestrictedSocial
+            )
+        }.getOrElse { e ->
+            if (e is CancellationException) throw e
+            val msg = (e.localizedMessage ?: e.message ?: "Accessibility send error").take(60)
+            Log.w(AUTO_CHAT_TAG, "sendChatMessageViaAccessibility failed: $msg", e)
+            ChatSendResult(false, msg, "send")
+        }
 
         // Fallback for WhatsApp / Telegram / SMS if chat couldn't open (e.g. screen locked)
         if (!result.sent && !isRestrictedSocial && info.canDirectReply) {
-            val directSent = JarvisSystemBridge.sendDirectReply(appContext, info.key, replyText)
+            val directSent = runCatching {
+                JarvisSystemBridge.sendDirectReply(appContext, info.key, replyText)
+            }.getOrDefault(false)
             if (directSent) {
                 result = ChatSendResult(true)
             }

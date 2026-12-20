@@ -548,7 +548,8 @@ class JarvisSpeechManager(
             if (lockMic) {
                 JarvisSystemBridge.setManualListeningActive(true)
             }
-            cb.invoke()
+            runCatching { cb.invoke() }
+                .onFailure { Log.e("JarvisSpeechManager", "TTS completion callback failed: ${it.message}", it) }
             return
         }
 
@@ -1792,7 +1793,8 @@ class JarvisSpeechManager(
         isTapRecognizerOpen = false
         isAwaitingTapRetry = false
         _partialTranscript.value = ""
-        onTranscript(transcript, false)
+        runCatching { onTranscript(transcript, false) }
+            .onFailure { Log.e("JarvisSpeechManager", "onTranscript callback failed: ${it.message}", it) }
     }
 
     fun rearmConfirmationListeningIfActive() {

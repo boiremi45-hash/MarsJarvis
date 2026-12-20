@@ -598,7 +598,10 @@ fun MarsJarvisApp(
             .let { mod -> if (activeUiStyle.isCustomActive) mod else mod.background(backdropBrush) }
     ) {
         if (activeUiStyle.isCustomActive) {
-            RebuiltBackdropLayer(style = activeUiStyle)
+            RebuiltBackdropLayer(
+                style = activeUiStyle,
+                referenceBackgroundBitmap = uiState.uiRebuildState.referenceBackgroundBitmap
+            )
         }
         val isWideScreen = maxWidth >= 720.dp
 

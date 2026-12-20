@@ -31,6 +31,11 @@ private const val TAG = "UiStyleRebuilder"
 private const val PRIMARY_TIMEOUT_MS = 28_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
 
+data class GeneratedUiStyleResult(
+    val style: CustomUiStyle,
+    val referenceBackgroundBitmap: Bitmap? = null
+)
+
 class UiStyleRebuilder(private val context: Context) {
 
     private val aiManager = AiManager.getInstance(context.applicationContext)
@@ -112,11 +117,12 @@ class UiStyleRebuilder(private val context: Context) {
                     "showMuteButton" to Schema.boolean(),
                     "showDeviceButton" to Schema.boolean(),
                     "showSettingsButton" to Schema.boolean(),
+                    "showBellButton" to Schema.boolean(description = "Show notification bell icon top-right when reference or app style displays one."),
                     "showStatusBadge" to Schema.boolean(),
                     "compactHeight" to Schema.boolean(),
                     "showDivider" to Schema.boolean()
                 ),
-                optionalProperties = listOf("subtitle", "tabs")
+                optionalProperties = listOf("subtitle", "tabs", "showBellButton")
             ),
             "bottomNav" to Schema.obj(
                 properties = mapOf(
@@ -137,7 +143,7 @@ class UiStyleRebuilder(private val context: Context) {
                     "showOrb" to Schema.boolean(),
                     "orbScale" to Schema.double(description = "0.25 (tiny emblem) to 1.3 (large centerpiece)."),
                     "orbPosition" to Schema.string(description = "One of: center, top_left, top_right, inline_header, hidden."),
-                    "orbStyleOverride" to Schema.string(description = "One of: particle_face, sparkle_emblem, ring_pulse, minimal_dot, waveform_bars, square_avatar, hidden."),
+                    "orbStyleOverride" to Schema.string(description = "One of: particle_face, sparkle_emblem, ring_pulse, minimal_dot, waveform_bars, square_avatar, diamond_emblem, hidden."),
                     "greetingTitle" to Schema.string(description = "Main greeting/headline text."),
                     "greetingSubtitle" to Schema.string(description = "Subtitle text below greeting."),
                     "greetingAlign" to Schema.string(description = "One of: center, start, end."),
@@ -166,12 +172,17 @@ class UiStyleRebuilder(private val context: Context) {
             "blocks" to Schema.array(
                 items = sectionBlockSchema,
                 description = "Ordered list of Home sections from top to bottom. Reorder, reshape, hide, or add custom_cards to match the prompt or reference exactly."
-            )
+            ),
+            "outerFrameBorderHex" to Schema.string(description = "Optional glowing outer screen frame border hex #RRGGBB (e.g. neon yellow/lime border if shown in reference). Empty string if none."),
+            "outerFrameBorderWidthDp" to Schema.double(description = "Outer screen frame border thickness in dp (0 if none, 2..6 for glowing edge border)."),
+            "useReferenceBackground" to Schema.boolean(description = "True when an uploaded photo reference should be displayed behind the UI as the full-screen background wallpaper."),
+            "referenceBackgroundAlpha" to Schema.double(description = "Opacity of the background reference image (0.35 to 0.85).")
         ),
         optionalProperties = listOf(
             "inputBgHex", "inputBorderHex", "topBarBgHex", "bottomBarBgHex",
             "userBubbleHex", "assistantBubbleHex", "showCardBorder", "sharpCorners",
-            "spacingDp", "contentPaddingDp", "titleScale", "uppercaseHeaders", "letterSpacingSp"
+            "spacingDp", "contentPaddingDp", "titleScale", "uppercaseHeaders", "letterSpacingSp",
+            "outerFrameBorderHex", "outerFrameBorderWidthDp", "useReferenceBackground", "referenceBackgroundAlpha"
         )
     )
 
@@ -212,6 +223,7 @@ class UiStyleRebuilder(private val context: Context) {
                     put("showMuteButton", boolProp())
                     put("showDeviceButton", boolProp())
                     put("showSettingsButton", boolProp())
+                    put("showBellButton", boolProp())
                     put("showStatusBadge", boolProp())
                     put("compactHeight", boolProp())
                     put("showDivider", boolProp())
@@ -275,6 +287,10 @@ class UiStyleRebuilder(private val context: Context) {
                         put("accentHex", strProp())
                     })))
                 })))
+                put("outerFrameBorderHex", strProp())
+                put("outerFrameBorderWidthDp", numProp())
+                put("useReferenceBackground", boolProp())
+                put("referenceBackgroundAlpha", numProp())
             })
         }
     }
@@ -298,13 +314,14 @@ class UiStyleRebuilder(private val context: Context) {
         referenceUri: Uri? = null,
         isVideoReference: Boolean = false,
         onProgress: (Float, String) -> Unit = { _, _ -> }
-    ): CustomUiStyle = withContext(Dispatchers.IO) {
+    ): GeneratedUiStyleResult = withContext(Dispatchers.IO) {
         val cleanPrompt = prompt.trim()
         require(cleanPrompt.isNotBlank() || referenceUri != null) {
             "Enter a style prompt or attach a photo/video reference."
         }
 
         val referenceBitmaps = mutableListOf<Bitmap>()
+        var keptBackgroundBitmap: Bitmap? = null
         var sourceMode = "prompt"
         var referenceNote = ""
 
@@ -353,27 +370,33 @@ class UiStyleRebuilder(private val context: Context) {
                 CRITICAL ARCHITECTURAL RULES:
                 1. NEVER keep the default Mars gold HUD layout when the user requests another style! Reshape `topBar`, `hero`, `composer`, `bottomNav`, `backgroundPattern`, `cardStyle`, `fontStyle`, and `blocks` dramatically to authentically feel like the requested app or vision.
                 2. Example structural fidelity (apply the SAME level of accuracy to ANY app or impossible prompt):
-                   - ChatGPT style: `backgroundHex` #212121 (or #FFFFFF light if asked), `topBar.style = "minimal_centered_pill"` with title like "Mars 4o ▾", `hero.style = "chat_starter_screen"` with `showOrb = false` or `orbStyleOverride = "minimal_dot"` (`orbScale = 0.28`), `greetingTitle = "What can I help with?"`, `composer.style = "chatgpt_floating_bar"` `position = "bottom_pinned"` `showLeadingPlus = true` `showWaveformIcon = true` `cornerRadiusDp = 28`, `bottomNav.style = "flat_minimal_bar"` (no big center gold mic!), `blocks`: `hero`, `prompt_suggestions` (`layout = "grid_2x2"` with 4 clean prompt cards), `feature_grid` (`layout = "horizontal_scroll"`).
+                   - Facebook style: LIGHT mode by default (`backgroundHex = "#F0F2F5"`, `backdropEndHex = "#F0F2F5"`, `surfaceHex = "#FFFFFF"`, `cardSurfaceHex = "#FFFFFF"`, `primaryHex = "#1877F2"`, `onPrimaryHex = "#FFFFFF"`, `textPrimaryHex = "#050505"`, `textSecondaryHex = "#65676B"`, `borderHex = "#CED0D4"`), `topBar.style = "left_title_icons"` title="facebook" `showBellButton = true` `showDivider = true`, `hero.style = "compact_strip"` `showOrb = false` `greetingTitle = "What's on your mind?"`, `composer.style = "docked_flat"` `position = "top_search"` `placeholder = "What's on your mind?"`, `blocks`: `prompt_suggestions` (`layout = "horizontal_scroll"`, title="Stories" with story items), `custom_cards` (`layout = "vertical_list"`, title="Feed" with realistic feed posts + subtitles + badges like "Like · Comment"), `bottomNav.style = "flat_minimal_bar"` `tabLabels = ["Home", "Video", "Alerts", "Menu"]` `showCenterActionButton = false`. NEVER use `"What can I help with?"` or `"Tools"` or particle face for Facebook!
+                   - ChatGPT style: `backgroundHex = "#212121"` (or `#FFFFFF` light if asked), `topBar.style = "minimal_centered_pill"` with title like "Mars 4o ▾", `hero.style = "chat_starter_screen"` with `showOrb = false` or `orbStyleOverride = "minimal_dot"` (`orbScale = 0.28`), `greetingTitle = "What can I help with?"`, `composer.style = "chatgpt_floating_bar"` `position = "bottom_pinned"` `showLeadingPlus = true` `showWaveformIcon = true` `cornerRadiusDp = 28`, `bottomNav.style = "flat_minimal_bar"` (no big center gold mic!), `blocks`: `hero`, `prompt_suggestions` (`layout = "grid_2x2"` with 4 clean prompt cards), `feature_grid` (`layout = "horizontal_scroll"`).
                    - Gemini style: deep blue-black #0E1117 / #131314 (or crisp light #F8FAFD), `backgroundPattern = "mesh_aurora"`, `topBar.style = "left_title_icons"` title="Mars" subtitle="", `hero.style = "left_gradient_greeting"` `greetingAlign = "start"` `orbStyleOverride = "sparkle_emblem"` `orbPosition = "top_left"`, `greetingTitle = "Hello, Tony"`, `greetingSubtitle = "How can I help today?"`, `composer.style = "gemini_glow_pill"` `position = "bottom_pinned"`, `blocks`: `hero`, `prompt_suggestions` (`layout = "horizontal_scroll"`), `feature_grid` (`layout = "compact_row"`), `telemetry_stats` (`layout = "compact_row"`).
-                   - TikTok style: pure `#000000`, `topBar.style = "floating_tabs"` `tabs = ["Following", "For You"]`, `hero.style = "tiktok_immersive_stage"` `showSideActionRail = true` `greetingAlign = "start"`, `bottomNav.style = "tiktok_black_plus"` `centerButtonShape = "rounded_square"` `centerButtonIcon = "plus"` `showCenterActionButton = true`, `composer.style = "tiktok_comment_bar"` `position = "bottom_pinned"`.
+                   - TikTok style: pure `#000000`, `primaryHex = "#FE2C55"`, `accentHex = "#25F4EE"`, `topBar.style = "floating_tabs"` `tabs = ["Following", "For You"]`, `hero.style = "tiktok_immersive_stage"` `showSideActionRail = true` `showOrb = false` `greetingAlign = "start"`, `bottomNav.style = "tiktok_black_plus"` `centerButtonShape = "rounded_square"` `centerButtonIcon = "plus"` `showCenterActionButton = true` `tabLabels = ["Home", "Chat", "Inbox", "Profile"]`, `composer.style = "tiktok_comment_bar"` `position = "bottom_pinned"`.
                    - WhatsApp style: deep `#0B141A` dark or `#ECE5DD` light, `primaryHex = "#00A884"`, `topBar.style = "whatsapp_header"` title="Mars Jarvis" subtitle="online", `hero.style = "whatsapp_chat_thread"` with realistic `sampleBubbles`, `composer.style = "whatsapp_chat_bar"` `position = "bottom_pinned"` `showLeadingPlus = true` `showMicButton = true`, `bottomNav.style = "whatsapp_pill_indicator"` `showCenterActionButton = false`, `blocks`: `chat_feed`, `hero`, `feature_grid` (`layout = "vertical_list"`).
                    - Impossible / creative / brutalist / retro / terminal / sci-fi prompts: invent bold `sharpCorners`, `cardStyle = "brutalist_offset"` or `"underline_only"` or `"glass_blur"`, `fontStyle = "mono"` / `"editorial"` / `"condensed"`, `backgroundPattern = "grid_cyber"` / `"starfield"` / `"paper_grain"`, and expressive `custom_cards`!
                 ${if (isUploadedExactClone) """
                 3. EXACT REFERENCE CLONING MODE (HIGHEST PRIORITY):
                    - Carefully scan EVERY visible region of the attached photo/video from top to bottom.
-                   - Copy EVERY exact visible title, tab name, button label, placeholder text, greeting, stat, and card text into `topBar`, `hero`, `composer`, `bottomNav`, and `blocks` (`custom_cards` + `prompt_suggestions` + `sampleBubbles`).
+                   - Copy EVERY exact visible title, greeting (e.g. exact uppercase name/handle text), tab name, button label, placeholder text, stat, and card text into `topBar`, `hero`, `composer`, `bottomNav`, and `blocks` (`custom_cards` + `prompt_suggestions` + `sampleBubbles`).
+                   - If the reference has a portrait, anime character, artwork, or wallpaper background, set `useReferenceBackground = true` and `referenceBackgroundAlpha = 0.62` (keep cards slightly translucent so the background art shines through clearly).
+                   - If the reference has a glowing neon/colored outer border framing the screen edges, set `outerFrameBorderHex` to that exact color and `outerFrameBorderWidthDp` to `3.0`..`4.5`.
+                   - If the reference shows a bell/notification icon top-right, set `topBar.showBellButton = true`.
+                   - If the reference shows a glowing diamond/rotated-square emblem or concentric rings, set `hero.orbStyleOverride = "diamond_emblem"` and `hero.showOrb = true`.
                    - Match exact dark vs light polarity, exact colors, border presence/thickness, corner radius, spacing, alignment, and component order.
                    - Every clickable `custom_cards` item should carry a useful `actionCommand` (VOICE_MODE, NEURAL_LENS, SCAN_STORAGE, SHARE_SCREEN, OPEN_CHAT, OPEN_TRIGGERS, OPEN_NOTES, OPEN_APPS, OPEN_SETTINGS, or a short natural prompt matching the card).
                 """ else ""}
-                4. Contrast rule: ALWAYS keep `textPrimaryHex` strongly readable over `backgroundHex` and `cardSurfaceHex`, and `onPrimaryHex` readable over `primaryHex`.
-                5. Always output 4..8 meaningful `blocks` matching the target layout order. Output ONLY valid JSON conforming to the schema.
+                4. NEVER leak `"What can I help with?"` into non-ChatGPT styles, and NEVER leak `"Tools"`, `"Quick Prompts"`, `"0 Notes / 0 Triggers"`, or the Mars particle face unless the prompt actually calls for them.
+                5. Contrast rule: ALWAYS keep `textPrimaryHex` strongly readable over `backgroundHex` and `cardSurfaceHex`, and `onPrimaryHex` readable over `primaryHex`.
+                6. Always output 3..7 meaningful `blocks` matching the target layout order, populated with realistic `items` for every `prompt_suggestions` / `custom_cards` / `feature_grid` / `quick_protocols` block. Output ONLY valid JSON conforming to the schema.
             """.trimIndent()
 
             val userMessage = buildString {
                 if (cleanPrompt.isNotBlank()) {
                     appendLine("User Style Request: $cleanPrompt")
                 } else {
-                    appendLine("User Style Request: Clone EVERY single exact visible element, text label, card, tab, icon, layout order, shape, and color from the attached reference.")
+                    appendLine("User Style Request: Clone EVERY single exact visible element, text label, card, tab, icon, layout order, shape, outer glowing border, background artwork, and color from the attached reference.")
                 }
                 if (hasReferenceImages) {
                     appendLine("Reference Source: $sourceMode ($referenceNote, ${referenceBitmaps.size} image(s) attached). Analyze every visible detail in the image(s) before generating the JSON blueprint.")
@@ -381,28 +404,48 @@ class UiStyleRebuilder(private val context: Context) {
                 appendLine("Remember: Mars Jarvis keeps real actions wired behind every element (Voice, Lens, Storage, Share Screen, Chat, Triggers, Notes, Apps, Settings). Wire item actionCommand cleanly.")
             }
 
-            val rawJson = aiManager.generateWithProviderRouting(
-                systemPrompt = systemPrompt,
-                userMessage = userMessage,
-                imageBitmaps = referenceBitmaps,
-                responseMimeType = "application/json",
-                responseSchemaJson = restStyleSchema,
-                maxTokens = 4096,
-                firebaseBuiltInFallback = {
-                    callFirebaseAiStyle(systemPrompt, userMessage, referenceBitmaps)
-                }
-            )
+            // Use Firebase AI Logic FIRST (reliable multimodal + strict JSON schema, zero key/safety-screening stalls).
+            // Fall back to provider-routed API keys only if Firebase AI itself fails.
+            val rawJson = try {
+                callFirebaseAiStyle(systemPrompt, userMessage, referenceBitmaps)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (firebaseErr: Exception) {
+                Log.w(TAG, "Firebase AI style builder failed (${firebaseErr.message}); falling back to AiManager routing.")
+                aiManager.generateWithProviderRouting(
+                    systemPrompt = systemPrompt,
+                    userMessage = userMessage,
+                    imageBitmaps = referenceBitmaps,
+                    responseMimeType = "application/json",
+                    responseSchemaJson = restStyleSchema,
+                    maxTokens = 4096,
+                    firebaseBuiltInFallback = null
+                )
+            }
 
             onProgress(0.86f, "Reshaping Home, bars & components...")
-            UiRebuildParser.parseStyleJson(
+            val parsedStyle = UiRebuildParser.parseStyleJson(
                 rawText = rawJson,
                 fallbackPrompt = cleanPrompt,
                 sourceMode = sourceMode,
                 referenceNote = referenceNote
             )
+
+            // Keep an in-memory copy of the uploaded photo reference as a temporary background wallpaper when appropriate
+            if (sourceMode == "reference_photo" && parsedStyle.useReferenceBackground && referenceBitmaps.isNotEmpty()) {
+                val src = referenceBitmaps.first()
+                keptBackgroundBitmap = runCatching {
+                    src.copy(src.config ?: Bitmap.Config.ARGB_8888, false)
+                }.getOrNull()
+            }
+
+            GeneratedUiStyleResult(
+                style = parsedStyle,
+                referenceBackgroundBitmap = keptBackgroundBitmap
+            )
         } finally {
             referenceBitmaps.forEach { bmp ->
-                if (!bmp.isRecycled) bmp.recycle()
+                if (bmp !== keptBackgroundBitmap && !bmp.isRecycled) bmp.recycle()
             }
         }
     }

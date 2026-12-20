@@ -22,6 +22,7 @@ import android.os.IBinder
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
+import android.util.Log
 import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.Gravity
@@ -44,6 +45,8 @@ import com.example.ui.viewmodel.AiRoutingState
 import com.example.ui.viewmodel.IncomingMessageAlert
 import com.example.ui.viewmodel.JarvisUiState
 import com.example.voice.VoiceActivationState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -59,7 +62,11 @@ class MarsFloatingService : Service() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var controller: JarvisEngineController
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val serviceExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        if (throwable is CancellationException) return@CoroutineExceptionHandler
+        Log.e("MarsFloatingService", "Uncaught overlay coroutine error: ${throwable.message}", throwable)
+    }
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + serviceExceptionHandler)
 
     // Window 1: Orb + Typewriter Caption directly below it (shared ParticleFaceView)
     private var rootOrbLayout: LinearLayout? = null
@@ -350,7 +357,10 @@ class MarsFloatingService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
             true
-        }.getOrElse { false }
+        }.getOrElse { err ->
+            Log.e("MarsFloatingService", "startForegroundCompat failed: ${err.message}", err)
+            false
+        }
     }
 
     private fun overlayWindowType(): Int {
@@ -503,20 +513,23 @@ class MarsFloatingService : Service() {
                     MotionEvent.ACTION_DOWN -> {
                         v.animate().scaleX(1.08f).scaleY(1.08f).setDuration(80L).start()
                         holdBg.setColor(Color.rgb(0, 255, 136))
-                        controller.startHoldToTalkFromOverlay()
+                        runCatching { controller.startHoldToTalkFromOverlay() }
+                            .onFailure { Log.e("MarsFloatingService", "startHoldToTalkFromOverlay failed: ${it.message}", it) }
                         true
                     }
                     MotionEvent.ACTION_UP -> {
                         v.animate().scaleX(1f).scaleY(1f).setDuration(80L).start()
                         holdBg.setColor(Color.rgb(255, 215, 0))
-                        controller.releaseHoldToTalkFromOverlay()
+                        runCatching { controller.releaseHoldToTalkFromOverlay() }
+                            .onFailure { Log.e("MarsFloatingService", "releaseHoldToTalkFromOverlay failed: ${it.message}", it) }
                         v.performClick()
                         true
                     }
                     MotionEvent.ACTION_CANCEL -> {
                         v.animate().scaleX(1f).scaleY(1f).setDuration(80L).start()
                         holdBg.setColor(Color.rgb(255, 215, 0))
-                        controller.releaseHoldToTalkFromOverlay()
+                        runCatching { controller.releaseHoldToTalkFromOverlay() }
+                            .onFailure { Log.e("MarsFloatingService", "releaseHoldToTalkFromOverlay failed: ${it.message}", it) }
                         true
                     }
                     else -> false
@@ -557,7 +570,8 @@ class MarsFloatingService : Service() {
                     if (isMinimized) {
                         expandFromDot()
                     } else {
-                        controller.activateFromFloatingOrb()
+                        runCatching { controller.activateFromFloatingOrb() }
+                            .onFailure { Log.e("MarsFloatingService", "activateFromFloatingOrb failed: ${it.message}", it) }
                     }
                     return true
                 }
@@ -674,8 +688,23 @@ class MarsFloatingService : Service() {
             windowManager.addView(cardsLayout, cParams)
             syncOrbLockScreenVisibility()
             controller.setFloatingOrbState(active = true, minimized = false)
-        }.onFailure {
-            stopSelf()
+        }.onFailure { err ->
+            Log.e("MarsFloatingService", "createFloatingOverlay addView failed; retrying shortly: ${err.message}", err)
+            if (!readUserRequestedStop()) {
+                serviceScope.launch {
+                    delay(1_200L)
+                    if (!readUserRequestedStop() && Settings.canDrawOverlays(this@MarsFloatingService)) {
+                        runCatching {
+                            if (rootColumn.isAttachedToWindow.not()) windowManager.addView(rootColumn, params)
+                            if (cardsLayout.isAttachedToWindow.not()) windowManager.addView(cardsLayout, cParams)
+                            syncOrbLockScreenVisibility()
+                            controller.setFloatingOrbState(active = true, minimized = false)
+                        }.onFailure { retryErr ->
+                            Log.e("MarsFloatingService", "Overlay re-attach retry failed: ${retryErr.message}", retryErr)
+                        }
+                    }
+                }
+            }
         }
     }
 

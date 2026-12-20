@@ -39,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -157,6 +158,64 @@ fun RebuiltOrbVisual(
                 contentAlignment = Alignment.Center
             ) {
                 Icon(Icons.Filled.GraphicEq, contentDescription = "Mars Voice", tint = style.onPrimaryColor, modifier = Modifier.size(28.dp))
+            }
+        }
+        "diamond_emblem" -> {
+            val outerSize = baseDp.coerceIn(96.dp, 176.dp)
+            val midSize = (outerSize.value * 0.72f).dp
+            val diamondSize = (outerSize.value * 0.42f).dp
+            Column(
+                modifier = modifier
+                    .minimumInteractiveComponentSize()
+                    .clickable(onClick = onPushToTalk),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(outerSize)
+                        .clip(CircleShape)
+                        .border(BorderStroke(1.5.dp, style.primaryColor.copy(alpha = 0.55f)), CircleShape)
+                        .background(style.primaryColor.copy(alpha = 0.08f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(midSize)
+                            .clip(CircleShape)
+                            .border(BorderStroke(2.dp, style.accentColor.copy(alpha = 0.75f)), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(diamondSize)
+                                .rotate(45f)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(
+                                    Brush.linearGradient(
+                                        listOf(style.primaryColor, style.accentColor)
+                                    )
+                                )
+                                .border(BorderStroke(2.dp, style.textPrimaryColor.copy(alpha = 0.9f)), RoundedCornerShape(6.dp))
+                        )
+                    }
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val heights = listOf(4, 8, 13, 7, 15, 10, 5, 12, 6)
+                    heights.forEachIndexed { idx, h ->
+                        val boosted = if (isWorking) (h + (idx % 3) * 3).coerceAtMost(20) else h
+                        Box(
+                            Modifier
+                                .width(3.dp)
+                                .height(boosted.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(if (idx % 2 == 0) style.primaryColor else style.textPrimaryColor.copy(alpha = 0.85f))
+                        )
+                    }
+                }
             }
         }
         else -> {
@@ -494,19 +553,15 @@ fun RebuiltBlockContent(
             "spacer" -> Spacer(Modifier.height(10.dp))
 
             "prompt_suggestions", "custom_cards" -> {
-                val items = block.items.ifEmpty {
-                    listOf(
-                        UiBlockItem("Summarize my day", "Check pending triggers", iconName = "sparkle", actionCommand = "What are my pending tasks?"),
-                        UiBlockItem("Scan my screen", "Analyze visible apps", iconName = "lens", actionCommand = "NEURAL_LENS"),
-                        UiBlockItem("Clean storage", "Quick cache check", iconName = "storage", actionCommand = "SCAN_STORAGE"),
-                        UiBlockItem("Voice mode", "Float Mars orb", iconName = "mic", actionCommand = "VOICE_MODE")
-                    )
+                if (block.items.isNotEmpty()) {
+                    RenderDynamicItems(block.items, block.layout, style, ::runItemAction)
                 }
-                RenderDynamicItems(items, block.layout, style, ::runItemAction)
             }
 
             "feature_grid", "action_buttons" -> {
-                val items = block.items.ifEmpty {
+                val items = if (block.items.isNotEmpty()) {
+                    block.items
+                } else if (style.sourceMode == "prompt" && block.title.equals("Tools", ignoreCase = true)) {
                     listOf(
                         UiBlockItem(
                             "Voice Mode",
@@ -524,8 +579,12 @@ fun RebuiltBlockContent(
                             actionCommand = "SHARE_SCREEN"
                         )
                     )
+                } else {
+                    emptyList()
                 }
-                RenderDynamicItems(items, block.layout, style, ::runItemAction)
+                if (items.isNotEmpty()) {
+                    RenderDynamicItems(items, block.layout, style, ::runItemAction)
+                }
             }
 
             "telemetry_stats" -> {
@@ -547,15 +606,8 @@ fun RebuiltBlockContent(
             }
 
             "quick_protocols" -> {
-                val chips = block.items.ifEmpty {
-                    listOf(
-                        UiBlockItem("scan phone storage", iconName = "storage", actionCommand = "scan phone storage"),
-                        UiBlockItem("read notifications", iconName = "chat", actionCommand = "read notifications"),
-                        UiBlockItem("I cannot find it", iconName = "lens", actionCommand = "I cannot find it"),
-                        UiBlockItem("Teach by video (${uiState.memory.learnedCommands.size})", iconName = "plus", actionCommand = "TEACH_SKILL")
-                    )
-                }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val chips = block.items
+                if (chips.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     chips.forEach { item ->
                         Surface(
                             shape = RoundedCornerShape(percent = if (style.sharpCorners) 0 else 50),
