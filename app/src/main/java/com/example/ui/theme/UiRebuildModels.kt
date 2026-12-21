@@ -292,6 +292,17 @@ data class CustomUiStyle(
     }
 }
 
+data class UiRebuildPreview(
+    val summaryText: String,
+    val detectedColorHexes: List<String>,
+    val isDark: Boolean,
+    val hasOuterBorder: Boolean,
+    val borderHex: String,
+    val hasCenterImage: Boolean,
+    val style: CustomUiStyle,
+    val previewBitmap: Bitmap? = null
+)
+
 data class UiRebuildState(
     val isUnlocked: Boolean = false,
     val unlockError: String? = null,
@@ -301,6 +312,7 @@ data class UiRebuildState(
     val rebuildError: String? = null,
     val activeCustomStyle: CustomUiStyle? = null,
     val referenceBackgroundBitmap: Bitmap? = null,
+    val pendingPreview: UiRebuildPreview? = null,
     val lastPromptUsed: String = "",
     val lastReferenceLabel: String = ""
 )

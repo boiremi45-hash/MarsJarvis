@@ -23,6 +23,8 @@ data class AutoChatUiState(
     val replyToAllInGroup: Boolean = false,
     val statusSubtitle: String = "",
     val lastError: String? = null,
+    val isOwnerModeActive: Boolean = false,
+    val lastImageStatus: String? = null,
     val debugLog: List<String> = emptyList()
 ) {
     val bannerHeadline: String
@@ -38,6 +40,8 @@ data class AutoChatUiState(
 
     val bannerSubtitle: String
         get() = when {
+            isOwnerModeActive && statusSubtitle.isNotBlank() -> "OWNER MODE • $statusSubtitle"
+            isOwnerModeActive -> "OWNER MODE — 100% honest status"
             statusSubtitle.isNotBlank() -> statusSubtitle
             isGroupChat && !replyToAllInGroup -> "Waiting for mention in group..."
             else -> "Say 'Mars stop' or tap Stop"
@@ -506,5 +510,73 @@ object AutoChatPolicy {
         val cleanPreview = whitespaceRegex.replace(messagePreview.trim(), " ").take(44)
         val cleanSender = sender.trim().ifBlank { "Contact" }.take(24)
         return "[$timeLabel] Saw message from $cleanSender: '$cleanPreview' -> $detail"
+    }
+
+    private val imageRequestPatterns = listOf(
+        Regex("\\b(?:generate|create|make|draw|paint|design|render)\\s+(?:me\\s+)?(?:an?\\s+)?(?:image|picture|photo|art|artwork|pic|drawing|illustration)\\s+(?:of\\s+)?(.+)", RegexOption.IGNORE_CASE),
+        Regex("\\b(?:send|show)\\s+(?:me\\s+)?(?:an?\\s+)?(?:image|picture|photo|pic|drawing|artwork)\\s+(?:of\\s+)?(.+)", RegexOption.IGNORE_CASE),
+        Regex("\\b(?:send\\s+me|draw|generate)\\s+(?:a\\s+|an\\s+)(.+?)(?:\\s+image|\\s+picture|\\s+photo|\\s+pic|\\s+drawing|\\s+art|\\s+artwork)\\b", RegexOption.IGNORE_CASE)
+    )
+
+    private val falseImageClaimRegex = Regex(
+        "\\b(?:just sent(?:\\s+it)?|i\\s+sent\\s+(?:it|the\\s+(?:image|pic|photo|picture))|sent\\s+(?:it\\s+)?over|i['’]ll\\s+send\\s+(?:it|the\\s+(?:image|pic|photo|picture))\\s*(?:over\\s+)?soon|almost\\s+done|sending\\s+(?:it\\s+)?now|check\\s+it(?:\\s+out)?\\s*(?:i\\s+sent)?)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun detectImageRequestPrompt(messageText: String): String? {
+        val clean = whitespaceRegex.replace(messageText.trim(), " ")
+        if (clean.length < 6) return null
+        if (isOwnerImageTestRequest(clean)) return null
+        for (pattern in imageRequestPatterns) {
+            val match = pattern.find(clean) ?: continue
+            val extracted = match.groupValues.getOrNull(1)
+                ?.trim()
+                ?.trimEnd('.', '!', '?', ',')
+                .orEmpty()
+            if (extracted.length >= 2) {
+                return extracted.take(240)
+            }
+        }
+        return null
+    }
+
+    fun isOwnerModeTrigger(messageText: String, operatorName: String = "Tony"): Boolean {
+        val lower = whitespaceRegex.replace(messageText.trim(), " ").lowercase(Locale.US)
+        val opLower = operatorName.trim().lowercase(Locale.US).ifBlank { "tony" }
+        val explicitOwnerPhrases = listOf(
+            "it's me your owner",
+            "its me your owner",
+            "i am your owner",
+            "i'm your owner",
+            "im your owner",
+            "this is your owner",
+            "owner mode"
+        )
+        if (explicitOwnerPhrases.any { lower.contains(it) }) return true
+        if (lower.contains("your owner") && (lower.contains(opLower) || lower.contains("tony"))) return true
+        return false
+    }
+
+    fun isOwnerImageTestRequest(messageText: String): Boolean {
+        val lower = whitespaceRegex.replace(messageText.trim(), " ").lowercase(Locale.US)
+        return (lower.contains("test") && lower.contains("image")) ||
+            (lower.contains("test") && lower.contains("picture")) ||
+            (lower.contains("test") && lower.contains("photo")) ||
+            lower.contains("can you really send images") ||
+            lower.contains("can you send images")
+    }
+
+    /**
+     * Prevents plain-text Auto Chat LLM replies from falsely claiming that an image was
+     * generated or sent when the real image-generation + Accessibility send flow did not run.
+     */
+    fun sanitizeReplyNoLyingAboutImages(reply: String): String {
+        val clean = reply.trim()
+        if (clean.isEmpty()) return ""
+        return if (falseImageClaimRegex.containsMatchIn(clean)) {
+            "I can't send images yet in this reply, and I won't claim it was sent."
+        } else {
+            clean
+        }
     }
 }

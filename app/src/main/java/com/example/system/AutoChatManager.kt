@@ -4,13 +4,10 @@ import android.content.Context
 import android.os.SystemClock
 import android.util.Log
 import com.example.ai.AiManager
+import com.example.ai.ImageGenUiState
+import com.example.ai.MarsImageGenerator
+import com.example.ai.PLACEHOLDER_FALLBACK_NOTE
 import com.example.data.model.AutoChatAppScope
-import com.google.firebase.Firebase
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.ThinkingLevel
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
-import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -33,7 +30,6 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 private const val AUTO_CHAT_TAG = "AutoChatManager"
-private const val AUTO_CHAT_FALLBACK_MODEL = "gemini-3.5-flash-lite"
 
 /**
  * Notification-driven Auto Chat engine.
@@ -68,6 +64,13 @@ class AutoChatManager(
 
     private val _stateFlow = MutableStateFlow(AutoChatUiState())
     val stateFlow: StateFlow<AutoChatUiState> = _stateFlow.asStateFlow()
+
+    private val _imageGenState = MutableStateFlow<ImageGenUiState>(ImageGenUiState.Idle)
+    val imageGenState: StateFlow<ImageGenUiState> = _imageGenState.asStateFlow()
+
+    fun clearImageGenState() {
+        _imageGenState.value = ImageGenUiState.Idle
+    }
 
     private var watchJob: Job? = null
     private val answeredMessageIds = LinkedHashSet<String>(AutoChatPolicy.MAX_ANSWERED_IDS + 16)
@@ -580,34 +583,82 @@ class AutoChatManager(
             return
         }
 
-        // Reserve immediately so duplicate notification reposts during the 3s cooldown cannot double-reply
+        // Reserve immediately so duplicate notification reposts during generation/cooldown cannot double-reply
         markAnswered(msgId, contentKey)
         val arrivedAtMs = SystemClock.elapsedRealtime()
-        _stateFlow.update { cur ->
-            if (!cur.isActive) cur else cur.copy(statusSubtitle = "Replying in 3s...")
-        }
 
-        // Generate ONE short reply (max 2 sentences) immediately in parallel with the 3-second cooldown
-        val generated = generateShortReply(
-            appLabel = friendlyApp,
-            chatName = displayTarget,
-            senderName = sender,
-            isGroup = isGroup,
-            latestMessage = rawText,
-            recentLines = snapshotConversationHistory(convoKey)
-        )
-        val replyText = generated.getOrElse { err ->
-            val reason = (err.localizedMessage ?: err.message ?: "AI error").take(64)
-            Log.w(AUTO_CHAT_TAG, "Reply generation failed: $reason")
+        // Owner Mode detection (100% honest mode, zero pretending)
+        val triggeredOwnerMode = AutoChatPolicy.isOwnerModeTrigger(rawText, operatorNameProvider())
+        val isOwnerMode = _stateFlow.value.isOwnerModeActive || triggeredOwnerMode
+        if (triggeredOwnerMode && !_stateFlow.value.isOwnerModeActive) {
             _stateFlow.update { cur ->
-                if (!cur.isActive) cur else cur.copy(lastError = reason, statusSubtitle = "Reply failed")
+                if (!cur.isActive) cur else cur.copy(
+                    isOwnerModeActive = true,
+                    statusSubtitle = "Owner Mode enabled"
+                )
             }
             appendDebugLog(
-                AutoChatPolicy.formatDebugEntry(nowTime(), sender, rawText, "AI failed -> Sent: No ($reason)")
+                AutoChatPolicy.formatDebugEntry(nowTime(), sender, rawText, "Owner Mode ON (honest mode)")
+            )
+        }
+
+        // Check for real Owner Image Test OR normal Image Generation Request
+        val isOwnerImageTest = isOwnerMode && AutoChatPolicy.isOwnerImageTestRequest(rawText)
+        val requestedImagePrompt = if (isOwnerImageTest) {
+            "A glowing golden Mars planet over a sleek black futuristic horizon, minimal studio render"
+        } else {
+            AutoChatPolicy.detectImageRequestPrompt(rawText)
+        }
+
+        if (requestedImagePrompt != null) {
+            handleImageRequestAndSend(
+                info = info,
+                friendlyApp = friendlyApp,
+                displayTarget = displayTarget,
+                sender = sender,
+                rawText = rawText,
+                convoKey = convoKey,
+                prompt = requestedImagePrompt,
+                isOwnerTest = isOwnerImageTest,
+                isRestrictedSocial = tier == AutoChatAppReplyTier.TRY_SOCIAL_REPLY,
+                isGroup = isGroup
             )
             return
         }
-        val shortReply = AutoChatPolicy.enforceMaxTwoSentences(replyText)
+
+        // If sender just announced Owner Mode with no image request, confirm honestly
+        val shortReply: String = if (triggeredOwnerMode && rawText.length < 48) {
+            "Owner mode active, ${operatorNameProvider().ifBlank { "Tony" }}. I'll be 100% honest about what I can and cannot send."
+        } else {
+            _stateFlow.update { cur ->
+                if (!cur.isActive) cur else cur.copy(statusSubtitle = "Replying in 3s...")
+            }
+
+            // Generate ONE short reply (max 2 sentences) immediately in parallel with the 3-second cooldown
+            val generated = generateShortReply(
+                appLabel = friendlyApp,
+                chatName = displayTarget,
+                senderName = sender,
+                isGroup = isGroup,
+                latestMessage = rawText,
+                recentLines = snapshotConversationHistory(convoKey),
+                isOwnerMode = isOwnerMode
+            )
+            val replyText = generated.getOrElse { err ->
+                val reason = (err.localizedMessage ?: err.message ?: "AI error").take(64)
+                Log.w(AUTO_CHAT_TAG, "Reply generation failed: $reason")
+                _stateFlow.update { cur ->
+                    if (!cur.isActive) cur else cur.copy(lastError = reason, statusSubtitle = "Reply failed")
+                }
+                appendDebugLog(
+                    AutoChatPolicy.formatDebugEntry(nowTime(), sender, rawText, "AI failed -> Sent: No ($reason)")
+                )
+                return
+            }
+            AutoChatPolicy.sanitizeReplyNoLyingAboutImages(
+                AutoChatPolicy.enforceMaxTwoSentences(replyText)
+            )
+        }
         if (shortReply.isBlank()) {
             appendDebugLog(
                 AutoChatPolicy.formatDebugEntry(nowTime(), sender, rawText, "Empty reply -> Sent: No")
@@ -729,17 +780,206 @@ class AutoChatManager(
         return result
     }
 
+    private suspend fun handleImageRequestAndSend(
+        info: ActiveNotificationInfo,
+        friendlyApp: String,
+        displayTarget: String,
+        sender: String,
+        rawText: String,
+        convoKey: String,
+        prompt: String,
+        isOwnerTest: Boolean,
+        isRestrictedSocial: Boolean,
+        isGroup: Boolean
+    ) {
+        _stateFlow.update { cur ->
+            if (!cur.isActive) cur else cur.copy(
+                statusSubtitle = "Generating image...",
+                lastImageStatus = "Generating..."
+            )
+        }
+        _imageGenState.value = ImageGenUiState.Generating(prompt, 15, "Starting image generation...")
+
+        val customImageUrl = runCatching {
+            aiManager.apiKeyRepository.getCustomImageApiUrl()
+        }.getOrDefault("")
+
+        val genResult = MarsImageGenerator.generateAndSave(
+            context = appContext,
+            prompt = prompt,
+            customApiUrl = customImageUrl
+        ) { pct, statusText ->
+            _imageGenState.value = ImageGenUiState.Generating(prompt, pct, statusText)
+            _stateFlow.update { cur ->
+                if (!cur.isActive) cur else cur.copy(statusSubtitle = statusText, lastImageStatus = statusText)
+            }
+        }
+
+        if (!genResult.success || !genResult.fileExists) {
+            val reason = genResult.error ?: "Image generation failed"
+            _imageGenState.value = ImageGenUiState.Error(prompt, reason)
+            val honestReply = if (isOwnerTest) {
+                "Test Failed: $reason"
+            } else {
+                "I couldn't send an image because $reason. Here is a detailed prompt you can use: $prompt"
+            }
+            appendDebugLog(
+                AutoChatPolicy.formatDebugEntry(nowTime(), sender, rawText, "Image gen failed -> $reason")
+            )
+            sendMutex.withLock {
+                if (_stateFlow.value.isActive) {
+                    sendReplyToChat(info, displayTarget, AutoChatPolicy.enforceMaxTwoSentences(honestReply), isRestrictedSocial)
+                }
+            }
+            _stateFlow.update { cur ->
+                if (!cur.isActive) cur else cur.copy(
+                    statusSubtitle = "Image failed: $reason",
+                    lastImageStatus = "Failed: $reason",
+                    lastError = reason
+                )
+            }
+            return
+        }
+
+        // Image genuinely exists in Pictures/Mars/
+        val bmp = genResult.bitmap
+        if (bmp != null) {
+            _imageGenState.value = ImageGenUiState.Success(
+                prompt = prompt,
+                bitmap = bmp,
+                filePath = genResult.filePath,
+                uri = genResult.uri,
+                fileName = genResult.fileName,
+                isPlaceholder = genResult.usedPlaceholder,
+                statusNote = genResult.statusNote
+            )
+        }
+
+        // Attempt real Accessibility Attach -> Gallery -> Select -> Send -> Verify flow
+        val caption = if (isOwnerTest) "Test image generated by Mars" else ""
+        val imageSendResult = sendMutex.withLock {
+            if (!_stateFlow.value.isActive) {
+                ChatSendResult(false, "Stopped before image send")
+            } else {
+                val acc = JarvisSystemBridge.getAccessibilityService()
+                if (acc == null) {
+                    ChatSendResult(false, "Accessibility is OFF")
+                } else {
+                    val header = runCatching { acc.getActiveChatHeaderInfo(info.appPackage) }.getOrNull()
+                    val sameAppOpen = header != null && isSameAppFamily(header.packageName, info.appPackage)
+                    val sameThreadOpen = sameAppOpen && header.chatTitle.isNotBlank() && (
+                        header.chatTitle.contains(displayTarget, ignoreCase = true) ||
+                            displayTarget.contains(header.chatTitle, ignoreCase = true)
+                        )
+                    if (!sameThreadOpen) {
+                        val opened = JarvisSystemBridge.openNotificationContent(info.key, appContext)
+                        if (opened) delay(650L)
+                    }
+                    runCatching {
+                        acc.sendImageViaAccessibility(
+                            targetPackage = info.appPackage,
+                            imageCaption = caption,
+                            isRestrictedSocialApp = isRestrictedSocial
+                        )
+                    }.getOrElse { e ->
+                        if (e is CancellationException) throw e
+                        ChatSendResult(false, (e.localizedMessage ?: e.message ?: "Image send error").take(64), "send")
+                    }
+                }
+            }
+        }
+
+        if (imageSendResult.sent) {
+            lastReplySentAtByConvo[convoKey] = SystemClock.elapsedRealtime()
+            val confirmText = when {
+                genResult.usedPlaceholder && isOwnerTest ->
+                    "$PLACEHOLDER_FALLBACK_NOTE. Saved to ${genResult.filePath} and sent in $friendlyApp."
+                genResult.usedPlaceholder ->
+                    "$PLACEHOLDER_FALLBACK_NOTE — image sent ✅"
+                isOwnerTest ->
+                    "Test Passed ✅ Image saved to ${genResult.filePath} and sent in $friendlyApp."
+                else ->
+                    "Image sent ✅"
+            }
+            rememberSentReply(confirmText)
+            appendConversationHistory(convoKey, "You: [image] ${genResult.fileName}")
+            _stateFlow.update { cur ->
+                if (!cur.isActive) cur else cur.copy(
+                    contactName = displayTarget,
+                    appLabel = friendlyApp,
+                    appPackage = info.appPackage,
+                    messagesSent = cur.messagesSent + 1,
+                    lastMarsReply = confirmText,
+                    lastImageStatus = if (genResult.usedPlaceholder) {
+                        "$PLACEHOLDER_FALLBACK_NOTE (${genResult.fileName})"
+                    } else {
+                        "Image sent ✅ (${genResult.fileName})"
+                    },
+                    lastError = null,
+                    statusSubtitle = if (isGroup && !cur.replyToAllInGroup) "Waiting for mention in group..." else "Image sent to $sender"
+                )
+            }
+            appendDebugLog(
+                AutoChatPolicy.formatDebugEntry(
+                    nowTime(),
+                    sender,
+                    rawText,
+                    if (genResult.usedPlaceholder) "Placeholder saved & verified -> Sent: Yes" else "Image saved & verified -> Sent: Yes"
+                )
+            )
+            // Send an honest confirmation reply when Owner Mode test ran OR Pollinations fell back to Picsum
+            if (isOwnerTest || genResult.usedPlaceholder) {
+                sendMutex.withLock {
+                    if (_stateFlow.value.isActive) {
+                        sendReplyToChat(info, displayTarget, confirmText, isRestrictedSocial)
+                    }
+                }
+            }
+        } else {
+            val reason = imageSendResult.error ?: "$friendlyApp blocked auto-send"
+            val honestFallback = if (isOwnerTest) {
+                "Test Failed: $reason. Image was saved to ${genResult.filePath}."
+            } else {
+                "I generated the image but $friendlyApp blocked auto-send ($reason). Saved in ${genResult.filePath}. Prompt: $prompt"
+            }
+            rememberSentReply(honestFallback)
+            sendMutex.withLock {
+                if (_stateFlow.value.isActive) {
+                    sendReplyToChat(info, displayTarget, AutoChatPolicy.enforceMaxTwoSentences(honestFallback), isRestrictedSocial)
+                }
+            }
+            _stateFlow.update { cur ->
+                if (!cur.isActive) cur else cur.copy(
+                    lastError = reason,
+                    lastImageStatus = "Saved only (${genResult.fileName}) — $reason",
+                    statusSubtitle = "Image blocked: $reason"
+                )
+            }
+            appendDebugLog(
+                AutoChatPolicy.formatDebugEntry(nowTime(), sender, rawText, "Image saved -> Sent: No ($reason)")
+            )
+        }
+    }
+
     private suspend fun generateShortReply(
         appLabel: String,
         chatName: String,
         senderName: String,
         isGroup: Boolean,
         latestMessage: String,
-        recentLines: List<String>
+        recentLines: List<String>,
+        isOwnerMode: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
+        val honestyRule = if (isOwnerMode) {
+            "You are speaking directly to your owner. Be 100% honest about capabilities and never pretend an action succeeded. "
+        } else {
+            ""
+        }
         val systemPrompt = "You reply on behalf of the user in a chat app. " +
+            honestyRule +
             "Write ONE natural, casual reply of at most 2 short sentences. " +
             "Match the sender's language (use clear natural English by default). " +
+            "NEVER claim you sent, generated, or attached an image/file, and NEVER say 'I'll send it over soon', 'Just sent it', or 'Almost done'. " +
             "Output ONLY the reply text with no quotes, no speaker label, and no JSON."
 
         val userPrompt = buildString {
@@ -758,22 +998,7 @@ class AutoChatManager(
                 aiManager.generateWithProviderRouting(
                     systemPrompt = systemPrompt,
                     userMessage = userPrompt,
-                    maxTokens = 110,
-                    firebaseBuiltInFallback = {
-                        val model = Firebase.ai.generativeModel(
-                            modelName = AUTO_CHAT_FALLBACK_MODEL,
-                            systemInstruction = content("system") { text(systemPrompt) },
-                            generationConfig = generationConfig {
-                                maxOutputTokens = 140
-                                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
-                            }
-                        )
-                        val buf = StringBuilder()
-                        model.generateContentStream(userPrompt).collect { chunk ->
-                            chunk.text?.let { buf.append(it) }
-                        }
-                        buf.toString()
-                    }
+                    maxTokens = 110
                 )
             }
         }.onFailure { err ->

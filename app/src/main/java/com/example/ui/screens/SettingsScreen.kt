@@ -123,6 +123,7 @@ fun SettingsScreen(
     onClearOpenRouterApiKey: () -> Unit = {},
     onSelectPreferredProvider: (AiProviderPreference) -> Unit = {},
     onSaveOpenRouterModel: (String) -> Unit = {},
+    onSaveCustomImageApiUrl: (String) -> Unit = {},
     onUpdateOrbSize: (Float) -> Unit = {},
     onUpdateOrbShowBorder: (Boolean) -> Unit = {},
     onUpdateOrbBorderColor: (OrbBorderColorOption) -> Unit = {},
@@ -145,6 +146,8 @@ fun SettingsScreen(
     onPickUiReferenceMedia: () -> Unit = {},
     onClearUiReferenceMedia: () -> Unit = {},
     onTransformUiStyle: (String) -> Unit = {},
+    onConfirmPendingUiPreview: () -> Unit = {},
+    onCancelPendingUiPreview: () -> Unit = {},
     onResetUiToDefault: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -155,6 +158,7 @@ fun SettingsScreen(
     var openRouterKeyDraft by remember(uiState.savedOpenRouterApiKey) { mutableStateOf(uiState.savedOpenRouterApiKey) }
     var showOpenRouterKey by remember { mutableStateOf(false) }
     var openRouterModelDraft by remember(uiState.openRouterModel) { mutableStateOf(uiState.openRouterModel) }
+    var customImageUrlDraft by remember(uiState.customImageApiUrl) { mutableStateOf(uiState.customImageApiUrl) }
     var operatorDraft by remember(settings.operatorName) { mutableStateOf(settings.operatorName) }
     var wakeWordDraft by remember(settings.wakeWord) { mutableStateOf(settings.wakeWord) }
     var showResetDialog by remember { mutableStateOf(false) }
@@ -517,6 +521,92 @@ fun SettingsScreen(
                         .testTag("save_openrouter_model_button")
                 ) {
                     Text("Save OpenRouter Model", color = GoldPrimary)
+                }
+            }
+        }
+
+        // Image Settings (Free Pollinations.ai default + optional Custom Image API URL)
+        item {
+            HudGlassCard(borderColor = HudBorderCyan) {
+                Text(
+                    text = "IMAGE SETTINGS",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = GoldPrimary
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = if (uiState.customImageApiUrl.isBlank()) {
+                        "Active: Free Pollinations.ai (no API key or billing required). Backup: Picsum placeholder."
+                    } else {
+                        "Active: Custom Image API URL (falls back to Pollinations.ai if unavailable)."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary,
+                    modifier = Modifier.testTag("image_settings_status_text")
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = customImageUrlDraft,
+                    onValueChange = { customImageUrlDraft = it },
+                    label = { Text("Custom Image API URL (optional)") },
+                    placeholder = { Text("https://example.com/gen?prompt={prompt}") },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = GoldPrimary,
+                        unfocusedBorderColor = HudBorderMuted,
+                        focusedLabelColor = GoldPrimary,
+                        unfocusedLabelColor = TextSecondary,
+                        cursorColor = GoldPrimary,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("custom_image_api_url_input")
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Leave empty to use free Pollinations.ai by default. Use {prompt} where the image text should go.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            onSaveCustomImageApiUrl(customImageUrlDraft)
+                            Toast.makeText(
+                                context,
+                                if (customImageUrlDraft.isBlank()) "Using free Pollinations.ai" else "Custom Image URL Saved",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = GoldPrimary,
+                            contentColor = ObsidianVoid
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("save_custom_image_url_button")
+                    ) {
+                        Text("Save URL")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            customImageUrlDraft = ""
+                            onSaveCustomImageApiUrl("")
+                            Toast.makeText(context, "Reset to free Pollinations.ai", Toast.LENGTH_SHORT).show()
+                        },
+                        border = BorderStroke(1.dp, GoldAmber.copy(alpha = 0.7f)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("clear_custom_image_url_button")
+                    ) {
+                        Text("Use Free Default", color = GoldAmber, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
         }
@@ -1291,6 +1381,8 @@ fun SettingsScreen(
                 onPickReferenceMedia = onPickUiReferenceMedia,
                 onClearReferenceMedia = onClearUiReferenceMedia,
                 onTransformUi = onTransformUiStyle,
+                onConfirmPendingPreview = onConfirmPendingUiPreview,
+                onCancelPendingPreview = onCancelPendingUiPreview,
                 onResetToDefaultUi = onResetUiToDefault
             )
         }

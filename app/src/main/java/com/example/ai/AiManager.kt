@@ -89,8 +89,7 @@ class AiManager private constructor(context: Context) {
         imageBitmaps: List<Bitmap> = emptyList(),
         responseMimeType: String? = null,
         responseSchemaJson: JSONObject? = null,
-        maxTokens: Int = 2048,
-        firebaseBuiltInFallback: (suspend () -> String)? = null
+        maxTokens: Int = 2048
     ): String {
         val creds = apiKeyRepository.getCredentialsSnapshot()
         return when (creds.preferredProvider) {
@@ -103,8 +102,7 @@ class AiManager private constructor(context: Context) {
                     imageBitmaps = imageBitmaps,
                     responseMimeType = responseMimeType,
                     responseSchemaJson = responseSchemaJson,
-                    maxTokens = maxTokens,
-                    firebaseBuiltInFallback = firebaseBuiltInFallback
+                    maxTokens = maxTokens
                 )
             }
 
@@ -134,8 +132,7 @@ class AiManager private constructor(context: Context) {
                         imageBitmaps = imageBitmaps,
                         responseMimeType = responseMimeType,
                         responseSchemaJson = responseSchemaJson,
-                        maxTokens = maxTokens,
-                        firebaseBuiltInFallback = firebaseBuiltInFallback
+                        maxTokens = maxTokens
                     )
                 } catch (geminiErr: Exception) {
                     if (geminiErr is CancellationException) throw geminiErr
@@ -180,36 +177,19 @@ class AiManager private constructor(context: Context) {
         imageBitmaps: List<Bitmap>,
         responseMimeType: String?,
         responseSchemaJson: JSONObject?,
-        maxTokens: Int,
-        firebaseBuiltInFallback: (suspend () -> String)?
+        maxTokens: Int
     ): String {
         if (!geminiKey.isNullOrBlank()) {
-            try {
-                val out = DirectGeminiClient.generateContentWithKey(
-                    apiKey = geminiKey,
-                    systemInstruction = systemPrompt,
-                    userText = userMessage,
-                    imageBitmap = imageBitmap,
-                    imageBitmaps = imageBitmaps,
-                    responseMimeType = responseMimeType,
-                    responseSchemaJson = responseSchemaJson,
-                    maxOutputTokens = maxTokens
-                )
-                _activeProviderStatus.value = "Using Gemini"
-                return out
-            } catch (directErr: Exception) {
-                if (directErr is CancellationException) throw directErr
-                if (firebaseBuiltInFallback != null) {
-                    Log.w(TAG, "Direct Gemini key call failed (${directErr.message}); trying built-in Gemini before OpenRouter.")
-                    val out = firebaseBuiltInFallback()
-                    _activeProviderStatus.value = "Using Gemini"
-                    return out
-                }
-                throw directErr
-            }
-        }
-        if (firebaseBuiltInFallback != null) {
-            val out = firebaseBuiltInFallback()
+            val out = DirectGeminiClient.generateContentWithKey(
+                apiKey = geminiKey,
+                systemInstruction = systemPrompt,
+                userText = userMessage,
+                imageBitmap = imageBitmap,
+                imageBitmaps = imageBitmaps,
+                responseMimeType = responseMimeType,
+                responseSchemaJson = responseSchemaJson,
+                maxOutputTokens = maxTokens
+            )
             _activeProviderStatus.value = "Using Gemini"
             return out
         }
@@ -310,53 +290,27 @@ class AiManager private constructor(context: Context) {
         maxTokens: Int = 2048,
         onToken: (String) -> Unit,
         onResetStream: () -> Unit,
-        onRetrying: () -> Unit,
-        firebaseBuiltInFallback: (suspend () -> String)? = null
+        onRetrying: () -> Unit
     ): String {
         val creds = apiKeyRepository.getCredentialsSnapshot()
         suspend fun runGeminiStream(): String {
             val gKey = creds.effectiveGeminiKey
             if (!gKey.isNullOrBlank()) {
-                val emittedAny = AtomicBoolean(false)
-                val trackedOnToken: (String) -> Unit = { delta ->
-                    if (delta.isNotEmpty()) emittedAny.set(true)
-                    onToken(delta)
+                val out = streamWithSingleRetry(
+                    onToken = onToken,
+                    onResetStream = onResetStream,
+                    onRetrying = onRetrying
+                ) { emit ->
+                    DirectGeminiClient.streamGenerateContentWithKey(
+                        apiKey = gKey,
+                        systemInstruction = systemPrompt,
+                        userText = userMessage,
+                        imageBitmap = imageBitmap,
+                        maxOutputTokens = maxTokens,
+                        onToken = emit
+                    )
                 }
-                try {
-                    val out = streamWithSingleRetry(
-                        onToken = trackedOnToken,
-                        onResetStream = onResetStream,
-                        onRetrying = onRetrying
-                    ) { emit ->
-                        DirectGeminiClient.streamGenerateContentWithKey(
-                            apiKey = gKey,
-                            systemInstruction = systemPrompt,
-                            userText = userMessage,
-                            imageBitmap = imageBitmap,
-                            maxOutputTokens = maxTokens,
-                            onToken = emit
-                        )
-                    }
-                    _activeProviderStatus.value = "Using Gemini"
-                    return out
-                } catch (directErr: Exception) {
-                    if (directErr is CancellationException && directErr !is TimeoutCancellationException) throw directErr
-                    if (!emittedAny.get() && firebaseBuiltInFallback != null) {
-                        Log.w(TAG, "Direct Gemini stream failed (${directErr.message}); trying built-in Gemini before OpenRouter.")
-                        onResetStream()
-                        onRetrying()
-                        val out = executeNonStreamWithSilentRetry { firebaseBuiltInFallback() }
-                        _activeProviderStatus.value = "Using Gemini"
-                        if (out.isNotEmpty()) onToken(out)
-                        return out
-                    }
-                    throw directErr
-                }
-            }
-            if (firebaseBuiltInFallback != null) {
-                val out = executeNonStreamWithSilentRetry { firebaseBuiltInFallback() }
                 _activeProviderStatus.value = "Using Gemini"
-                if (out.isNotEmpty()) onToken(out)
                 return out
             }
             throw IllegalStateException("No Gemini API key configured. Add your Gemini or OpenRouter key in System Settings.")
@@ -419,8 +373,7 @@ class AiManager private constructor(context: Context) {
         notesSummary: String = "",
         tasksSummary: String = "",
         contactsSummary: String = "",
-        ownerMode: Boolean = true,
-        firebaseBuiltInFallback: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null
+        ownerMode: Boolean = true
     ): AssistantBrainResponse {
         return askGeneralAssistantStreaming(
             userMessage = userMessage,
@@ -440,8 +393,7 @@ class AiManager private constructor(context: Context) {
             hasPronounReference = false,
             onStreamDelta = {},
             onResetStream = {},
-            onRetrying = {},
-            firebaseBuiltInFallback = firebaseBuiltInFallback
+            onRetrying = {}
         )
     }
 
@@ -463,8 +415,7 @@ class AiManager private constructor(context: Context) {
         hasPronounReference: Boolean = false,
         onStreamDelta: (String) -> Unit,
         onResetStream: () -> Unit = {},
-        onRetrying: () -> Unit = {},
-        firebaseBuiltInFallback: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null
+        onRetrying: () -> Unit = {}
     ): AssistantBrainResponse = withContext(Dispatchers.Default) {
         val bypassCache = AiResponseCacheHelper.shouldBypassCache(
             rawPrompt = userMessage,
@@ -624,10 +575,7 @@ class AiManager private constructor(context: Context) {
             maxTokens = 2048,
             onToken = onStreamDelta,
             onResetStream = onResetStream,
-            onRetrying = onRetrying,
-            firebaseBuiltInFallback = firebaseBuiltInFallback?.let { fb ->
-                { fb(systemPrompt, enrichedUserMessage) }
-            }
+            onRetrying = onRetrying
         )
 
         val parsed = parseAssistantResponse(rawResponse, _activeProviderStatus.value)
@@ -641,8 +589,7 @@ class AiManager private constructor(context: Context) {
         screenTextLines: List<String>,
         screenBitmap: Bitmap? = null,
         topicHint: String? = null,
-        operatorName: String = "Tony",
-        firebaseBuiltInFallback: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null
+        operatorName: String = "Tony"
     ): String {
         val systemPrompt = """
             You are Mars Jarvis explaining search results or an on-screen page aloud to $operatorName.
@@ -669,10 +616,7 @@ class AiManager private constructor(context: Context) {
                 systemPrompt = systemPrompt,
                 userMessage = userPrompt,
                 imageBitmap = screenBitmap,
-                maxTokens = 1200,
-                firebaseBuiltInFallback = firebaseBuiltInFallback?.let { fb ->
-                    { fb(systemPrompt, userPrompt) }
-                }
+                maxTokens = 1200
             )
         }
         return raw.replace(Regex("```[\\s\\S]*?```"), "").trim()

@@ -18,23 +18,19 @@ workflows:
           chmod +x gradlew
       - name: Create .env from secure variable
         script: |
-          if [ -z "$GEMINI_API_KEY" ]; then
-            echo "ERROR: GEMINI_API_KEY is empty in Codemagic - check Environment Variables"
-            exit 1
+          if [ -n "$GEMINI_API_KEY" ]; then
+            printf 'GEMINI_API_KEY="%s"\n' "$GEMINI_API_KEY" > .env
+            echo ".env created, key length: ${#GEMINI_API_KEY}"
+          else
+            printf 'GEMINI_API_KEY=""\n' > .env
+            echo "WARNING: GEMINI_API_KEY is empty; app will build without it (users can set keys in Settings, and image generation uses free Pollinations.ai)."
           fi
-          printf 'GEMINI_API_KEY="%s"\n' "$GEMINI_API_KEY" > .env
-          echo ".env created, key length: ${#GEMINI_API_KEY}"
       - name: Create debug keystore if missing
         script: |
           if [ ! -f debug.keystore ]; then
             keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey -keypass android -storepass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
           ls -lh debug.keystore
-      - name: Create dummy google-services.json if missing
-        script: |
-          if [ ! -f app/google-services.json ]; then
-            echo '{"project_info":{"project_number":"000000000000","project_id":"mars-jarvis-dummy","storage_bucket":"mars-jarvis-dummy.appspot.com"},"client":[{"client_info":{"mobilesdk_app_id":"1:000000000000:android:0000000000000000","android_client_info":{"package_name":"com.aistudio.marsjarvis.kxmpzq"}},"api_key":[{"current_key":"dummy"}],"services":{"appinvite_service":{"other_platform_oauth_client":[]}}}]}' > app/google-services.json
-          fi
       - name: Build Debug APK
         script: |
           ./gradlew assembleDebug --stacktrace

@@ -27,11 +27,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.example.ai.ImageGenUiState
 import com.example.ai.ScreenSuggestionOption
 import com.example.ai.SuggestedReplyOption
 import com.example.ui.components.AutoChatStatusBanner
 import com.example.ui.components.IncomingMessageAlertCard
 import com.example.ui.components.LiveScreenSharePill
+import com.example.ui.components.MarsImageGenStatusCard
 import com.example.ui.components.RebuiltBlockContent
 import com.example.ui.components.RebuiltComposerBar
 import com.example.ui.components.RebuiltHeroSection
@@ -68,6 +70,7 @@ fun RebuiltHomeScreen(
     onOpenLearnedSkills: () -> Unit,
     onStopAutoChat: () -> Unit,
     onClearAutoChatDebugLog: () -> Unit,
+    onDismissImageGen: () -> Unit = {},
     onOpenDrawer: (() -> Unit)?,
     modifier: Modifier = Modifier
 ) {
@@ -165,6 +168,14 @@ fun RebuiltHomeScreen(
                             stopContainerColor = style.primaryColor,
                             bannerTestTag = "home_autochat_banner",
                             stopTestTag = "home_stop_autochat_button"
+                        )
+                    }
+                }
+                if (uiState.imageGenState !is ImageGenUiState.Idle) {
+                    item(key = "image_gen_status") {
+                        MarsImageGenStatusCard(
+                            imageGenState = uiState.imageGenState,
+                            onDismiss = onDismissImageGen
                         )
                     }
                 }
@@ -321,6 +332,33 @@ fun RebuiltHomeScreen(
                         onSend = submitCommand,
                         onPushToTalk = onPushToTalk,
                         onOpenLens = onOpenNeuralLensSheet
+                    )
+                }
+            }
+        }
+
+        // Floating "Mars" badge so user always knows Mars Jarvis is running under the copied UI
+        if (style.isCustomActive) {
+            androidx.compose.material3.Surface(
+                onClick = { onNavigate(AppSection.SETTINGS) },
+                shape = androidx.compose.foundation.shape.RoundedCornerShape(50),
+                color = style.primaryColor,
+                shadowElevation = 4.dp,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 12.dp, bottom = if (composerPos == "bottom_pinned") 74.dp else 14.dp)
+                    .testTag("floating_mars_skin_badge")
+            ) {
+                androidx.compose.foundation.layout.Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "Mars",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = style.onPrimaryColor,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
                     )
                 }
             }

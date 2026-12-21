@@ -224,6 +224,11 @@ class JarvisEngineController private constructor(
             }
         }
         scope.launch {
+            autoChatManager.imageGenState.collect { imgState ->
+                _uiState.update { it.copy(imageGenState = imgState) }
+            }
+        }
+        scope.launch {
             speechManager.activationState.collect { state ->
                 _uiState.update { it.copy(voiceActivationState = state) }
                 when (state) {
@@ -358,7 +363,8 @@ class JarvisEngineController private constructor(
                         savedOpenRouterApiKey = creds.userOpenRouterKey.orEmpty(),
                         hasSavedOpenRouterApiKey = creds.hasOpenRouterKey,
                         preferredAiProvider = creds.preferredProvider,
-                        openRouterModel = creds.openRouterModel
+                        openRouterModel = creds.openRouterModel,
+                        customImageApiUrl = creds.customImageApiUrl
                     )
                 }
             }
@@ -489,6 +495,14 @@ class JarvisEngineController private constructor(
             val sanitized = ApiKeyRepository.sanitizeFreeOpenRouterModel(model)
             apiKeyRepository.saveOpenRouterModel(sanitized)
             _uiState.update { it.copy(openRouterModel = sanitized) }
+        }
+    }
+
+    fun saveCustomImageApiUrl(rawUrl: String) {
+        scope.launch {
+            val cleaned = rawUrl.trim()
+            apiKeyRepository.saveCustomImageApiUrl(cleaned)
+            _uiState.update { it.copy(customImageApiUrl = cleaned) }
         }
     }
 
@@ -3649,6 +3663,10 @@ class JarvisEngineController private constructor(
         autoChatManager.clearDebugLog()
     }
 
+    fun dismissImageGenState() {
+        autoChatManager.clearImageGenState()
+    }
+
     fun stopAutoChat() {
         speechManager.finishFollowUpConversationListening()
         val summary = autoChatManager.stopAutoChat()
@@ -4021,6 +4039,7 @@ class JarvisEngineController private constructor(
                     isUnlocked = false,
                     unlockError = null,
                     rebuildError = null,
+                    pendingPreview = null,
                     referenceBackgroundBitmap = null
                 )
             )
@@ -4039,7 +4058,7 @@ class JarvisEngineController private constructor(
             _uiState.update {
                 it.copy(
                     uiRebuildState = it.uiRebuildState.copy(
-                        rebuildError = "Enter a prompt or attach a photo/video reference."
+                        rebuildError = "Enter an app name (e.g. ChatGPT, Gemini, TikTok, WhatsApp, Spotify, Facebook) or upload a screenshot."
                     )
                 )
             }
@@ -4052,17 +4071,19 @@ class JarvisEngineController private constructor(
                 it.copy(
                     uiRebuildState = it.uiRebuildState.copy(
                         isTransforming = true,
-                        transformProgress = 0.12f,
-                        transformStatus = "Initializing UI transformation...",
-                        rebuildError = null
+                        transformProgress = 0.25f,
+                        transformStatus = "Reading layout...",
+                        rebuildError = null,
+                        pendingPreview = null
                     )
                 )
             }
             try {
-                val result = uiStyleRebuilder.generateCustomStyle(
+                val outcome = uiStyleRebuilder.rebuildOrPreview(
                     prompt = prompt,
                     referenceUri = referenceUri,
-                    isVideoReference = isVideoReference
+                    isVideoReference = isVideoReference,
+                    referenceLabel = referenceLabel
                 ) { pct, status ->
                     _uiState.update {
                         it.copy(
@@ -4073,31 +4094,31 @@ class JarvisEngineController private constructor(
                         )
                     }
                 }
-                val newStyle = result.style
-                _uiState.update {
-                    it.copy(
-                        uiRebuildState = it.uiRebuildState.copy(
-                            transformProgress = 0.94f,
-                            transformStatus = "Transforming into ${newStyle.styleName}...",
-                            activeCustomStyle = newStyle,
-                            referenceBackgroundBitmap = result.referenceBackgroundBitmap,
-                            lastPromptUsed = prompt.trim(),
-                            lastReferenceLabel = referenceLabel
+                when (outcome) {
+                    is com.example.ai.UiRebuildOutcome.NeedsConfirmation -> {
+                        _uiState.update {
+                            it.copy(
+                                uiRebuildState = it.uiRebuildState.copy(
+                                    isTransforming = false,
+                                    transformProgress = 0f,
+                                    transformStatus = "",
+                                    pendingPreview = outcome.preview,
+                                    lastPromptUsed = prompt.trim(),
+                                    lastReferenceLabel = referenceLabel
+                                )
+                            )
+                        }
+                        showBanner(outcome.preview.summaryText)
+                    }
+                    is com.example.ai.UiRebuildOutcome.AppliedTemplate -> {
+                        applyStyleWithSteps(
+                            newStyle = outcome.style,
+                            backgroundBitmap = outcome.referenceBackgroundBitmap,
+                            promptUsed = prompt.trim(),
+                            referenceLabel = referenceLabel
                         )
-                    )
+                    }
                 }
-                delay(650L)
-                _uiState.update {
-                    it.copy(
-                        activeSection = AppSection.HOME,
-                        uiRebuildState = it.uiRebuildState.copy(
-                            isTransforming = false,
-                            transformProgress = 1f,
-                            transformStatus = ""
-                        )
-                    )
-                }
-                showBanner("Rebuilt UI: ${newStyle.styleName}")
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 _uiState.update {
@@ -4106,7 +4127,7 @@ class JarvisEngineController private constructor(
                             isTransforming = false,
                             transformProgress = 0f,
                             transformStatus = "",
-                            rebuildError = e.localizedMessage ?: "Could not generate that UI style. Try again."
+                            rebuildError = e.localizedMessage ?: "Could not rebuild UI. Previous theme kept."
                         )
                     )
                 }
@@ -4114,42 +4135,80 @@ class JarvisEngineController private constructor(
         }
     }
 
-    fun resetUiToDefault() {
+    fun confirmPendingUiPreview() {
+        val preview = _uiState.value.uiRebuildState.pendingPreview ?: return
         uiTransformJob?.cancel()
         uiTransformJob = scope.launch {
-            _uiState.update {
-                it.copy(
-                    uiRebuildState = it.uiRebuildState.copy(
-                        isTransforming = true,
-                        transformProgress = 0.35f,
-                        transformStatus = "Restoring default Mars Gold UI...",
-                        rebuildError = null
-                    )
-                )
-            }
-            delay(380L)
-            _uiState.update {
-                it.copy(
-                    uiRebuildState = it.uiRebuildState.copy(
-                        activeCustomStyle = null,
-                        referenceBackgroundBitmap = null,
-                        transformProgress = 1f,
-                        transformStatus = "Default Mars Gold UI restored."
-                    )
-                )
-            }
-            delay(340L)
-            _uiState.update {
-                it.copy(
-                    uiRebuildState = it.uiRebuildState.copy(
-                        isTransforming = false,
-                        transformProgress = 0f,
-                        transformStatus = ""
-                    )
-                )
-            }
-            showBanner("Reset back to default Mars Jarvis UI.")
+            applyStyleWithSteps(
+                newStyle = preview.style,
+                backgroundBitmap = if (preview.style.useReferenceBackground) preview.previewBitmap else null,
+                promptUsed = _uiState.value.uiRebuildState.lastPromptUsed,
+                referenceLabel = _uiState.value.uiRebuildState.lastReferenceLabel
+            )
         }
+    }
+
+    fun cancelPendingUiPreview() {
+        _uiState.update {
+            it.copy(
+                uiRebuildState = it.uiRebuildState.copy(
+                    pendingPreview = null,
+                    rebuildError = null
+                )
+            )
+        }
+    }
+
+    private suspend fun applyStyleWithSteps(
+        newStyle: com.example.ui.theme.CustomUiStyle,
+        backgroundBitmap: Bitmap?,
+        promptUsed: String,
+        referenceLabel: String
+    ) {
+        _uiState.update {
+            it.copy(
+                uiRebuildState = it.uiRebuildState.copy(
+                    isTransforming = true,
+                    transformProgress = 0.80f,
+                    transformStatus = "Applying to Home / Chat / Settings...",
+                    pendingPreview = null,
+                    activeCustomStyle = newStyle,
+                    referenceBackgroundBitmap = backgroundBitmap,
+                    lastPromptUsed = promptUsed,
+                    lastReferenceLabel = referenceLabel
+                )
+            )
+        }
+        delay(220L)
+        _uiState.update {
+            it.copy(
+                activeSection = AppSection.HOME,
+                uiRebuildState = it.uiRebuildState.copy(
+                    isTransforming = false,
+                    transformProgress = 1f,
+                    transformStatus = "Done - Tap to see"
+                )
+            )
+        }
+        showBanner("Done — Applied ${newStyle.styleName}")
+    }
+
+    fun resetUiToDefault() {
+        uiTransformJob?.cancel()
+        _uiState.update {
+            it.copy(
+                uiRebuildState = it.uiRebuildState.copy(
+                    isTransforming = false,
+                    transformProgress = 0f,
+                    transformStatus = "",
+                    rebuildError = null,
+                    pendingPreview = null,
+                    activeCustomStyle = null,
+                    referenceBackgroundBitmap = null
+                )
+            )
+        }
+        showBanner("Default Mars Gold UI restored.")
     }
 
     companion object {

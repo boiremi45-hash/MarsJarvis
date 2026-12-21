@@ -32,7 +32,8 @@ data class AiCredentialsSnapshot(
     val builtInGeminiKey: String? = null,
     val userOpenRouterKey: String? = null,
     val preferredProvider: AiProviderPreference = AiProviderPreference.AUTO,
-    val openRouterModel: String = ApiKeyRepository.DEFAULT_OPENROUTER_MODEL
+    val openRouterModel: String = ApiKeyRepository.DEFAULT_OPENROUTER_MODEL,
+    val customImageApiUrl: String = ""
 ) {
     val effectiveGeminiKey: String?
         get() = userGeminiKey?.takeIf { it.isNotBlank() } ?: builtInGeminiKey?.takeIf { it.isNotBlank() }
@@ -62,13 +63,18 @@ class ApiKeyRepository(private val context: Context) {
         sanitizeFreeOpenRouterModel(prefs[KEY_OPENROUTER_MODEL])
     }
 
+    val customImageApiUrlFlow: Flow<String> = context.apiKeyDataStore.data.map { prefs ->
+        prefs[KEY_CUSTOM_IMAGE_API_URL]?.trim().orEmpty()
+    }
+
     val credentialsFlow: Flow<AiCredentialsSnapshot> = context.apiKeyDataStore.data.map { prefs ->
         AiCredentialsSnapshot(
             userGeminiKey = prefs[KEY_USER_GEMINI_API_KEY]?.trim()?.takeIf { it.isNotBlank() },
             builtInGeminiKey = getBuiltInFallbackKey(),
             userOpenRouterKey = prefs[KEY_USER_OPENROUTER_API_KEY]?.trim()?.takeIf { it.isNotBlank() },
             preferredProvider = AiProviderPreference.fromStored(prefs[KEY_PREFERRED_AI_PROVIDER]),
-            openRouterModel = sanitizeFreeOpenRouterModel(prefs[KEY_OPENROUTER_MODEL])
+            openRouterModel = sanitizeFreeOpenRouterModel(prefs[KEY_OPENROUTER_MODEL]),
+            customImageApiUrl = prefs[KEY_CUSTOM_IMAGE_API_URL]?.trim().orEmpty()
         )
     }
 
@@ -83,6 +89,8 @@ class ApiKeyRepository(private val context: Context) {
     suspend fun getPreferredProvider(): AiProviderPreference = preferredProviderFlow.first()
 
     suspend fun getOpenRouterModel(): String = openRouterModelFlow.first()
+
+    suspend fun getCustomImageApiUrl(): String = customImageApiUrlFlow.first()
 
     fun getBuiltInFallbackKey(): String? = normalizeBuiltInKey(BuildConfig.GEMINI_API_KEY)
 
@@ -141,11 +149,23 @@ class ApiKeyRepository(private val context: Context) {
         }
     }
 
+    suspend fun saveCustomImageApiUrl(rawUrl: String) {
+        val cleaned = rawUrl.trim()
+        context.apiKeyDataStore.edit { prefs ->
+            if (cleaned.isBlank()) {
+                prefs.remove(KEY_CUSTOM_IMAGE_API_URL)
+            } else {
+                prefs[KEY_CUSTOM_IMAGE_API_URL] = cleaned
+            }
+        }
+    }
+
     companion object {
         val KEY_USER_GEMINI_API_KEY = stringPreferencesKey("user_gemini_api_key")
         val KEY_USER_OPENROUTER_API_KEY = stringPreferencesKey("user_openrouter_api_key")
         val KEY_PREFERRED_AI_PROVIDER = stringPreferencesKey("preferred_ai_provider")
         val KEY_OPENROUTER_MODEL = stringPreferencesKey("openrouter_model")
+        val KEY_CUSTOM_IMAGE_API_URL = stringPreferencesKey("custom_image_api_url")
 
         const val DEFAULT_OPENROUTER_MODEL = "openrouter/free"
         private const val PLACEHOLDER_DEFAULT_KEY = "GEMINI_API_KEY_DEFAULT_VALUE"

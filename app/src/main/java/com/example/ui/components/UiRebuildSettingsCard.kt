@@ -2,7 +2,9 @@ package com.example.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,6 +21,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PermMedia
@@ -38,11 +41,14 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -62,6 +68,8 @@ fun UiRebuildSettingsCard(
     onPickReferenceMedia: () -> Unit,
     onClearReferenceMedia: () -> Unit,
     onTransformUi: (String) -> Unit,
+    onConfirmPendingPreview: () -> Unit,
+    onCancelPendingPreview: () -> Unit,
     onResetToDefaultUi: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -117,7 +125,7 @@ fun UiRebuildSettingsCard(
 
             if (!rebuildState.isUnlocked) {
                 Text(
-                    text = "Transform Mars Jarvis's interface by prompt and optional photo or video reference.",
+                    text = "Transform Mars Jarvis's interface using built-in app templates or a local photo/video reference.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = textSecondary
                 )
@@ -182,18 +190,46 @@ fun UiRebuildSettingsCard(
                 )
             } else {
                 Text(
-                    text = "Describe any UI style or app name (e.g., ChatGPT, Gemini, TikTok, WhatsApp, retro terminal, or any custom vision) — or upload a photo/video reference to clone every visible section, layout, header, composer & nav. Mars Jarvis searches online screenshots automatically when you name an app.",
+                    text = "Built-in offline app templates: ChatGPT, Gemini, TikTok, WhatsApp, WhatsApp Dark, Spotify, Facebook, Instagram — or upload a photo/video screenshot to scan locally on your device and preview before applying.",
                     style = MaterialTheme.typography.bodySmall,
                     color = textSecondary
                 )
 
+                // Quick offline template chips
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("ChatGPT", "Gemini", "TikTok", "WhatsApp Dark", "Spotify", "Facebook").forEach { preset ->
+                        Surface(
+                            onClick = {
+                                promptDraft = preset
+                                onTransformUi(preset)
+                            },
+                            shape = RoundedCornerShape(50),
+                            color = style.cardElevatedColor,
+                            border = BorderStroke(1.dp, border.copy(alpha = 0.65f)),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("ui_preset_${preset.lowercase().replace(" ", "_")}")
+                        ) {
+                            Text(
+                                text = preset,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = textPrimary,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            )
+                        }
+                    }
+                }
+
                 OutlinedTextField(
                     value = promptDraft,
                     onValueChange = { promptDraft = it },
-                    label = { Text("UI Rebuild Prompt") },
-                    placeholder = { Text("e.g., ChatGPT style, TikTok style, WhatsApp dark, or Gemini") },
+                    label = { Text("App Template Name") },
+                    placeholder = { Text("e.g., Copy ChatGPT, WhatsApp dark, TikTok, Spotify") },
                     minLines = 2,
-                    maxLines = 4,
+                    maxLines = 3,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = primary,
                         unfocusedBorderColor = border,
@@ -208,7 +244,6 @@ fun UiRebuildSettingsCard(
                         .testTag("ui_rebuild_prompt_input")
                 )
 
-                // Photo or Video Reference Picker (zero-permission Android Photo Picker)
                 OutlinedButton(
                     onClick = onPickReferenceMedia,
                     border = BorderStroke(1.dp, border),
@@ -226,7 +261,7 @@ fun UiRebuildSettingsCard(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = if (selectedReferenceName.isBlank()) {
-                            "Add Photo or Video Reference (Optional)"
+                            "Upload Screenshot or Video (Local Scan)"
                         } else {
                             "Change Reference ($selectedReferenceType)"
                         },
@@ -252,7 +287,7 @@ fun UiRebuildSettingsCard(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "$selectedReferenceType Reference",
+                                    text = "$selectedReferenceType Reference (100% Local)",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = accent
                                 )
@@ -279,11 +314,112 @@ fun UiRebuildSettingsCard(
                     }
                 }
 
+                // Local Photo/Video Confirmation Preview Card
+                val preview = rebuildState.pendingPreview
+                AnimatedVisibility(visible = preview != null) {
+                    if (preview != null) {
+                        val previewImg = remember(preview.previewBitmap) {
+                            preview.previewBitmap?.takeIf { !it.isRecycled }?.asImageBitmap()
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = style.cardElevatedColor,
+                            border = BorderStroke(1.5.dp, accent),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("ui_rebuild_preview_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "LOCAL SCAN PREVIEW",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = accent
+                                )
+                                if (previewImg != null) {
+                                    Image(
+                                        bitmap = previewImg,
+                                        contentDescription = "Reference preview frame",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(140.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .border(
+                                                width = if (preview.hasOuterBorder) 2.5.dp else 1.dp,
+                                                color = if (preview.hasOuterBorder) preview.style.accentColor else border,
+                                                shape = RoundedCornerShape(10.dp)
+                                            )
+                                    )
+                                }
+                                Text(
+                                    text = preview.summaryText,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = textPrimary
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    preview.detectedColorHexes.forEach { hex ->
+                                        val swatch = remember(hex) {
+                                            com.example.ui.theme.CustomUiStyle.parseHexColor(hex, primary)
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .size(24.dp)
+                                                .clip(CircleShape)
+                                                .background(swatch)
+                                                .border(1.dp, border, CircleShape)
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = onCancelPendingPreview,
+                                        border = BorderStroke(1.dp, border),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("ui_rebuild_preview_cancel_button")
+                                    ) {
+                                        Text("Cancel", color = textPrimary)
+                                    }
+                                    Button(
+                                        onClick = onConfirmPendingPreview,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = primary,
+                                            contentColor = onPrimary
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("ui_rebuild_preview_apply_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Check,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Yes, Apply")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (!rebuildState.rebuildError.isNullOrBlank()) {
                     Text(
                         text = rebuildState.rebuildError,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.testTag("ui_rebuild_error_text")
                     )
                 }
 
@@ -305,10 +441,15 @@ fun UiRebuildSettingsCard(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(if (rebuildState.isTransforming) "Transforming..." else "Transform Mars Jarvis UI")
+                    Text(
+                        when {
+                            rebuildState.isTransforming -> rebuildState.transformStatus.ifBlank { "Applying..." }
+                            selectedReferenceName.isNotBlank() -> "Scan Reference Locally"
+                            else -> "Transform Mars Jarvis UI"
+                        }
+                    )
                 }
 
-                // Active temporary style summary + Reset to default button
                 val activeStyle = rebuildState.activeCustomStyle
                 if (activeStyle != null && activeStyle.isCustomActive) {
                     Surface(
@@ -324,7 +465,7 @@ fun UiRebuildSettingsCard(
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(
-                                text = "ACTIVE STYLE (TEMPORARY): ${activeStyle.styleName}",
+                                text = "ACTIVE STYLE: ${activeStyle.styleName}",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = primary
@@ -357,16 +498,10 @@ fun UiRebuildSettingsCard(
                                             .size(22.dp)
                                             .clip(CircleShape)
                                             .background(swatch)
+                                            .border(1.dp, border.copy(alpha = 0.4f), CircleShape)
                                     )
                                 }
-                                Text(
-                                    text = "${activeStyle.blocks.size} blocks • ${activeStyle.cardStyle} • ${activeStyle.fontStyle.uppercase()}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = textSecondary,
-                                    modifier = Modifier.padding(top = 4.dp)
-                                )
                             }
-                            Spacer(modifier = Modifier.height(2.dp))
                             OutlinedButton(
                                 onClick = onResetToDefaultUi,
                                 border = BorderStroke(1.dp, border),

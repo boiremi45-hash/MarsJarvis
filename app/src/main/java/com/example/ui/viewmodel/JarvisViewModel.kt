@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import com.example.ai.ApiKeyTestResult
+import com.example.ai.ImageGenUiState
 import com.example.ai.ScreenSuggestionOption
 import com.example.ai.SuggestedReplyOption
 import com.example.ai.UniversalExecutionPlan
@@ -164,7 +165,10 @@ data class JarvisUiState(
     // 11. Available Android TTS Voices (for Mars & Luna voice pickers)
     val availableTtsVoices: List<TtsVoiceOption> = emptyList(),
     // 12. Temporary UI Rebuild Studio (key-gated)
-    val uiRebuildState: UiRebuildState = UiRebuildState()
+    val uiRebuildState: UiRebuildState = UiRebuildState(),
+    // 13. Free direct HTTP image generation state (Pollinations.ai + Picsum backup)
+    val imageGenState: ImageGenUiState = ImageGenUiState.Idle,
+    val customImageApiUrl: String = ""
 )
 
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
@@ -281,6 +285,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         controller.savePreferredAiProvider(provider)
 
     fun saveOpenRouterModel(model: String) = controller.saveOpenRouterModel(model)
+    fun saveCustomImageApiUrl(rawUrl: String) = controller.saveCustomImageApiUrl(rawUrl)
 
     fun learnCommandFromVideo(
         videoUri: Uri,
@@ -310,6 +315,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun updateAutoChatAppScope(scope: AutoChatAppScope) = controller.updateAutoChatAppScope(scope)
     fun setAutoChatReplyToAllInGroup(enabled: Boolean) = controller.setAutoChatReplyToAllInGroup(enabled)
     fun clearAutoChatDebugLog() = controller.clearAutoChatDebugLog()
+    fun dismissImageGenState() = controller.dismissImageGenState()
     fun stopAutoChat() = controller.stopAutoChat()
     fun forgetEverything() = controller.forgetEverything()
 
@@ -318,6 +324,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun lockUiRebuildStudio() = controller.lockUiRebuildStudio()
     fun transformUiStyle(prompt: String, referenceUri: Uri?, isVideoReference: Boolean, referenceLabel: String) =
         controller.transformUiStyle(prompt, referenceUri, isVideoReference, referenceLabel)
+    fun confirmPendingUiPreview() = controller.confirmPendingUiPreview()
+    fun cancelPendingUiPreview() = controller.cancelPendingUiPreview()
     fun resetUiToDefault() = controller.resetUiToDefault()
     fun forceCloseMarsNow() = controller.closeMarsNow()
 }

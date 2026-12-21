@@ -74,7 +74,9 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.ai.ScreenSuggestionOption
 import com.example.ai.SuggestedReplyOption
+import com.example.ai.ImageGenUiState
 import com.example.ui.components.AutoChatStatusBanner
+import com.example.ui.components.MarsImageGenStatusCard
 import com.example.ui.components.CommandInputBar
 import com.example.ui.components.HudGlassCard
 import com.example.ui.components.IncomingMessageAlertCard
@@ -132,6 +134,7 @@ fun HomeScreen(
     onOpenLearnedSkills: () -> Unit = {},
     onStopAutoChat: () -> Unit = {},
     onClearAutoChatDebugLog: () -> Unit = {},
+    onDismissImageGen: () -> Unit = {},
     onOpenDrawer: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -181,6 +184,7 @@ fun HomeScreen(
             onOpenLearnedSkills = onOpenLearnedSkills,
             onStopAutoChat = onStopAutoChat,
             onClearAutoChatDebugLog = onClearAutoChatDebugLog,
+            onDismissImageGen = onDismissImageGen,
             onOpenDrawer = onOpenDrawer,
             modifier = modifier
         )
@@ -368,6 +372,16 @@ fun HomeScreen(
                     stopContainerColor = GoldPrimary,
                     bannerTestTag = "home_autochat_banner",
                     stopTestTag = "home_stop_autochat_button"
+                )
+            }
+        }
+
+        // Real Direct HTTP Image Generation Progress / Thumbnail Card
+        if (uiState.imageGenState !is ImageGenUiState.Idle) {
+            item {
+                MarsImageGenStatusCard(
+                    imageGenState = uiState.imageGenState,
+                    onDismiss = onDismissImageGen
                 )
             }
         }

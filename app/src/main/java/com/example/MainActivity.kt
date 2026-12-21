@@ -87,7 +87,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.example.ai.configureAppCheck
 import com.example.system.JarvisEngineController
 import com.example.system.JarvisScreenCaptureService
 import com.example.system.JarvisSystemBridge
@@ -133,7 +132,6 @@ import java.io.FileOutputStream
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        configureAppCheck(this, intent)
         JarvisEngineController.getInstance(applicationContext).warmupTtsEngine()
 
         enableEdgeToEdge(
@@ -746,10 +744,10 @@ fun MarsJarvisApp(
                                     val isSilentListening = uiState.isPassiveListeningActive || uiState.isConversationModeActive
                                     Surface(
                                         shape = RoundedCornerShape(50),
-                                        color = if (isSilentListening) SignalEmeraldContainer else HudGlassPanel,
+                                        color = if (isSilentListening) activeUiStyle.accentColor.copy(alpha = 0.16f) else activeUiStyle.cardSurfaceColor,
                                         border = BorderStroke(
                                             1.dp,
-                                            if (isSilentListening) OrbEmerald.copy(alpha = 0.7f) else HudBorderMuted
+                                            if (isSilentListening) activeUiStyle.accentColor.copy(alpha = 0.7f) else activeUiStyle.borderColor.copy(alpha = 0.45f)
                                         ),
                                         modifier = Modifier
                                             .padding(end = 6.dp)
@@ -764,12 +762,12 @@ fun MarsJarvisApp(
                                                 modifier = Modifier
                                                     .size(7.dp)
                                                     .clip(CircleShape)
-                                                    .background(if (isSilentListening) OrbEmerald else GoldAmber)
+                                                    .background(if (isSilentListening) activeUiStyle.accentColor else activeUiStyle.secondaryColor)
                                             )
                                             Text(
                                                 text = if (isSilentListening) "Listening" else "Manual",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = if (isSilentListening) OrbEmerald else TextSecondary
+                                                color = if (isSilentListening) activeUiStyle.accentColor else activeUiStyle.textSecondaryColor
                                             )
                                         }
                                     }
@@ -786,7 +784,7 @@ fun MarsJarvisApp(
                                                 Icons.AutoMirrored.Filled.VolumeUp
                                             },
                                             contentDescription = stringResource(id = R.string.cd_toggle_mute),
-                                            tint = if (uiState.memory.settings.voiceMuted) TextMuted else GoldPrimary
+                                            tint = if (uiState.memory.settings.voiceMuted) activeUiStyle.textSecondaryColor else activeUiStyle.primaryColor
                                         )
                                     }
                                 },
@@ -1045,6 +1043,7 @@ private fun JarvisSectionContent(
                 onOpenLearnedSkills = viewModel::openLearnedSkillsTab,
                 onStopAutoChat = viewModel::stopAutoChat,
                 onClearAutoChatDebugLog = viewModel::clearAutoChatDebugLog,
+                onDismissImageGen = viewModel::dismissImageGenState,
                 onOpenDrawer = onOpenDrawer
             )
 
@@ -1140,6 +1139,7 @@ private fun JarvisSectionContent(
                 onClearOpenRouterApiKey = viewModel::clearUserOpenRouterApiKey,
                 onSelectPreferredProvider = viewModel::savePreferredAiProvider,
                 onSaveOpenRouterModel = viewModel::saveOpenRouterModel,
+                onSaveCustomImageApiUrl = viewModel::saveCustomImageApiUrl,
                 onUpdateOrbSize = viewModel::updateOrbSize,
                 onUpdateOrbShowBorder = viewModel::updateOrbShowBorder,
                 onUpdateOrbBorderColor = viewModel::updateOrbBorderColor,
@@ -1162,6 +1162,8 @@ private fun JarvisSectionContent(
                 onPickUiReferenceMedia = onPickUiReferenceMedia,
                 onClearUiReferenceMedia = onClearUiReferenceMedia,
                 onTransformUiStyle = onTransformUiStyle,
+                onConfirmPendingUiPreview = viewModel::confirmPendingUiPreview,
+                onCancelPendingUiPreview = viewModel::cancelPendingUiPreview,
                 onResetUiToDefault = viewModel::resetUiToDefault
             )
         }

@@ -1,45 +1,9 @@
 package com.example.ai
 
 import android.content.Context
-import android.util.Log
 import com.example.data.model.ContextStepMemory
-import com.example.data.repository.ApiKeyRepository
-import com.google.firebase.Firebase
-import com.google.firebase.ai.GenerativeModel
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
-import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.ServerException
-import com.google.firebase.ai.type.ThinkingLevel
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
-import com.google.firebase.ai.type.thinkingConfig
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import java.util.UUID
-
-private const val TAG = "UniversalCommandPlanner"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
-
-private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|503|504)\\b")
-private val NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
-private val TRANSIENT_PHRASES = listOf(
-    "unavailable",
-    "overloaded",
-    "high demand",
-    "resource exhausted",
-    "resource_exhausted",
-    "quota",
-    "rate limit",
-    "too many requests",
-    "deadline exceeded"
-)
 
 enum class UniversalVerb {
     OPEN,
@@ -120,31 +84,6 @@ class UniversalCommandPlanner(context: Context) {
     private val appContext = context.applicationContext
     private val aiManager = AiManager.getInstance(appContext)
 
-    private val stepSchema = Schema.obj(
-        properties = mapOf(
-            "stepNumber" to Schema.integer(description = "1-based sequential order."),
-            "verb" to Schema.enumeration(
-                values = UniversalVerb.entries.map { it.name },
-                description = "Canonical Universal Action Library verb."
-            ),
-            "target" to Schema.string(description = "Target app name, UI element, setting, recipient, phone number, search query, or media target."),
-            "value" to Schema.string(description = "Optional value such as typed text, message body, volume amount, or timer seconds."),
-            "description" to Schema.string(description = "Short human-readable checklist step label."),
-            "isDangerous" to Schema.boolean(description = "True ONLY for Delete, Send Money/Pay, Post publicly/Send to group, or Factory Reset/Wipe data. False for 1-on-1 messages, calls, follow, open, search, play, etc.")
-        ),
-        optionalProperties = listOf("value")
-    )
-
-    private val planSchema = Schema.obj(
-        properties = mapOf(
-            "summary" to Schema.string(description = "Concise 1-sentence summary of the multi-step plan."),
-            "steps" to Schema.array(
-                items = stepSchema,
-                description = "Ordered numbered steps to complete the user's request."
-            )
-        )
-    )
-
     private val systemPromptText = """
         You are Mars Jarvis Universal Multi-Command Planner v2.
         ALL summaries and step descriptions MUST be written in clear, professional English ONLY (no Pidgin, no slang).
@@ -185,35 +124,6 @@ class UniversalCommandPlanner(context: Context) {
         7. For SET_ALARM: put "HH:MM" (24h) in value and label in target.
     """.trimIndent()
 
-    private val systemPrompt = content("system") {
-        text(systemPromptText)
-    }
-
-    private fun buildConfig(level: ThinkingLevel) = generationConfig {
-        responseMimeType = "application/json"
-        responseSchema = planSchema
-        maxOutputTokens = 4096
-        thinkingConfig = thinkingConfig {
-            thinkingLevel = level
-        }
-    }
-
-    private val primaryModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
-            generationConfig = buildConfig(ThinkingLevel.LOW),
-            systemInstruction = systemPrompt
-        )
-    }
-
-    private val fallbackModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = buildConfig(ThinkingLevel.MINIMAL),
-            systemInstruction = systemPrompt
-        )
-    }
-
     suspend fun createPlan(
         command: String,
         installedApps: List<String>,
@@ -250,19 +160,7 @@ class UniversalCommandPlanner(context: Context) {
             userMessage = promptText,
             responseMimeType = "application/json",
             responseSchemaJson = planRestSchema,
-            maxTokens = 4096,
-            firebaseBuiltInFallback = {
-                runWithFallback { model ->
-                    val buffer = StringBuilder()
-                    model.generateContentStream(promptText).collect { chunk ->
-                        val delta = chunk.text
-                        if (!delta.isNullOrEmpty()) {
-                            buffer.append(delta)
-                        }
-                    }
-                    buffer.toString()
-                }
-            }
+            maxTokens = 4096
         )
 
         if (rawJson.isBlank()) {
@@ -323,53 +221,8 @@ class UniversalCommandPlanner(context: Context) {
             notesSummary = notesSummary,
             tasksSummary = tasksSummary,
             contactsSummary = contactsSummary,
-            ownerMode = ownerMode,
-            firebaseBuiltInFallback = { sysPrompt, userPrompt ->
-                val freeModel = Firebase.ai.generativeModel(
-                    modelName = "gemini-3.5-flash-lite",
-                    systemInstruction = content("system") { text(sysPrompt) },
-                    generationConfig = generationConfig {
-                        maxOutputTokens = 2048
-                        thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
-                    }
-                )
-                val buf = StringBuilder()
-                withTimeout(PRIMARY_TIMEOUT_MS) {
-                    freeModel.generateContentStream(userPrompt).collect { chunk ->
-                        chunk.text?.let { buf.append(it) }
-                    }
-                }
-                buf.toString()
-            }
+            ownerMode = ownerMode
         )
-    }
-
-    private suspend fun <T> runWithFallback(
-        block: suspend (GenerativeModel) -> T
-    ): T {
-        try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary planner timed out; falling back", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) throw e
-            Log.w(TAG, "Primary planner transient error; falling back", e)
-        }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
-    }
-
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) return true
-        if (e is ServerException) {
-            val msg = e.message.orEmpty().lowercase()
-            if ("app check" in msg || NON_TRANSIENT_HTTP_REGEX.containsMatchIn(msg)) return false
-            return TRANSIENT_HTTP_REGEX.containsMatchIn(msg) ||
-                TRANSIENT_PHRASES.any { it in msg }
-        }
-        return false
     }
 
     private val planRestSchema: JSONObject by lazy {

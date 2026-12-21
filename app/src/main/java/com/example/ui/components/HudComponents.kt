@@ -347,6 +347,8 @@ fun CommandInputBar(
     modifier: Modifier = Modifier,
     placeholderText: String = "Type a message..."
 ) {
+    val style = LocalMarsUiStyle.current
+    val inputRadius = if (style.isCustomActive) style.composer.cornerRadiusDp.dp else 26.dp
     Row(
         modifier = modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -357,27 +359,32 @@ fun CommandInputBar(
             onValueChange = onValueChange,
             modifier = Modifier
                 .weight(1f)
-                .shadow(6.dp, RoundedCornerShape(26.dp), ambientColor = GoldGlow, spotColor = GoldGlow)
+                .shadow(
+                    if (style.isCustomActive && !style.composer.elevated) 0.dp else 6.dp,
+                    RoundedCornerShape(inputRadius),
+                    ambientColor = style.primaryColor.copy(alpha = 0.25f),
+                    spotColor = style.primaryColor.copy(alpha = 0.25f)
+                )
                 .testTag("command_input_field"),
             placeholder = {
                 Text(
                     text = placeholderText,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = TextMuted,
+                    color = style.textSecondaryColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             },
             singleLine = true,
-            shape = RoundedCornerShape(26.dp),
+            shape = RoundedCornerShape(inputRadius),
             colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = GoldPrimary,
-                unfocusedBorderColor = HudBorderCyan,
-                focusedContainerColor = HudGlassPanel,
-                unfocusedContainerColor = HudGlassPanel,
-                focusedTextColor = TextPrimary,
-                unfocusedTextColor = TextPrimary,
-                cursorColor = GoldPrimary
+                focusedBorderColor = style.primaryColor,
+                unfocusedBorderColor = style.inputBorderColor,
+                focusedContainerColor = style.inputBgColor,
+                unfocusedContainerColor = style.inputBgColor,
+                focusedTextColor = style.textPrimaryColor,
+                unfocusedTextColor = style.textPrimaryColor,
+                cursorColor = style.primaryColor
             ),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
             keyboardActions = KeyboardActions(onSend = { onSend() })
@@ -388,12 +395,12 @@ fun CommandInputBar(
             modifier = Modifier
                 .minimumInteractiveComponentSize()
                 .size(48.dp)
-                .shadow(8.dp, CircleShape, ambientColor = GoldGlow, spotColor = GoldGlow)
+                .shadow(6.dp, CircleShape, ambientColor = style.primaryColor.copy(alpha = 0.25f), spotColor = style.primaryColor.copy(alpha = 0.25f))
                 .clip(CircleShape)
-                .background(if (isListening) OrbEmerald else HudGlassPanelElevated)
+                .background(if (isListening) style.accentColor else style.cardElevatedColor)
                 .border(
                     1.5.dp,
-                    if (isListening) OrbEmerald else GoldPrimary,
+                    if (isListening) style.accentColor else style.primaryColor,
                     CircleShape
                 )
                 .testTag("quick_ptt_button")
@@ -401,7 +408,7 @@ fun CommandInputBar(
             Icon(
                 imageVector = Icons.Filled.Mic,
                 contentDescription = "Push to talk",
-                tint = if (isListening) ObsidianVoid else GoldPrimary
+                tint = if (isListening) style.onPrimaryColor else style.primaryColor
             )
         }
 
@@ -410,17 +417,17 @@ fun CommandInputBar(
             modifier = Modifier
                 .minimumInteractiveComponentSize()
                 .size(48.dp)
-                .shadow(10.dp, CircleShape, ambientColor = GoldGlow, spotColor = GoldGlow)
+                .shadow(8.dp, CircleShape, ambientColor = style.primaryColor.copy(alpha = 0.28f), spotColor = style.primaryColor.copy(alpha = 0.28f))
                 .clip(CircleShape)
                 .background(
-                    Brush.linearGradient(listOf(GoldPrimary, GoldAmber))
+                    Brush.linearGradient(listOf(style.primaryColor, style.secondaryColor))
                 )
                 .testTag("send_command_button")
         ) {
             Icon(
                 imageVector = Icons.AutoMirrored.Filled.Send,
                 contentDescription = "Execute command",
-                tint = ObsidianVoid
+                tint = style.onPrimaryColor
             )
         }
     }
@@ -655,10 +662,10 @@ fun HudSidebarContent(
                     .fillMaxWidth()
                     .minimumInteractiveComponentSize()
                     .clip(RoundedCornerShape(14.dp))
-                    .background(if (selected) GoldContainer else Color.Transparent)
+                    .background(if (selected) style.primaryColor.copy(alpha = 0.16f) else Color.Transparent)
                     .border(
                         1.dp,
-                        if (selected) GoldPrimary.copy(alpha = 0.65f) else Color.Transparent,
+                        if (selected) style.primaryColor.copy(alpha = 0.65f) else Color.Transparent,
                         RoundedCornerShape(14.dp)
                     )
                     .clickable { onSelectSection(section) }
@@ -674,19 +681,19 @@ fun HudSidebarContent(
                     Icon(
                         imageVector = sectionIcon(section, selected),
                         contentDescription = label,
-                        tint = if (selected) GoldPrimary else TextSecondary
+                        tint = if (selected) style.primaryColor else style.textSecondaryColor
                     )
                     Text(
                         text = label,
                         style = MaterialTheme.typography.labelLarge,
-                        color = if (selected) TextPrimary else TextSecondary
+                        color = if (selected) style.textPrimaryColor else style.textSecondaryColor
                     )
                 }
                 if (badgeText != null) {
                     Text(
                         text = badgeText,
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (selected) GoldPrimary else TextMuted
+                        color = if (selected) style.primaryColor else style.textSecondaryColor
                     )
                 }
             }
@@ -694,22 +701,22 @@ fun HudSidebarContent(
 
         Spacer(modifier = Modifier.weight(1f))
 
-        HudGlassCard(borderColor = HudBorderMuted) {
+        HudGlassCard(borderColor = style.borderColor.copy(alpha = 0.4f)) {
             Text(
                 text = "LOCAL STORAGE ONLY",
                 style = MaterialTheme.typography.labelSmall,
-                color = GoldAmber
+                color = style.secondaryColor
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = "jarvis_data.json",
                 style = MaterialTheme.typography.labelMedium,
-                color = GoldPrimary
+                color = style.primaryColor
             )
             Text(
                 text = "Offline-First Private Sandbox",
                 style = MaterialTheme.typography.bodyMedium,
-                color = TextSecondary
+                color = style.textSecondaryColor
             )
         }
     }

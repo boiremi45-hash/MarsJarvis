@@ -3,43 +3,13 @@ package com.example.ai
 import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
-import com.example.data.repository.ApiKeyRepository
 import com.example.system.JarvisSystemBridge
-import com.google.firebase.Firebase
-import com.google.firebase.ai.GenerativeModel
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
-import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.ServerException
-import com.google.firebase.ai.type.ThinkingLevel
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
-import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
 private const val TAG = "VisionLocator"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
-
-private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|503|504)\\b")
-private val NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
-private val TRANSIENT_PHRASES = listOf(
-    "unavailable",
-    "overloaded",
-    "high demand",
-    "resource exhausted",
-    "resource_exhausted",
-    "quota",
-    "rate limit",
-    "too many requests",
-    "deadline exceeded"
-)
 
 data class VisionTargetResult(
     val found: Boolean,
@@ -66,61 +36,6 @@ data class SuggestedReplyOption(
 class VisionLocator(private val context: Context) {
 
     private val aiManager = AiManager.getInstance(context.applicationContext)
-
-    private val locateSchema = Schema.obj(
-        properties = mapOf(
-            "found" to Schema.boolean(description = "True if the requested UI button, icon, video, or element is visible on screen."),
-            "xNorm" to Schema.integer(description = "Normalized horizontal center coordinate from 0 (left) to 1000 (right)."),
-            "yNorm" to Schema.integer(description = "Normalized vertical center coordinate from 0 (top) to 1000 (bottom)."),
-            "labelSeen" to Schema.string(description = "Short description of the icon or element located.")
-        )
-    )
-
-    private val optionsSchema = Schema.obj(
-        properties = mapOf(
-            "options" to Schema.array(
-                items = Schema.obj(
-                    properties = mapOf(
-                        "label" to Schema.string(description = "Clear button or option name in plain English."),
-                        "xNorm" to Schema.integer(description = "Horizontal center 0..1000."),
-                        "yNorm" to Schema.integer(description = "Vertical center 0..1000.")
-                    )
-                ),
-                description = "Up to 6 distinct clickable buttons, icons, tabs, or options visible on screen."
-            )
-        )
-    )
-
-    private val repliesSchema = Schema.obj(
-        properties = mapOf(
-            "shortReply" to Schema.string(description = "Concise, polite reply in clear professional English."),
-            "funnyReply" to Schema.string(description = "Warm, clever, light-hearted reply in clear English with no slang or Pidgin."),
-            "formalReply" to Schema.string(description = "Professional, courteous reply in formal English.")
-        )
-    )
-
-    private fun buildConfig(level: ThinkingLevel, schema: Schema = locateSchema) = generationConfig {
-        responseMimeType = "application/json"
-        responseSchema = schema
-        maxOutputTokens = 1024
-        thinkingConfig = thinkingConfig {
-            thinkingLevel = level
-        }
-    }
-
-    private val primaryModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
-            generationConfig = buildConfig(ThinkingLevel.LOW)
-        )
-    }
-
-    private val fallbackModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = buildConfig(ThinkingLevel.MINIMAL)
-        )
-    }
 
     suspend fun captureCurrentScreen(): Bitmap? {
         val projectionService = JarvisSystemBridge.getScreenCaptureService()
@@ -211,11 +126,6 @@ class VisionLocator(private val context: Context) {
         promptText: String,
         fallbackLabel: String
     ): VisionTargetResult {
-        val prompt = content {
-            image(bitmap)
-            text(promptText)
-        }
-
         return try {
             val rawJson = aiManager.generateWithProviderRouting(
                 systemPrompt = null,
@@ -223,16 +133,7 @@ class VisionLocator(private val context: Context) {
                 imageBitmap = bitmap,
                 responseMimeType = "application/json",
                 responseSchemaJson = locateRestSchema,
-                maxTokens = 1024,
-                firebaseBuiltInFallback = {
-                    runWithFallback { model ->
-                        val buffer = StringBuilder()
-                        model.generateContentStream(prompt).collect { chunk ->
-                            chunk.text?.let { buffer.append(it) }
-                        }
-                        buffer.toString()
-                    }
-                }
+                maxTokens = 1024
             )
             if (rawJson.isBlank()) {
                 return VisionTargetResult(false, 0, 0, 0, 0, "", "Vision analysis returned an empty response.")
@@ -304,22 +205,7 @@ class VisionLocator(private val context: Context) {
                     imageBitmap = bitmap,
                     responseMimeType = "application/json",
                     responseSchemaJson = optionsRestSchema,
-                    maxTokens = 1024,
-                    firebaseBuiltInFallback = {
-                        val visionModel = Firebase.ai.generativeModel(
-                            modelName = "gemini-3.5-flash-lite",
-                            generationConfig = buildConfig(ThinkingLevel.MINIMAL, optionsSchema)
-                        )
-                        val prompt = content {
-                            image(bitmap)
-                            text(promptText)
-                        }
-                        val buf = StringBuilder()
-                        visionModel.generateContentStream(prompt).collect { chunk ->
-                            chunk.text?.let { buf.append(it) }
-                        }
-                        buf.toString()
-                    }
+                    maxTokens = 1024
                 )
                 val root = JSONObject(rawJson)
                 val arr = root.optJSONArray("options")
@@ -371,18 +257,7 @@ class VisionLocator(private val context: Context) {
                     userMessage = prompt,
                     responseMimeType = "application/json",
                     responseSchemaJson = repliesRestSchema,
-                    maxTokens = 512,
-                    firebaseBuiltInFallback = {
-                        val model = Firebase.ai.generativeModel(
-                            modelName = "gemini-3.5-flash-lite",
-                            generationConfig = buildConfig(ThinkingLevel.MINIMAL, repliesSchema)
-                        )
-                        val buf = StringBuilder()
-                        model.generateContentStream(prompt).collect { chunk ->
-                            chunk.text?.let { buf.append(it) }
-                        }
-                        buf.toString()
-                    }
+                    maxTokens = 512
                 )
                 val root = JSONObject(rawJson)
                 val shortText = root.optString("shortReply").trim()
@@ -424,25 +299,7 @@ class VisionLocator(private val context: Context) {
                     systemPrompt = null,
                     userMessage = promptText,
                     imageBitmap = bitmap,
-                    maxTokens = 256,
-                    firebaseBuiltInFallback = {
-                        val model = Firebase.ai.generativeModel(
-                            modelName = "gemini-3.5-flash-lite",
-                            generationConfig = generationConfig {
-                                maxOutputTokens = 256
-                                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
-                            }
-                        )
-                        val prompt = content {
-                            image(bitmap)
-                            text(promptText)
-                        }
-                        val buf = StringBuilder()
-                        model.generateContentStream(prompt).collect { chunk ->
-                            chunk.text?.let { buf.append(it) }
-                        }
-                        buf.toString().trim()
-                    }
+                    maxTokens = 256
                 ).trim()
             }
         }.getOrElse { "" }
@@ -462,54 +319,7 @@ class VisionLocator(private val context: Context) {
                 systemPrompt = null,
                 userMessage = promptText,
                 imageBitmap = bitmap,
-                maxTokens = 1024,
-                firebaseBuiltInFallback = {
-                    val textModelPrimary = Firebase.ai.generativeModel(
-                        modelName = "gemini-4-hydrogen",
-                        generationConfig = generationConfig {
-                            maxOutputTokens = 1024
-                            thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
-                        }
-                    )
-                    val textModelFallback = Firebase.ai.generativeModel(
-                        modelName = "gemini-3.5-flash-lite",
-                        generationConfig = generationConfig {
-                            maxOutputTokens = 1024
-                            thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
-                        }
-                    )
-                    val prompt = content {
-                        image(bitmap)
-                        text(promptText)
-                    }
-                    try {
-                        withTimeout(PRIMARY_TIMEOUT_MS) {
-                            val buf = StringBuilder()
-                            textModelPrimary.generateContentStream(prompt).collect { chunk ->
-                                chunk.text?.let { buf.append(it) }
-                            }
-                            buf.toString()
-                        }
-                    } catch (e: TimeoutCancellationException) {
-                        currentCoroutineContext().ensureActive()
-                        withTimeout(FALLBACK_TIMEOUT_MS) {
-                            val buf = StringBuilder()
-                            textModelFallback.generateContentStream(prompt).collect { chunk ->
-                                chunk.text?.let { buf.append(it) }
-                            }
-                            buf.toString()
-                        }
-                    } catch (e: Exception) {
-                        if (!isTransientAiFailure(e)) throw e
-                        withTimeout(FALLBACK_TIMEOUT_MS) {
-                            val buf = StringBuilder()
-                            textModelFallback.generateContentStream(prompt).collect { chunk ->
-                                chunk.text?.let { buf.append(it) }
-                            }
-                            buf.toString()
-                        }
-                    }
-                }
+                maxTokens = 1024
             )
             out.ifBlank { "Neural Lens could not extract details from this image." }
         } catch (e: CancellationException) {
@@ -518,34 +328,6 @@ class VisionLocator(private val context: Context) {
             Log.e(TAG, "Neural Lens scan failed", e)
             "Neural Lens error: ${e.localizedMessage ?: "Unable to analyze image."}"
         }
-    }
-
-    private suspend fun <T> runWithFallback(
-        block: suspend (GenerativeModel) -> T
-    ): T {
-        try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary vision model timed out; falling back", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) throw e
-            Log.w(TAG, "Primary vision model transient error; falling back", e)
-        }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
-    }
-
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) return true
-        if (e is ServerException) {
-            val msg = e.message.orEmpty().lowercase()
-            if ("app check" in msg || NON_TRANSIENT_HTTP_REGEX.containsMatchIn(msg)) return false
-            return TRANSIENT_HTTP_REGEX.containsMatchIn(msg) ||
-                TRANSIENT_PHRASES.any { it in msg }
-        }
-        return false
     }
 
     private val locateRestSchema: JSONObject by lazy {

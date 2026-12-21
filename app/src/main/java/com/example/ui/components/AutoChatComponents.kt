@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -16,6 +17,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -24,14 +26,19 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.ai.ImageGenUiState
 import com.example.data.model.AutoChatAppScope
 import com.example.system.AutoChatUiState
 import com.example.ui.theme.DangerCrimson
@@ -39,6 +46,7 @@ import com.example.ui.theme.GoldContainer
 import com.example.ui.theme.GoldPrimary
 import com.example.ui.theme.HudBorderMuted
 import com.example.ui.theme.HudGlassPanel
+import com.example.ui.theme.LocalMarsUiStyle
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.StatusErrorRed
 import com.example.ui.theme.StatusSuccessGreen
@@ -131,9 +139,16 @@ fun AutoChatStatusBanner(
     stopTestTag: String = "stop_autochat_button",
     modifier: Modifier = Modifier
 ) {
+    val style = LocalMarsUiStyle.current
+    val resolvedAccent = if (style.isCustomActive) style.primaryColor else accentColor
+    val resolvedStopBg = if (style.isCustomActive) style.primaryColor else stopContainerColor
+    val resolvedStopFg = if (style.isCustomActive) style.onPrimaryColor else ObsidianVoid
+    val textPri = if (style.isCustomActive) style.textPrimaryColor else TextPrimary
+    val textSec = if (style.isCustomActive) style.textSecondaryColor else TextSecondary
+
     if (autoChatState.isActive) {
         HudGlassCard(
-            borderColor = accentColor,
+            borderColor = resolvedAccent,
             modifier = modifier.testTag(bannerTestTag)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -147,31 +162,40 @@ fun AutoChatStatusBanner(
                         verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         Text(
-                            text = "MARS AUTO CHAT ON",
+                            text = if (autoChatState.isOwnerModeActive) "MARS AUTO CHAT • OWNER MODE" else "MARS AUTO CHAT ON",
                             style = MaterialTheme.typography.titleSmall,
-                            color = accentColor
+                            color = resolvedAccent
                         )
                         Text(
                             text = autoChatState.bannerHeadline,
                             style = MaterialTheme.typography.bodyMedium,
-                            color = TextPrimary,
+                            color = textPri,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
                             text = autoChatState.bannerSubtitle,
                             style = MaterialTheme.typography.labelSmall,
-                            color = TextSecondary,
+                            color = textSec,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        if (!autoChatState.lastImageStatus.isNullOrBlank()) {
+                            Text(
+                                text = autoChatState.lastImageStatus,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = resolvedAccent,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                     Spacer(modifier = Modifier.width(8.dp))
                     Button(
                         onClick = onStopAutoChat,
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = stopContainerColor,
-                            contentColor = ObsidianVoid
+                            containerColor = resolvedStopBg,
+                            contentColor = resolvedStopFg
                         ),
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
@@ -194,6 +218,119 @@ fun AutoChatStatusBanner(
             showEmptyState = false,
             modifier = modifier
         )
+    }
+}
+
+@Composable
+fun MarsImageGenStatusCard(
+    imageGenState: com.example.ai.ImageGenUiState,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (imageGenState is com.example.ai.ImageGenUiState.Idle) return
+    val style = LocalMarsUiStyle.current
+    val textPri = if (style.isCustomActive) style.textPrimaryColor else TextPrimary
+    val textSec = if (style.isCustomActive) style.textSecondaryColor else TextSecondary
+    val accent = if (style.isCustomActive) style.primaryColor else GoldPrimary
+
+    HudGlassCard(
+        borderColor = if (imageGenState is com.example.ai.ImageGenUiState.Error) DangerCrimson else accent,
+        modifier = modifier.testTag("mars_image_gen_status_card")
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            when (imageGenState) {
+                is ImageGenUiState.Generating -> {
+                    Text(
+                        text = "${imageGenState.progressPercent}% • ${imageGenState.statusText}",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = accent
+                    )
+                    LinearProgressIndicator(
+                        progress = { (imageGenState.progressPercent / 100f).coerceIn(0f, 1f) },
+                        color = accent,
+                        trackColor = style.cardElevatedColor,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        text = imageGenState.prompt,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = textSec,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                is ImageGenUiState.Success -> {
+                    val imgBitmap = remember(imageGenState.bitmap) {
+                        imageGenState.bitmap.takeIf { !it.isRecycled }?.asImageBitmap()
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (imageGenState.isPlaceholder) "Placeholder Image Saved" else "Generated Image Saved",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = accent
+                        )
+                        TextButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
+                            Text("Dismiss", color = textSec)
+                        }
+                    }
+                    if (!imageGenState.statusNote.isNullOrBlank()) {
+                        Text(
+                            text = imageGenState.statusNote,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (imageGenState.isPlaceholder) DangerCrimson else accent
+                        )
+                    }
+                    if (imgBitmap != null) {
+                        Image(
+                            bitmap = imgBitmap,
+                            contentDescription = imageGenState.prompt,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(160.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                        )
+                    }
+                    Text(
+                        text = "Saved to ${imageGenState.filePath}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = textPri
+                    )
+                }
+                is com.example.ai.ImageGenUiState.Error -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Image Generation Failed",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = DangerCrimson
+                        )
+                        TextButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
+                            Text("Dismiss", color = textSec)
+                        }
+                    }
+                    Text(
+                        text = imageGenState.reason,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = textPri
+                    )
+                }
+                com.example.ai.ImageGenUiState.Idle -> Unit
+            }
+        }
     }
 }
 

@@ -976,6 +976,254 @@ class JarvisAccessibilityService : AccessibilityService() {
         return ChatSendResult(sent = true)
     }
 
+    /**
+     * Real Accessibility flow to attach and send the newest image from Pictures/Mars:
+     * 1. Tap Attach (+ / paperclip)
+     * 2. Tap Gallery / Photos
+     * 3. Select the newest recent image thumbnail (preferring Mars album if visible)
+     * 4. Set optional caption if provided
+     * 5. Tap Send button
+     * 6. Verify picker dismissed / media node appeared before returning sent = true.
+     */
+    suspend fun sendImageViaAccessibility(
+        targetPackage: String,
+        imageCaption: String,
+        isRestrictedSocialApp: Boolean = false
+    ): ChatSendResult {
+        val blockedMsg = "App blocked auto-send"
+        val initialRoot = runCatching { findApplicationRoot(targetPackage) }.getOrNull()
+            ?: return ChatSendResult(false, "Target chat window not open", "attach")
+
+        // Step 1: Tap Attach / Paperclip / + button
+        val attachNode = runCatching { findBestAttachButtonNode(initialRoot) }.getOrNull()
+            ?: return ChatSendResult(
+                sent = false,
+                error = if (isRestrictedSocialApp) blockedMsg else "Attach button not found",
+                failedStep = "attach"
+            )
+        val tappedAttach = clickNodeOrBounds(attachNode)
+        if (!tappedAttach) {
+            return ChatSendResult(
+                sent = false,
+                error = if (isRestrictedSocialApp) blockedMsg else "Could not tap Attach button",
+                failedStep = "attach"
+            )
+        }
+        delay(450L)
+
+        // Step 2: Tap Gallery / Photos if a sheet appeared (some apps jump straight to picker)
+        val sheetRoot = runCatching { findApplicationRoot(targetPackage) }.getOrNull()
+        val galleryOption = sheetRoot?.let { runCatching { findGalleryOptionNode(it) }.getOrNull() }
+        if (galleryOption != null) {
+            val tappedGallery = clickNodeOrBounds(galleryOption)
+            if (!tappedGallery) {
+                return ChatSendResult(
+                    sent = false,
+                    error = if (isRestrictedSocialApp) blockedMsg else "Could not tap Gallery option",
+                    failedStep = "gallery"
+                )
+            }
+            delay(650L)
+        }
+
+        // Step 3: If album list shows "Mars", open it; then select the first/newest photo thumbnail
+        val pickerRoot = runCatching { findApplicationRoot("") }.getOrNull()
+            ?: return ChatSendResult(false, "Gallery picker did not open", "select")
+        val marsAlbumNode = runCatching {
+            findNodeMatching(pickerRoot) { n ->
+                val t = n.text?.toString()?.trim().orEmpty()
+                val d = n.contentDescription?.toString()?.trim().orEmpty()
+                (t.equals("Mars", ignoreCase = true) || d.equals("Mars", ignoreCase = true)) && n.isVisibleToUser
+            }
+        }.getOrNull()
+        if (marsAlbumNode != null) {
+            clickNodeOrBounds(marsAlbumNode)
+            delay(500L)
+        }
+
+        val gridRoot = runCatching { findApplicationRoot("") }.getOrNull() ?: pickerRoot
+        val newestPhotoNode = runCatching { findNewestGalleryThumbnailNode(gridRoot) }.getOrNull()
+            ?: return ChatSendResult(
+                sent = false,
+                error = if (isRestrictedSocialApp) blockedMsg else "No gallery photo thumbnail found",
+                failedStep = "select"
+            )
+        val tappedPhoto = clickNodeOrBounds(newestPhotoNode)
+        if (!tappedPhoto) {
+            return ChatSendResult(
+                sent = false,
+                error = if (isRestrictedSocialApp) blockedMsg else "Could not select generated image",
+                failedStep = "select"
+            )
+        }
+        delay(550L)
+
+        // Step 4: Optional caption
+        val editorRoot = runCatching { findApplicationRoot(targetPackage) }.getOrNull()
+            ?: runCatching { findApplicationRoot("") }.getOrNull()
+            ?: return ChatSendResult(false, "Image editor did not open", "caption")
+
+        if (imageCaption.isNotBlank()) {
+            val captionBox = runCatching { findBestMessageInputNode(editorRoot) }.getOrNull()
+            if (captionBox != null) {
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, imageCaption.take(240))
+                }
+                runCatching { captionBox.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }
+                delay(180L)
+            }
+        }
+
+        // Step 5: Tap Send button in image editor
+        var sendNode: AccessibilityNodeInfo? = null
+        for (attempt in 0 until 3) {
+            val freshRoot = runCatching { findApplicationRoot(targetPackage) }.getOrNull()
+                ?: runCatching { findApplicationRoot("") }.getOrNull()
+            if (freshRoot != null) {
+                sendNode = runCatching { findBestSendButtonNode(freshRoot) }.getOrNull()
+                if (sendNode != null) break
+            }
+            delay(250L)
+        }
+        if (sendNode == null) {
+            return ChatSendResult(
+                sent = false,
+                error = if (isRestrictedSocialApp) blockedMsg else "Send button not found after picking image",
+                failedStep = "send"
+            )
+        }
+        val tappedSend = clickNodeOrBounds(sendNode)
+        if (!tappedSend) {
+            return ChatSendResult(
+                sent = false,
+                error = if (isRestrictedSocialApp) blockedMsg else "Could not tap Send button",
+                failedStep = "send"
+            )
+        }
+
+        // Step 6: Verify we returned to chat view (attach button visible again or caption/image bubble shown)
+        delay(750L)
+        val afterRoot = runCatching { findApplicationRoot(targetPackage) }.getOrNull()
+        val afterPkg = afterRoot?.packageName?.toString().orEmpty()
+        val returnedToChat = afterRoot != null &&
+            (targetPackage.isBlank() || afterPkg.equals(targetPackage, ignoreCase = true)) &&
+            runCatching { findBestAttachButtonNode(afterRoot) != null }.getOrDefault(false)
+        val captionShown = imageCaption.isNotBlank() && afterRoot != null && runCatching {
+            val texts = mutableListOf<String>()
+            collectVisibleText(afterRoot, texts, 40)
+            texts.any { it.contains(imageCaption.take(20), ignoreCase = true) }
+        }.getOrDefault(false)
+
+        return if (returnedToChat || captionShown) {
+            ChatSendResult(sent = true)
+        } else {
+            ChatSendResult(
+                sent = false,
+                error = if (isRestrictedSocialApp) blockedMsg else "Could not confirm image appeared in chat",
+                failedStep = "verify"
+            )
+        }
+    }
+
+    private suspend fun clickNodeOrBounds(node: AccessibilityNodeInfo): Boolean {
+        return runCatching { tryClickUpTree(node) }.getOrDefault(false) || run {
+            val r = Rect()
+            runCatching { node.getBoundsInScreen(r) }
+            !r.isEmpty && tapAtCoordinates(r.exactCenterX(), r.exactCenterY())
+        }
+    }
+
+    private fun findBestAttachButtonNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val dm = resources.displayMetrics
+        val screenH = dm.heightPixels.coerceAtLeast(800)
+        val attachKeywords = listOf("attach", "paperclip", "add media", "add attachment", "insert", "media")
+        val rect = Rect()
+        data class Scored(val node: AccessibilityNodeInfo, val score: Int)
+        val hits = mutableListOf<Scored>()
+
+        fun scan(node: AccessibilityNodeInfo) {
+            if (!node.isEditable && node.isEnabled && node.isVisibleToUser && (node.isClickable || node.parent?.isClickable == true)) {
+                val resId = node.viewIdResourceName.orEmpty().substringAfterLast('/').lowercase(Locale.US)
+                val desc = node.contentDescription?.toString()?.trim()?.lowercase(Locale.US).orEmpty()
+                val text = node.text?.toString()?.trim()?.lowercase(Locale.US).orEmpty()
+                val combined = "$resId $desc $text"
+                val isAttach = attachKeywords.any { combined.contains(it) } ||
+                    text == "+" || desc == "add" || desc == "more" && resId.contains("attach")
+                if (isAttach && !combined.contains("send") && !combined.contains("voice") && !combined.contains("mic")) {
+                    node.getBoundsInScreen(rect)
+                    if (!rect.isEmpty && rect.centerY() > screenH * 0.45f) {
+                        var score = 0
+                        if (combined.contains("attach")) score += 60
+                        if (rect.centerY() > screenH * 0.7f) score += 25
+                        if (resId.contains("attach") || resId.contains("input_attach") || resId.contains("entry")) score += 20
+                        hits.add(Scored(node, score))
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                scan(child)
+            }
+        }
+        scan(root)
+        return hits.maxByOrNull { it.score }?.node
+    }
+
+    private fun findGalleryOptionNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val keywords = listOf("gallery", "photos", "photo", "image", "images", "album", "media picker")
+        return findNodeMatching(root) { node ->
+            if (!node.isVisibleToUser || !node.isEnabled) return@findNodeMatching false
+            val text = node.text?.toString()?.trim()?.lowercase(Locale.US).orEmpty()
+            val desc = node.contentDescription?.toString()?.trim()?.lowercase(Locale.US).orEmpty()
+            val resId = node.viewIdResourceName.orEmpty().substringAfterLast('/').lowercase(Locale.US)
+            val isMatch = text in keywords || desc in keywords || keywords.any { kw ->
+                text == kw || desc.startsWith(kw) || (kw.length >= 5 && resId.contains(kw))
+            }
+            isMatch && (node.isClickable || node.parent?.isClickable == true)
+        }
+    }
+
+    private fun findNewestGalleryThumbnailNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels.coerceAtLeast(480)
+        val screenH = dm.heightPixels.coerceAtLeast(800)
+        val minTile = (screenW * 0.14f).toInt().coerceAtLeast(60)
+        val rect = Rect()
+        data class Tile(val node: AccessibilityNodeInfo, val top: Int, val left: Int, val score: Int)
+        val tiles = mutableListOf<Tile>()
+
+        fun scan(node: AccessibilityNodeInfo) {
+            if (node.isVisibleToUser && node.isEnabled && (node.isClickable || node.parent?.isClickable == true)) {
+                val cls = node.className?.toString().orEmpty()
+                val resId = node.viewIdResourceName.orEmpty().substringAfterLast('/').lowercase(Locale.US)
+                val desc = node.contentDescription?.toString()?.lowercase(Locale.US).orEmpty()
+                node.getBoundsInScreen(rect)
+                val isSquareishTile = rect.width() >= minTile && rect.height() >= minTile &&
+                    rect.width() <= screenW * 0.6f && rect.height() <= screenH * 0.45f &&
+                    rect.top > screenH * 0.12f
+                val looksLikeMedia = cls.contains("Image", ignoreCase = true) ||
+                    resId.contains("thumb") || resId.contains("photo") || resId.contains("media") ||
+                    resId.contains("gallery") || desc.contains("photo") || desc.contains("image") ||
+                    desc.contains("mars_image")
+                if (isSquareishTile && looksLikeMedia && !desc.contains("camera") && !desc.contains("close") && !desc.contains("back")) {
+                    var score = 0
+                    if (desc.contains("mars_image")) score += 100
+                    if (desc.contains("photo") || desc.contains("image")) score += 30
+                    if (resId.contains("thumb") || resId.contains("photo")) score += 25
+                    tiles.add(Tile(node, rect.top, rect.left, score))
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                scan(child)
+            }
+        }
+        scan(root)
+        return tiles.minWithOrNull(
+            compareByDescending<Tile> { it.score }.thenBy { it.top }.thenBy { it.left }
+        )?.node
+    }
+
     private suspend fun pasteViaClipboardFallback(node: AccessibilityNodeInfo, text: String): Boolean {
         return withContext(Dispatchers.Main.immediate) {
             runCatching {
