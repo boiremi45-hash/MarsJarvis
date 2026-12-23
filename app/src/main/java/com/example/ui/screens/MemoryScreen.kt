@@ -21,6 +21,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.PlayArrow
@@ -59,6 +61,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.ai.ClipboardCommandHelper
 import com.example.data.model.JarvisNote
 import com.example.data.model.LearnedCommandSkill
 import com.example.ui.components.HudGlassCard
@@ -107,6 +110,7 @@ fun MemoryScreen(
     onRunLearnedSkill: (skillId: String) -> Unit = {},
     onDeleteLearnedSkill: (skillId: String) -> Unit = {},
     onClearVideoLearningError: () -> Unit = {},
+    onCopyText: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showCreateNoteDialog by remember { mutableStateOf(false) }
@@ -685,6 +689,49 @@ fun MemoryScreen(
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = ArcCyan
                                     )
+                                    if (log.response.isNotBlank()) {
+                                        val codeBlock = ClipboardCommandHelper.extractCodeBlock(log.response)
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(top = 4.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            TextButton(
+                                                onClick = { onCopyText(log.response) },
+                                                modifier = Modifier
+                                                    .minimumInteractiveComponentSize()
+                                                    .testTag("memory_copy_button_${log.id}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.ContentCopy,
+                                                    contentDescription = "Copy Mars reply",
+                                                    tint = ArcCyan,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                Spacer(modifier = Modifier.size(4.dp))
+                                                Text("Copy", color = ArcCyan, style = MaterialTheme.typography.labelMedium)
+                                            }
+                                            if (!codeBlock.isNullOrBlank()) {
+                                                TextButton(
+                                                    onClick = { onCopyText(codeBlock) },
+                                                    modifier = Modifier
+                                                        .minimumInteractiveComponentSize()
+                                                        .testTag("memory_copy_code_button_${log.id}")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.Code,
+                                                        contentDescription = "Copy code block",
+                                                        tint = SignalEmerald,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.size(4.dp))
+                                                    Text("Copy Code", color = SignalEmerald, style = MaterialTheme.typography.labelMedium)
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

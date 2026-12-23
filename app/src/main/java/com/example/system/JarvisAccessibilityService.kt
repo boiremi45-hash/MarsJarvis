@@ -232,39 +232,466 @@ class JarvisAccessibilityService : AccessibilityService() {
         val bottom: Int
     )
 
-    /**
-     * Finds the on-screen bounding box of the first visible node matching [targetText]
-     * without clicking it (used to glide the visual mouse pointer before tapping).
-     */
-    fun findNodeBoundsByTarget(targetText: String): android.graphics.Rect? {
-        val root = rootInActiveWindow ?: return null
-        val candidates = buildSearchCandidates(targetText).filter { it.isNotBlank() }
-        if (candidates.isEmpty()) return null
+    data class ResolvedScreenNode(
+        val node: AccessibilityNodeInfo,
+        val label: String,
+        val text: String,
+        val contentDescription: String,
+        val resourceId: String,
+        val className: String,
+        val elementType: String,
+        val bounds: Rect,
+        val isClickable: Boolean,
+        val isEditable: Boolean,
+        val isCheckable: Boolean,
+        val score: Int
+    ) {
+        val copyableText: String
+            get() = text.trim().ifBlank { contentDescription.trim() }.ifBlank { label.trim() }
+    }
 
-        for (candidate in candidates) {
-            val byText = root.findAccessibilityNodeInfosByText(candidate)
-            for (node in byText) {
-                val rect = android.graphics.Rect()
-                node.getBoundsInScreen(rect)
-                if (!rect.isEmpty && rect.width() > 2 && rect.height() > 2) return rect
+    data class PasteResult(
+        val success: Boolean,
+        val reason: String
+    )
+
+    private fun isOnScreenNonEmpty(rect: Rect): Boolean {
+        if (rect.isEmpty) return false
+        if (rect.left == 0 && rect.top == 0 && rect.right == 0 && rect.bottom == 0) return false
+        if (rect.width() < 2 || rect.height() < 2) return false
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels.coerceAtLeast(480)
+        val screenH = dm.heightPixels.coerceAtLeast(800)
+        return rect.right > 0 && rect.bottom > 0 && rect.left < screenW && rect.top < screenH
+    }
+
+    private fun classifyElementType(node: AccessibilityNodeInfo, resId: String, desc: String): String {
+        val cls = node.className?.toString().orEmpty().lowercase(Locale.US)
+        val resLower = resId.lowercase(Locale.US)
+        val descLower = desc.lowercase(Locale.US)
+        return when {
+            node.isEditable || cls.contains("edittext") -> "input box"
+            cls.contains("switch") || cls.contains("toggle") -> "toggle switch"
+            cls.contains("checkbox") || node.isCheckable -> "toggle option"
+            descLower.contains("avatar") || descLower.contains("profile photo") ||
+                descLower.contains("profile pic") || resLower.contains("avatar") ||
+                resLower.contains("profile_pic") -> "profile picture"
+            cls.contains("imagebutton") -> "icon button"
+            cls.contains("button") -> "button"
+            cls.contains("imageview") -> if (node.isClickable) "icon button" else "image"
+            resLower.contains("menu") || descLower.contains("more options") || descLower.contains("menu") -> "menu item"
+            node.isClickable -> "button or item"
+            else -> "text"
+        }
+    }
+
+    fun formatTapCalibrationLog(label: String, bounds: Rect): String {
+        return "Target: $label Bounds: [${bounds.left},${bounds.top},${bounds.right},${bounds.bottom}] Center: [${bounds.centerX()},${bounds.centerY()}]"
+    }
+
+    /**
+     * Finds the single best visible, on-screen AccessibilityNodeInfo matching [targetText]
+     * by text, contentDescription, resourceId, or semantic synonyms.
+     * NEVER returns empty (0,0,0,0) or off-screen bounds.
+     */
+    fun findBestVisibleNodeByTarget(
+        targetText: String,
+        preferClickable: Boolean = true
+    ): ResolvedScreenNode? {
+        val cleanTarget = targetText.trim()
+        if (cleanTarget.isBlank()) return null
+        val root = findApplicationRoot("") ?: rootInActiveWindow ?: return null
+        val candidates = buildSearchCandidates(cleanTarget).map { it.lowercase(Locale.US) }.distinct()
+        val targetTokens = cleanTarget.lowercase(Locale.US)
+            .split(Regex("[^a-z0-9]+"))
+            .filter { it.length >= 2 }
+
+        var best: ResolvedScreenNode? = null
+        val rect = Rect()
+
+        fun consider(node: AccessibilityNodeInfo) {
+            if (!node.isVisibleToUser || !node.isEnabled) return
+            val text = node.text?.toString()?.trim().orEmpty()
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            val resId = node.viewIdResourceName.orEmpty().substringAfterLast('/')
+            val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                node.hintText?.toString()?.trim().orEmpty()
+            } else {
+                ""
+            }
+            if (text.isEmpty() && desc.isEmpty() && resId.isEmpty() && hint.isEmpty()) return
+
+            node.getBoundsInScreen(rect)
+            if (!isOnScreenNonEmpty(rect)) return
+
+            val textLower = text.lowercase(Locale.US)
+            val descLower = desc.lowercase(Locale.US)
+            val resLower = resId.lowercase(Locale.US).replace('_', ' ')
+            val hintLower = hint.lowercase(Locale.US)
+
+            var score = 0
+            for (cand in candidates) {
+                val isPrimary = cand == candidates.first()
+                val boost = if (isPrimary) 0 else -15
+                when {
+                    textLower == cand || descLower == cand -> score = maxOf(score, 120 + boost)
+                    hintLower == cand || resLower == cand -> score = maxOf(score, 108 + boost)
+                    textLower.startsWith(cand) || descLower.startsWith(cand) -> score = maxOf(score, 96 + boost)
+                    textLower.contains(cand) || descLower.contains(cand) -> score = maxOf(score, 82 + boost)
+                    resLower.contains(cand) || hintLower.contains(cand) -> score = maxOf(score, 74 + boost)
+                }
+            }
+            if (score == 0 && targetTokens.size >= 2) {
+                val combined = "$textLower $descLower $resLower $hintLower"
+                val matchedCount = targetTokens.count { combined.contains(it) }
+                if (matchedCount >= 2 || matchedCount == targetTokens.size) {
+                    score = 50 + (matchedCount * 12)
+                }
+            }
+            if (score <= 0) return
+
+            val parentClickable = runCatching { node.parent?.isClickable == true }.getOrDefault(false)
+            val effectivelyClickable = node.isClickable || parentClickable
+            if (preferClickable && effectivelyClickable) score += 22
+            if (node.isEditable) score += 8
+            if (node.isFocused) score += 4
+            // Slight preference for compact leaf/button nodes over giant full-screen containers
+            val dm = resources.displayMetrics
+            val screenArea = (dm.widthPixels * dm.heightPixels).coerceAtLeast(1).toLong()
+            val nodeArea = rect.width().toLong() * rect.height().toLong()
+            if (nodeArea < screenArea / 3L) score += 10
+            if (nodeArea > screenArea * 3L / 4L) score -= 25
+
+            if (best == null || score > best!!.score) {
+                val label = text.ifBlank { desc }.ifBlank { hint }.ifBlank { resId.replace('_', ' ') }
+                    .replace(Regex("\\s+"), " ")
+                    .take(80)
+                best = ResolvedScreenNode(
+                    node = node,
+                    label = label,
+                    text = text,
+                    contentDescription = desc,
+                    resourceId = resId,
+                    className = node.className?.toString().orEmpty(),
+                    elementType = classifyElementType(node, resId, desc),
+                    bounds = Rect(rect),
+                    isClickable = effectivelyClickable,
+                    isEditable = node.isEditable,
+                    isCheckable = node.isCheckable,
+                    score = score
+                )
             }
         }
-        for (candidate in candidates) {
-            val hit = findNodeMatching(root) { node ->
-                val text = node.text?.toString().orEmpty()
-                val desc = node.contentDescription?.toString().orEmpty()
+
+        fun scan(node: AccessibilityNodeInfo, depth: Int) {
+            if (depth > 18) return
+            runCatching { consider(node) }
+            val count = node.childCount
+            for (i in 0 until count) {
+                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                scan(child, depth + 1)
+            }
+        }
+
+        scan(root, 0)
+        return best
+    }
+
+    /**
+     * Fuzzy closest-match lookup used when a step button cannot be found cleanly so Mars can
+     * ask "I can't find [name] on this screen. Is it this one?" instead of guessing a tap.
+     */
+    fun findClosestMatchingNode(targetText: String): ResolvedScreenNode? {
+        val clean = targetText.trim().lowercase(Locale.US)
+        if (clean.isBlank()) return null
+        val tokens = clean.split(Regex("[^a-z0-9]+")).filter { it.length >= 2 }.toSet()
+        val root = findApplicationRoot("") ?: rootInActiveWindow ?: return null
+        val rect = Rect()
+        var best: ResolvedScreenNode? = null
+
+        fun scan(node: AccessibilityNodeInfo, depth: Int) {
+            if (depth > 16) return
+            runCatching {
+                if (!node.isVisibleToUser || !node.isEnabled) return@runCatching
+                val text = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
                 val resId = node.viewIdResourceName.orEmpty().substringAfterLast('/')
-                text.contains(candidate, ignoreCase = true) ||
-                    desc.contains(candidate, ignoreCase = true) ||
-                    resId.contains(candidate, ignoreCase = true)
+                val label = text.ifBlank { desc }.ifBlank { resId.replace('_', ' ') }.trim()
+                if (label.length < 2) return@runCatching
+                val parentClickable = runCatching { node.parent?.isClickable == true }.getOrDefault(false)
+                if (!(node.isClickable || parentClickable || node.isEditable)) return@runCatching
+                node.getBoundsInScreen(rect)
+                if (!isOnScreenNonEmpty(rect)) return@runCatching
+
+                val labelLower = label.lowercase(Locale.US)
+                val labelTokens = labelLower.split(Regex("[^a-z0-9]+")).filter { it.length >= 2 }.toSet()
+                val sharedTokens = tokens.intersect(labelTokens).size
+                var score = sharedTokens * 25
+                if (tokens.any { labelLower.contains(it) }) score += 18
+                if (labelTokens.any { clean.contains(it) }) score += 14
+                if (score >= 18 && (best == null || score > best!!.score)) {
+                    best = ResolvedScreenNode(
+                        node = node,
+                        label = label.take(80),
+                        text = text,
+                        contentDescription = desc,
+                        resourceId = resId,
+                        className = node.className?.toString().orEmpty(),
+                        elementType = classifyElementType(node, resId, desc),
+                        bounds = Rect(rect),
+                        isClickable = node.isClickable || parentClickable,
+                        isEditable = node.isEditable,
+                        isCheckable = node.isCheckable,
+                        score = score
+                    )
+                }
             }
-            if (hit != null) {
-                val rect = android.graphics.Rect()
-                hit.getBoundsInScreen(rect)
-                if (!rect.isEmpty && rect.width() > 2 && rect.height() > 2) return rect
+            for (i in 0 until node.childCount) {
+                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                scan(child, depth + 1)
             }
+        }
+        scan(root, 0)
+        return best
+    }
+
+    /**
+     * Logs Tap Calibration ("Target: ... Bounds: [...] Center: [...]"), verifies bounds are
+     * non-empty and on-screen, and taps the exact real center via Accessibility gesture.
+     */
+    suspend fun tapNodeByRealBounds(resolved: ResolvedScreenNode): Boolean {
+        val freshBounds = Rect()
+        val refreshed = runCatching {
+            resolved.node.refresh()
+            resolved.node.getBoundsInScreen(freshBounds)
+            true
+        }.getOrDefault(false)
+        val useBounds = if (refreshed && isOnScreenNonEmpty(freshBounds)) freshBounds else resolved.bounds
+        val logLabel = resolved.label.ifBlank { resolved.resourceId }.ifBlank { resolved.elementType }
+        val logLine = formatTapCalibrationLog(logLabel, useBounds)
+        JarvisSystemBridge.recordTapCalibration(logLine)
+
+        if (!isOnScreenNonEmpty(useBounds)) {
+            return false
+        }
+        val tappedGesture = tapAtCoordinates(useBounds.exactCenterX(), useBounds.exactCenterY())
+        if (tappedGesture) return true
+        return runCatching { tryClickUpTree(resolved.node) }.getOrDefault(false)
+    }
+
+    /**
+     * Scrolls the active app window and waits [settleMs] (default 150ms) so node bounds settle.
+     */
+    suspend fun scrollAndSettle(forward: Boolean = true, settleMs: Long = 150L): Boolean {
+        val scrolled = scrollScreen(forward) || swipeDirection(if (forward) "down" else "up")
+        delay(settleMs.coerceAtLeast(150L))
+        return scrolled
+    }
+
+    /**
+     * Searches for [targetText]; if off-screen or missing, scrolls down, waits 150ms,
+     * and re-queries real bounds up to [maxScrolls] times.
+     */
+    suspend fun scrollUntilTargetVisible(
+        targetText: String,
+        maxScrolls: Int = 4,
+        settleMs: Long = 150L
+    ): ResolvedScreenNode? {
+        findBestVisibleNodeByTarget(targetText)?.let { return it }
+        for (i in 0 until maxScrolls) {
+            val moved = scrollAndSettle(forward = true, settleMs = settleMs)
+            if (!moved) break
+            findBestVisibleNodeByTarget(targetText)?.let { return it }
         }
         return null
+    }
+
+    /**
+     * Universal Explain element collector: gathers ANY visible UI element on screen
+     * (text, buttons, icons, images, input boxes, toggles, checkboxes, menu items, profile pics),
+     * ordered top-to-bottom.
+     */
+    fun collectAllVisibleExplainElements(maxItems: Int = 20): List<ResolvedScreenNode> {
+        val root = findApplicationRoot("") ?: rootInActiveWindow ?: return emptyList()
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels.coerceAtLeast(480)
+        val screenH = dm.heightPixels.coerceAtLeast(800)
+        val minSizePx = (14f * dm.density).toInt()
+        val rect = Rect()
+        val collected = mutableListOf<ResolvedScreenNode>()
+        val seenKeys = mutableSetOf<String>()
+
+        fun scan(node: AccessibilityNodeInfo, depth: Int) {
+            if (depth > 16 || collected.size >= maxItems * 3) return
+            runCatching {
+                if (!node.isVisibleToUser) return@runCatching
+                val text = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val resId = node.viewIdResourceName.orEmpty().substringAfterLast('/')
+                val cls = node.className?.toString().orEmpty()
+                val clsLower = cls.lowercase(Locale.US)
+                val parentClickable = runCatching { node.parent?.isClickable == true }.getOrDefault(false)
+                val isImageLike = clsLower.contains("image")
+                val isInteractive = node.isClickable || node.isEditable || node.isCheckable ||
+                    clsLower.contains("switch") || clsLower.contains("toggle") || clsLower.contains("button")
+                val hasContent = text.isNotEmpty() || desc.isNotEmpty() || (isImageLike && resId.isNotEmpty())
+                if (!hasContent && !isInteractive) return@runCatching
+
+                node.getBoundsInScreen(rect)
+                if (!isOnScreenNonEmpty(rect)) return@runCatching
+                if (rect.width() < minSizePx || rect.height() < minSizePx) return@runCatching
+                // Skip full-screen root containers
+                if (rect.width() >= (screenW * 0.96f).toInt() && rect.height() >= (screenH * 0.72f).toInt()) {
+                    return@runCatching
+                }
+
+                val type = classifyElementType(node, resId, desc)
+                val label = text.ifBlank { desc }.ifBlank { resId.replace('_', ' ') }.ifBlank { type }
+                    .replace(Regex("\\s+"), " ")
+                    .take(180)
+                if (label.length < 2) return@runCatching
+
+                val key = "${label.lowercase(Locale.US).take(40)}|${rect.centerX() / 24}|${rect.centerY() / 24}"
+                if (seenKeys.add(key)) {
+                    collected.add(
+                        ResolvedScreenNode(
+                            node = node,
+                            label = label,
+                            text = text,
+                            contentDescription = desc,
+                            resourceId = resId,
+                            className = cls,
+                            elementType = type,
+                            bounds = Rect(rect),
+                            isClickable = node.isClickable || parentClickable,
+                            isEditable = node.isEditable,
+                            isCheckable = node.isCheckable,
+                            score = if (isInteractive) 20 else 10
+                        )
+                    )
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                scan(child, depth + 1)
+            }
+        }
+        scan(root, 0)
+
+        val sorted = collected.sortedWith(
+            compareBy<ResolvedScreenNode> { it.bounds.top / 24 }.thenBy { it.bounds.left }
+        )
+        val deduped = mutableListOf<ResolvedScreenNode>()
+        val pad = (16f * dm.density).toInt()
+        for (item in sorted) {
+            val overlaps = deduped.any { existing ->
+                kotlin.math.abs(existing.bounds.centerY() - item.bounds.centerY()) < pad &&
+                    kotlin.math.abs(existing.bounds.centerX() - item.bounds.centerX()) < pad &&
+                    existing.label.equals(item.label, ignoreCase = true)
+            }
+            if (!overlaps) {
+                deduped.add(item)
+                if (deduped.size >= maxItems) break
+            }
+        }
+        return deduped
+    }
+
+    /**
+     * Collects all visible readable text nodes ordered strictly top-to-bottom, joined with newlines.
+     */
+    fun collectAllVisibleTextTopToBottom(maxItems: Int = 80): String {
+        val root = findApplicationRoot("") ?: rootInActiveWindow ?: return ""
+        data class TextLine(val text: String, val top: Int, val left: Int)
+        val lines = mutableListOf<TextLine>()
+        val seen = mutableSetOf<String>()
+        val rect = Rect()
+
+        fun scan(node: AccessibilityNodeInfo, depth: Int) {
+            if (depth > 18 || lines.size >= maxItems) return
+            runCatching {
+                if (!node.isVisibleToUser) return@runCatching
+                val txt = node.text?.toString()?.trim().orEmpty()
+                if (txt.isNotEmpty()) {
+                    node.getBoundsInScreen(rect)
+                    if (isOnScreenNonEmpty(rect)) {
+                        val key = "${txt.lowercase(Locale.US)}|${rect.top / 16}"
+                        if (seen.add(key)) {
+                            lines.add(TextLine(txt, rect.top, rect.left))
+                        }
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                scan(child, depth + 1)
+            }
+        }
+        scan(root, 0)
+        return lines
+            .sortedWith(compareBy<TextLine> { it.top / 16 }.thenBy { it.left })
+            .joinToString("\n") { it.text }
+            .trim()
+    }
+
+    /**
+     * Focuses the active or best visible input box using real bounds, executes ACTION_PASTE,
+     * and verifies whether text actually appeared in the box.
+     */
+    suspend fun pasteIntoFocusedOrBestInput(expectedText: String): PasteResult {
+        val root = findApplicationRoot("") ?: rootInActiveWindow
+            ?: return PasteResult(false, "No active app window found.")
+        val inputNode = runCatching {
+            root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable && it.isVisibleToUser }
+                ?: findBestMessageInputNode(root)
+                ?: findNodeMatching(root) { it.isEditable && it.isVisibleToUser && it.isEnabled }
+        }.getOrNull() ?: return PasteResult(false, "No text input box found on this screen.")
+
+        val rect = Rect()
+        runCatching { inputNode.getBoundsInScreen(rect) }
+        val beforeText = runCatching { inputNode.text?.toString().orEmpty() }.getOrDefault("")
+        val beforeLen = beforeText.length
+
+        if (isOnScreenNonEmpty(rect)) {
+            JarvisSystemBridge.recordTapCalibration(formatTapCalibrationLog("Input Box (Paste)", rect))
+            tapAtCoordinates(rect.exactCenterX(), rect.exactCenterY())
+        } else {
+            runCatching { inputNode.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+        }
+        runCatching { inputNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+        delay(150L)
+
+        val refreshedInput = runCatching {
+            val freshRoot = findApplicationRoot("") ?: rootInActiveWindow
+            freshRoot?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
+                ?: inputNode
+        }.getOrDefault(inputNode)
+
+        val pastedOk = runCatching {
+            refreshedInput.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        }.getOrDefault(false)
+        delay(180L)
+
+        runCatching { refreshedInput.refresh() }
+        val afterText = runCatching { refreshedInput.text?.toString().orEmpty() }.getOrDefault("")
+        val snippet = expectedText.trim().take(16)
+        val verified = pastedOk && (
+            afterText.length > beforeLen ||
+                (snippet.isNotBlank() && afterText.contains(snippet, ignoreCase = true))
+            )
+        return if (verified) {
+            PasteResult(true, "Pasted successfully.")
+        } else {
+            PasteResult(false, "App blocked direct paste or box did not accept text.")
+        }
+    }
+
+    /**
+     * Finds the on-screen bounding box of the best visible node matching [targetText]
+     * without clicking it. Never returns empty (0,0,0,0) or off-screen rects.
+     */
+    fun findNodeBoundsByTarget(targetText: String): android.graphics.Rect? {
+        return findBestVisibleNodeByTarget(targetText)?.bounds
     }
 
     /**

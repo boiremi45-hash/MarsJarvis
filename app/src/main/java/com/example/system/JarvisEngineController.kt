@@ -2,6 +2,8 @@ package com.example.system
 
 import android.Manifest
 import android.app.KeyguardManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -15,13 +17,21 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
 import android.util.Log
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.example.ai.AiManager
 import com.example.ai.AiResponseCacheHelper
+import com.example.ai.ClipboardCommandHelper
 import com.example.ai.ConversationMemoryHelper
 import com.example.ai.ConversationMemorySnapshot
 import com.example.ai.ConversationMemoryStore
+import com.example.ai.CopyCommandKind
+import com.example.ai.CopyCommandRequest
 import com.example.ai.DuplicateCommandGuard
+import com.example.ai.ExplainAndDoPlanner
+import com.example.ai.ExplainAndDoRequest
+import com.example.ai.ExplainControlCommand
+import com.example.ai.ExplainDoStep
 import com.example.ai.ExplainModeHelper
 import com.example.ai.ExplainRequest
 import com.example.ai.PlanStepStatus
@@ -48,6 +58,7 @@ import com.example.data.model.TaskPriority
 import com.example.data.model.UniversalCommandRun
 import com.example.data.repository.AiProviderPreference
 import com.example.data.repository.ApiKeyRepository
+import com.example.data.repository.CopyHistoryRepository
 import com.example.data.repository.FloatingOrbBackground
 import com.example.data.repository.JarvisMemoryRepository
 import com.example.data.repository.OrbBorderColorOption
@@ -90,6 +101,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.UUID
 import kotlin.coroutines.resume
 import kotlin.math.abs
@@ -112,6 +125,7 @@ class JarvisEngineController private constructor(
     private val repository = JarvisMemoryRepository(appContext)
     private val orbPreferencesRepository = OrbPreferencesRepository(appContext)
     private val conversationMemoryStore = ConversationMemoryStore(appContext)
+    private val copyHistoryRepository = CopyHistoryRepository(appContext)
     private val aiManager = AiManager.getInstance(appContext)
     private val apiKeyRepository = aiManager.apiKeyRepository
     private val deviceExecutor = DeviceControlExecutor(appContext)
@@ -158,6 +172,23 @@ class JarvisEngineController private constructor(
     private var liveShareJob: Job? = null
     private var silentScreenWatcherJob: Job? = null
     private var uiTransformJob: Job? = null
+    private var explainDoJob: Job? = null
+    @Volatile
+    private var isExplainSpotlightActive = false
+    @Volatile
+    private var activeExplainDoSteps: List<ExplainDoStep> = emptyList()
+    @Volatile
+    private var activeExplainDoIndex: Int = 0
+    @Volatile
+    private var activeExplainDoTask: String = ""
+    @Volatile
+    private var waitingForFinalUserTap: Boolean = false
+    @Volatile
+    private var pendingFinalStepNode: JarvisAccessibilityService.ResolvedScreenNode? = null
+    @Volatile
+    private var waitingForCandidateConfirm: Boolean = false
+    @Volatile
+    private var pendingCandidateNode: JarvisAccessibilityService.ResolvedScreenNode? = null
     @Volatile
     private var isForceClosedByUser = false
     private var pendingLiveShareAfterConsent = false
@@ -226,6 +257,16 @@ class JarvisEngineController private constructor(
         scope.launch {
             autoChatManager.imageGenState.collect { imgState ->
                 _uiState.update { it.copy(imageGenState = imgState) }
+            }
+        }
+        scope.launch {
+            copyHistoryRepository.historyFlow.collect { history ->
+                _uiState.update { it.copy(copyHistory = history) }
+            }
+        }
+        scope.launch {
+            JarvisSystemBridge.requestAccessibilityPopupFlow.collect {
+                _uiState.update { it.copy(showAccessibilityRequiredPopup = true) }
             }
         }
         scope.launch {
@@ -1647,6 +1688,22 @@ class JarvisEngineController private constructor(
 
         // Interactive Smart Suggestions voice selection ("1", "option 2", "Settings", etc.)
         val suggestions = _uiState.value.screenSuggestions
+        // Live Explain / Spotlight voice controls (Next, Back, Stop, Cancel, Exit Explain, Tap it for me)
+        val explainCtrl = if (
+            isExplainSpotlightActive ||
+            explainDoJob?.isActive == true ||
+            waitingForFinalUserTap ||
+            waitingForCandidateConfirm
+        ) {
+            ExplainAndDoPlanner.parseControlCommand(rawInput)
+        } else {
+            null
+        }
+        if (explainCtrl != null) {
+            handleExplainControlCommand(explainCtrl)
+            return
+        }
+
         if (suggestions.isNotEmpty()) {
             val matchedByNumber = parseSpokenOptionIndex(lowerTrimmed)
                 ?.let { idx -> suggestions.getOrNull(idx - 1) }
@@ -1878,6 +1935,30 @@ class JarvisEngineController private constructor(
                 return@launch
             }
 
+            // Jarvis-style Copy Text to Keyboard / Clipboard
+            val copyRequest = ClipboardCommandHelper.parseCopyCommand(cleanPrompt)
+            if (copyRequest != null) {
+                handleCopyCommand(copyRequest, rawInput = cleanPrompt, source = source)
+                return@launch
+            }
+
+            // Jarvis-style Paste from Clipboard into focused/best input box
+            if (ClipboardCommandHelper.isPasteCommand(cleanPrompt)) {
+                handlePasteCommand(rawInput = cleanPrompt, source = source)
+                return@launch
+            }
+
+            // Explain & Do Mode ("Show me how to [TASK] in [APP]", "Explain how to [TASK]")
+            val explainDoRequest = ExplainAndDoPlanner.parseExplainAndDoRequest(cleanPrompt)
+            if (explainDoRequest != null) {
+                startExplainAndDoMode(
+                    request = explainDoRequest,
+                    rawInput = cleanPrompt,
+                    source = source
+                )
+                return@launch
+            }
+
             // Direct action on whatever is currently visible on the screen ("[action] on the current screen")
             val screenAction = ScreenCommandHelper.extractScreenAction(cleanPrompt, wakeWord)
             if (screenAction != null) {
@@ -1885,7 +1966,7 @@ class JarvisEngineController private constructor(
                 return@launch
             }
 
-            // Explain Mode ONLY for explicit search+explain or "explain this" on screen
+            // Universal Explain Mode for anything visible on screen (text, buttons, icons, toggles, images, etc.)
             val explainRequest = ExplainModeHelper.parseExplainRequest(cleanPrompt)
             if (explainRequest != null) {
                 runExplainMode(
@@ -2010,6 +2091,12 @@ class JarvisEngineController private constructor(
                 return@launch
             }
 
+            if (JarvisSystemBridge.getAccessibilityService() == null) {
+                notifyAccessibilityRequiredForExplain()
+                return@launch
+            }
+
+            isExplainSpotlightActive = true
             _uiState.update {
                 it.copy(
                     aiRoutingState = AiRoutingState.Processing,
@@ -2048,12 +2135,11 @@ class JarvisEngineController private constructor(
                         delay(2_200L)
                     }
 
-                    // Poll briefly for search results to finish rendering
                     if (accService != null) {
                         val waitStart = System.currentTimeMillis()
                         while (System.currentTimeMillis() - waitStart < 7_000L) {
-                            val blocksNow = accService.collectVisibleTextBlocks(10)
-                            if (blocksNow.size >= 2 && !accService.hasLoadingIndicator()) {
+                            val elsNow = accService.collectAllVisibleExplainElements(12)
+                            if (elsNow.size >= 2 && !accService.hasLoadingIndicator()) {
                                 break
                             }
                             delay(500L)
@@ -2061,12 +2147,20 @@ class JarvisEngineController private constructor(
                     }
                 }
 
-                updateLiveCaption("Thinking...")
+                updateLiveCaption("Explaining...")
                 val accService = JarvisSystemBridge.getAccessibilityService()
-                var blocks = accService?.collectVisibleTextBlocks(14).orEmpty()
-                val visibleLines = accService?.collectVisibleTextTree(40).orEmpty()
-                    .ifEmpty { blocks.map { it.text } }
+                    ?: run {
+                        notifyAccessibilityRequiredForExplain()
+                        return@launch
+                    }
+
+                // Universal collector: text, buttons, icons, inputs, toggles, images, menu items, profile pics
+                var elements = accService.collectAllVisibleExplainElements(20)
+                val visibleLines = elements.map { el ->
+                    if (el.elementType == "text") el.label else "[${el.elementType}] ${el.label}"
+                }.ifEmpty { accService.collectVisibleTextTree(40) }
                     .ifEmpty { _uiState.value.lastScreenLines }
+
                 val screenBmp = if (JarvisSystemBridge.screenCaptureReady.value || visibleLines.size < 3) {
                     visionLocator.captureCurrentScreen()
                 } else {
@@ -2080,7 +2174,7 @@ class JarvisEngineController private constructor(
                     topicHint = query.takeIf { it.isNotBlank() },
                     operatorName = operatorName
                 ).ifBlank {
-                    "I could not read enough text on the page to explain it yet."
+                    "I could not read enough content on this screen to explain it yet."
                 }
 
                 conversationMemoryStore.recordTurn(rawInput, explanation)
@@ -2102,11 +2196,7 @@ class JarvisEngineController private constructor(
                 val dm = appContext.resources.displayMetrics
                 val screenW = dm.widthPixels.toFloat().coerceAtLeast(480f)
                 val screenH = dm.heightPixels.toFloat().coerceAtLeast(800f)
-                val padX = 6f * dm.density
-                val padY = 4f * dm.density
-                val fallbackBands = listOf(0.24f, 0.39f, 0.54f, 0.67f)
-                var blockIdx = 0
-                var bandIdx = 0
+                var elIdx = 0
 
                 _uiState.update { it.copy(aiRoutingState = AiRoutingState.Idle) }
 
@@ -2114,73 +2204,75 @@ class JarvisEngineController private constructor(
                     currentCoroutineContext().ensureActive()
                     val segment = segments[i]
                     val currentSettings = _uiState.value.memory.settings
-                    val showPointer = currentSettings.showMousePointer
                     val showHighlight = currentSettings.showExplainHighlight
                     val autoScroll = currentSettings.explainAutoScroll
 
-                    val block = blocks.getOrNull(blockIdx)
-                    val (startX, startY, endX, endY) = if (block != null) {
-                        blockIdx++
-                        listOf(
-                            (block.left - padX).coerceIn(12f, screenW - 24f),
-                            (block.top - padY).coerceIn(48f, screenH - 48f),
-                            (block.right + padX).coerceIn(48f, screenW - 12f),
-                            (block.bottom + padY).coerceIn(72f, screenH - 36f)
-                        )
-                    } else {
-                        val topFrac = fallbackBands[bandIdx % fallbackBands.size]
-                        bandIdx++
-                        listOf(
-                            screenW * 0.08f,
-                            screenH * topFrac,
-                            screenW * 0.92f,
-                            screenH * (topFrac + 0.11f)
-                        )
-                    }
-
-                    if (showHighlight || showPointer) {
-                        JarvisSystemBridge.emitVisualGuide(
-                            VisualGuideCommand.DragHighlight(
-                                startX = startX,
-                                startY = startY,
-                                endX = endX,
-                                endY = endY,
-                                showPointer = showPointer,
-                                showHighlight = showHighlight
+                    val el = elements.getOrNull(elIdx)
+                    if (el != null) {
+                        elIdx++
+                        JarvisSystemBridge.setCurrentHighlightedElement(
+                            HighlightedElementInfo(
+                                text = el.text,
+                                contentDescription = el.contentDescription,
+                                label = el.label,
+                                left = el.bounds.left,
+                                top = el.bounds.top,
+                                right = el.bounds.right,
+                                bottom = el.bounds.bottom
                             )
                         )
-                        delay(180L)
+                        if (showHighlight) {
+                            val badge = if (el.elementType == "text") {
+                                "Explain ${i + 1}/${segments.size}"
+                            } else {
+                                "Explain ${i + 1}/${segments.size}: ${el.elementType.replaceFirstChar { it.uppercase() }}"
+                            }
+                            JarvisSystemBridge.emitVisualGuide(
+                                VisualGuideCommand.Spotlight(
+                                    left = el.bounds.left.toFloat(),
+                                    top = el.bounds.top.toFloat(),
+                                    right = el.bounds.right.toFloat(),
+                                    bottom = el.bounds.bottom.toFloat(),
+                                    label = badge,
+                                    dimOutside = true,
+                                    pulse = true
+                                )
+                            )
+                            delay(150L)
+                        }
+                    } else if (showHighlight) {
+                        JarvisSystemBridge.setCurrentHighlightedElement(null)
                     }
 
                     updateLiveCaption("Explaining (${i + 1}/${segments.size})...")
                     suspendCancellableCoroutine<Unit> { cont ->
                         cont.invokeOnCancellation {
                             speechManager.cancelStreamingSpeech()
-                            JarvisSystemBridge.emitVisualGuide(VisualGuideCommand.HideAll)
+                            clearExplainSpotlightImmediate()
                         }
                         speechManager.speakAndThen(segment, lockManualMicAfter = true) {
                             if (cont.isActive) cont.resume(Unit)
                         }
                     }
 
-                    if (autoScroll && accService != null && i < segments.lastIndex) {
-                        val nearBottom = block != null && block.bottom > screenH * 0.68f
-                        val exhaustedBlocks = blocks.isNotEmpty() && blockIdx >= blocks.size
-                        val exhaustedBands = blocks.isEmpty() && bandIdx % fallbackBands.size == 0
-                        if (nearBottom || exhaustedBlocks || exhaustedBands) {
+                    if (autoScroll && i < segments.lastIndex) {
+                        val nearBottom = el != null && el.bounds.bottom > screenH * 0.72f
+                        val exhausted = elements.isNotEmpty() && elIdx >= elements.size
+                        if (nearBottom || exhausted) {
                             JarvisSystemBridge.emitVisualGuide(VisualGuideCommand.HideAll)
-                            accService.scrollDownSmall()
-                            delay(480L)
-                            val refreshed = accService.collectVisibleTextBlocks(14)
+                            accService.scrollAndSettle(forward = true, settleMs = 150L)
+                            val refreshed = accService.collectAllVisibleExplainElements(20)
                             if (refreshed.isNotEmpty()) {
-                                blocks = refreshed
-                                blockIdx = (refreshed.size / 3).coerceIn(0, refreshed.lastIndex)
+                                elements = refreshed
+                                elIdx = (refreshed.size / 3).coerceIn(0, refreshed.lastIndex)
                             }
                         }
                     }
+                    // Ensure no stale highlight lingers if width collapsed
+                    if (screenW <= 0f) break
                 }
 
-                JarvisSystemBridge.emitVisualGuide(VisualGuideCommand.HideAll)
+                clearExplainSpotlightImmediate()
                 _uiState.update {
                     it.copy(
                         aiRoutingState = AiRoutingState.Idle,
@@ -2204,7 +2296,7 @@ class JarvisEngineController private constructor(
                 speakWithFollowUp(msg)
                 clearLiveCaptionSoon(msg)
             } finally {
-                JarvisSystemBridge.emitVisualGuide(VisualGuideCommand.HideAll)
+                clearExplainSpotlightImmediate()
                 if (_uiState.value.isPlanRunning) {
                     _uiState.update {
                         it.copy(
@@ -3808,64 +3900,94 @@ class JarvisEngineController private constructor(
 
         try {
             val acc = JarvisSystemBridge.getAccessibilityService()
-            val now = SystemClock.elapsedRealtime()
-            val ageMs = now - JarvisSystemBridge.lastSilentScanAtMs.value
-            val cachedNodes = if (ageMs <= 1_500L && JarvisSystemBridge.silentScreenNodes.value.isNotEmpty()) {
-                JarvisSystemBridge.silentScreenNodes.value
-            } else if (acc != null) {
-                val freshPair = withContext(Dispatchers.IO) {
-                    runCatching { acc.captureSilentScreenContext(maxNodes = 48) }
-                        .getOrElse { err ->
-                            Log.w(TAG, "captureSilentScreenContext failed: ${err.message}")
-                            "" to emptyList()
-                        }
-                }
-                if (freshPair.second.isNotEmpty()) {
-                    JarvisSystemBridge.updateSilentScreenNodes(freshPair.first, freshPair.second, SystemClock.elapsedRealtime())
-                }
-                freshPair.second
-            } else {
-                emptyList()
+            if (acc == null) {
+                notifyAccessibilityRequiredForExplain()
+                reply = "Turn ON Mars Accessibility to use Explain & Do and screen taps."
+                return
             }
 
             when (request.verb) {
                 ScreenActionVerb.SCROLL_DOWN -> {
-                    succeeded = runCatching { acc?.scrollScreen(forward = true) == true }.getOrDefault(false)
-                    reply = if (succeeded) "Scrolled down." else "Enable Accessibility to scroll the screen."
+                    succeeded = runCatching { acc.scrollAndSettle(forward = true, settleMs = 150L) }.getOrDefault(false)
+                    reply = if (succeeded) "Scrolled down." else "Could not scroll down on this screen."
                 }
                 ScreenActionVerb.SCROLL_UP -> {
-                    succeeded = runCatching { acc?.scrollScreen(forward = false) == true }.getOrDefault(false)
-                    reply = if (succeeded) "Scrolled up." else "Enable Accessibility to scroll the screen."
+                    succeeded = runCatching { acc.scrollAndSettle(forward = false, settleMs = 150L) }.getOrDefault(false)
+                    reply = if (succeeded) "Scrolled up." else "Could not scroll up on this screen."
                 }
                 ScreenActionVerb.BACK -> {
-                    succeeded = runCatching { acc?.pressBackGlobal() == true }.getOrDefault(false)
-                    reply = if (succeeded) "Went back." else "Enable Accessibility to go back."
+                    succeeded = runCatching { acc.pressBackGlobal() }.getOrDefault(false)
+                    reply = if (succeeded) "Went back." else "Could not go back right now."
                 }
                 ScreenActionVerb.TYPE -> {
-                    succeeded = runCatching { acc?.typeIntoField(request.typeValue) == true }.getOrDefault(false)
+                    succeeded = runCatching { acc.typeIntoField(request.typeValue) }.getOrDefault(false)
                     reply = if (succeeded) "Typed it on screen." else "I could not find an input field on the screen."
                 }
                 else -> {
-                    // Step 1: Instant match against the live 0.5s silent screen node map
-                    val matchIdx = runCatching { ScreenCommandHelper.findBestMatchingNodeIndex(request, cachedNodes) }.getOrNull()
-                    if (acc != null && matchIdx != null) {
-                        val node = cachedNodes[matchIdx]
+                    // Step 1: Resolve ONE real AccessibilityNodeInfo with non-empty on-screen bounds
+                    val targetCandidates = when (request.verb) {
+                        ScreenActionVerb.DISMISS_AD -> listOf("Skip ad", "Skip", "Close ad", "Close", "Dismiss", "Cancel", "X")
+                        ScreenActionVerb.PLAY -> listOf("Play", request.targetText)
+                        ScreenActionVerb.PAUSE -> listOf("Pause", request.targetText)
+                        ScreenActionVerb.CLOSE_DIALOG -> listOf("Close", "Dismiss", "Cancel", "No thanks", "Not now", "X")
+                        else -> listOf(request.targetText)
+                    }.filter { it.isNotBlank() }.distinct()
+
+                    var resolvedNode: JarvisAccessibilityService.ResolvedScreenNode? = null
+                    for (cand in targetCandidates) {
+                        resolvedNode = acc.findBestVisibleNodeByTarget(cand)
+                        if (resolvedNode != null) break
+                    }
+
+                    // If not found yet, check live silent node cache & re-resolve real node
+                    if (resolvedNode == null) {
+                        val now = SystemClock.elapsedRealtime()
+                        val ageMs = now - JarvisSystemBridge.lastSilentScanAtMs.value
+                        val cachedNodes = if (ageMs <= 1_500L && JarvisSystemBridge.silentScreenNodes.value.isNotEmpty()) {
+                            JarvisSystemBridge.silentScreenNodes.value
+                        } else {
+                            val freshPair = withContext(Dispatchers.IO) {
+                                runCatching { acc.captureSilentScreenContext(maxNodes = 48) }
+                                    .getOrDefault("" to emptyList())
+                            }
+                            if (freshPair.second.isNotEmpty()) {
+                                JarvisSystemBridge.updateSilentScreenNodes(freshPair.first, freshPair.second, SystemClock.elapsedRealtime())
+                            }
+                            freshPair.second
+                        }
+                        val matchIdx = runCatching { ScreenCommandHelper.findBestMatchingNodeIndex(request, cachedNodes) }.getOrNull()
+                        if (matchIdx != null) {
+                            val cached = cachedNodes[matchIdx]
+                            val labelHint = cached.text.ifBlank { cached.contentDescription.ifBlank { cached.label } }
+                            resolvedNode = acc.findBestVisibleNodeByTarget(labelHint)
+                        }
+                    }
+
+                    // Scroll once + 150ms settle if still missing
+                    if (resolvedNode == null && request.verb !in setOf(ScreenActionVerb.DISMISS_AD, ScreenActionVerb.CLOSE_DIALOG)) {
+                        for (cand in targetCandidates) {
+                            resolvedNode = acc.scrollUntilTargetVisible(cand, maxScrolls = 2, settleMs = 150L)
+                            if (resolvedNode != null) break
+                        }
+                    }
+
+                    if (resolvedNode != null) {
+                        // Hide fake cursor arrow during real taps; show ripple strictly at exact real bounds center
                         if (showPointer) {
                             JarvisSystemBridge.emitVisualGuide(
-                                VisualGuideCommand.MoveAndTap(node.centerX.toFloat(), node.centerY.toFloat(), true)
+                                VisualGuideCommand.MoveAndTap(
+                                    resolvedNode.bounds.exactCenterX(),
+                                    resolvedNode.bounds.exactCenterY(),
+                                    showPointer = false
+                                )
                             )
-                            delay(180L)
                         }
                         succeeded = runCatching {
-                            acc.tapAtCoordinates(node.centerX.toFloat(), node.centerY.toFloat())
+                            acc.tapNodeByRealBounds(resolvedNode)
                         }.getOrElse { e ->
                             if (e is CancellationException) throw e
-                            Log.w(TAG, "tapAtCoordinates failed: ${e.message}")
+                            Log.w(TAG, "tapNodeByRealBounds failed: ${e.message}")
                             false
-                        }
-                        if (!succeeded) {
-                            val fallbackLabel = node.text.ifBlank { node.contentDescription.ifBlank { node.label } }
-                            succeeded = runCatching { acc.clickNodeByTarget(fallbackLabel) }.getOrDefault(false)
                         }
                         if (succeeded) {
                             reply = when (request.verb) {
@@ -3878,58 +4000,27 @@ class JarvisEngineController private constructor(
                         }
                     }
 
-                    // Step 2: Vision fallback with recent silent screen node context (never announces "checking the screen")
+                    // Never guess random coordinates! Only report clearly if real node wasn't found.
                     if (!succeeded) {
-                        val contextTrace = ScreenCommandHelper.formatSilentContextForPrompt(cachedNodes)
-                        val targetDesc = when (request.verb) {
-                            ScreenActionVerb.DISMISS_AD -> "Skip Ad, Close Ad, X, Dismiss, or Cancel button for the active advertisement"
-                            ScreenActionVerb.PLAY -> "Play button or video play icon"
-                            ScreenActionVerb.PAUSE -> "Pause button"
-                            ScreenActionVerb.CLOSE_DIALOG -> "Close, X, Dismiss, or Cancel button on the popup/dialog"
-                            else -> request.targetText
-                        }
-                        val vision = try {
-                            visionLocator.findElementOnScreen(
-                                targetDescription = targetDesc,
-                                actionVerb = request.actionText,
-                                executionTrace = contextTrace
-                            )
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            Log.w(TAG, "visionLocator.findElementOnScreen failed: ${e.message}", e)
-                            null
-                        }
-                        if (vision != null && vision.found && acc != null) {
-                            if (showPointer) {
-                                JarvisSystemBridge.emitVisualGuide(
-                                    VisualGuideCommand.MoveAndTap(vision.xPx.toFloat(), vision.yPx.toFloat(), true)
+                        val closest = acc.findClosestMatchingNode(request.targetText)
+                        if (closest != null) {
+                            pendingCandidateNode = closest
+                            waitingForCandidateConfirm = true
+                            isExplainSpotlightActive = true
+                            JarvisSystemBridge.emitVisualGuide(
+                                VisualGuideCommand.Spotlight(
+                                    left = closest.bounds.left.toFloat(),
+                                    top = closest.bounds.top.toFloat(),
+                                    right = closest.bounds.right.toFloat(),
+                                    bottom = closest.bounds.bottom.toFloat(),
+                                    label = "Is it this one? (${closest.label})",
+                                    dimOutside = true,
+                                    pulse = true
                                 )
-                                delay(180L)
-                            }
-                            succeeded = runCatching {
-                                acc.tapAtCoordinates(vision.xPx.toFloat(), vision.yPx.toFloat())
-                            }.getOrElse { e ->
-                                if (e is CancellationException) throw e
-                                Log.w(TAG, "Vision tapAtCoordinates failed: ${e.message}")
-                                false
-                            }
-                            if (succeeded) {
-                                reply = when (request.verb) {
-                                    ScreenActionVerb.DISMISS_AD -> "Ad closed."
-                                    ScreenActionVerb.PLAY -> "Playing."
-                                    ScreenActionVerb.PAUSE -> "Paused."
-                                    ScreenActionVerb.CLOSE_DIALOG -> "Closed."
-                                    else -> "Done."
-                                }
-                            }
-                        }
-                        if (!succeeded) {
-                            reply = when {
-                                acc == null -> "Please enable Accessibility for Mars so I can tap on the screen."
-                                vision != null && !vision.errorMessage.isNullOrBlank() -> vision.errorMessage
-                                else -> "I could not find ${request.targetText} on the screen."
-                            }
+                            )
+                            reply = "I can't find ${request.targetText} on this screen. Is it this one?"
+                        } else {
+                            reply = "I can't find ${request.targetText} on this screen."
                         }
                     }
                 }
@@ -3941,9 +4032,9 @@ class JarvisEngineController private constructor(
             reply = "I could not complete that screen action right now."
         }
 
-        if (showPointer && succeeded) {
+        if (showPointer && succeeded && !waitingForCandidateConfirm) {
             scope.launch {
-                delay(450L)
+                delay(420L)
                 JarvisSystemBridge.emitVisualGuide(VisualGuideCommand.HideAll)
             }
         }
@@ -4209,6 +4300,615 @@ class JarvisEngineController private constructor(
             )
         }
         showBanner("Default Mars Gold UI restored.")
+    }
+
+    // =========================================================================
+    // Explain & Do Mode + Accessibility Popup + Copy/Paste to Keyboard
+    // =========================================================================
+
+    fun dismissAccessibilityPopup() {
+        _uiState.update { it.copy(showAccessibilityRequiredPopup = false) }
+    }
+
+    private fun notifyAccessibilityRequiredForExplain() {
+        val msg = "Turn ON Mars Accessibility to use Explain & Do"
+        _uiState.update {
+            it.copy(
+                showAccessibilityRequiredPopup = true,
+                aiRoutingState = AiRoutingState.Idle,
+                isPlanRunning = false,
+                lastSpokenResponse = msg
+            )
+        }
+        JarvisSystemBridge.emitRequestAccessibilityPopup()
+        showBanner(msg)
+        speechManager.speak(msg)
+        clearLiveCaptionSoon(msg)
+    }
+
+    private fun clearExplainSpotlightImmediate() {
+        isExplainSpotlightActive = false
+        waitingForFinalUserTap = false
+        pendingFinalStepNode = null
+        waitingForCandidateConfirm = false
+        pendingCandidateNode = null
+        JarvisSystemBridge.setCurrentHighlightedElement(null)
+        JarvisSystemBridge.emitVisualGuide(VisualGuideCommand.HideAll)
+    }
+
+    private fun handleExplainControlCommand(cmd: ExplainControlCommand) {
+        when (cmd) {
+            ExplainControlCommand.STOP -> {
+                explainDoJob?.cancel()
+                planExecutionJob?.cancel()
+                speechManager.cancelStreamingSpeech()
+                activeExplainDoSteps = emptyList()
+                activeExplainDoIndex = 0
+                activeExplainDoTask = ""
+                clearExplainSpotlightImmediate()
+                val msg = "Exited Explain Mode."
+                _uiState.update {
+                    it.copy(
+                        isPlanRunning = false,
+                        aiRoutingState = AiRoutingState.Idle,
+                        lastSpokenResponse = msg
+                    )
+                }
+                speechManager.speak(msg)
+                clearLiveCaptionSoon(msg)
+            }
+            ExplainControlCommand.TAP_IT_FOR_ME -> {
+                val acc = JarvisSystemBridge.getAccessibilityService()
+                val targetNode = pendingFinalStepNode ?: pendingCandidateNode
+                if (acc == null) {
+                    notifyAccessibilityRequiredForExplain()
+                    return
+                }
+                if (targetNode != null) {
+                    clearExplainSpotlightImmediate()
+                    scope.launch {
+                        val tapped = acc.tapNodeByRealBounds(targetNode)
+                        val msg = if (tapped) "Tapped ${targetNode.label}." else "Could not tap ${targetNode.label}."
+                        showBanner(msg)
+                        speechManager.speak(msg)
+                        clearLiveCaptionSoon(msg)
+                    }
+                }
+            }
+            ExplainControlCommand.YES_THAT_ONE -> {
+                val candidate = pendingCandidateNode
+                val acc = JarvisSystemBridge.getAccessibilityService()
+                if (candidate != null && acc != null) {
+                    waitingForCandidateConfirm = false
+                    pendingCandidateNode = null
+                    clearExplainSpotlightImmediate()
+                    scope.launch {
+                        val tapped = acc.tapNodeByRealBounds(candidate)
+                        if (tapped && activeExplainDoSteps.isNotEmpty() && activeExplainDoIndex < activeExplainDoSteps.lastIndex) {
+                            delay(800L)
+                            activeExplainDoIndex++
+                            runExplainDoFromIndex(activeExplainDoIndex)
+                        } else {
+                            val msg = if (tapped) "Tapped ${candidate.label}." else "Could not tap ${candidate.label}."
+                            showBanner(msg)
+                            speechManager.speak(msg)
+                            clearLiveCaptionSoon(msg)
+                        }
+                    }
+                }
+            }
+            ExplainControlCommand.NO_NOT_THAT -> {
+                waitingForCandidateConfirm = false
+                pendingCandidateNode = null
+                clearExplainSpotlightImmediate()
+                val msg = "Okay, I did not tap it. Tell me which button to highlight or say Stop."
+                showBanner(msg)
+                speechManager.speak(msg)
+                clearLiveCaptionSoon(msg)
+            }
+            ExplainControlCommand.NEXT -> {
+                if (activeExplainDoSteps.isNotEmpty() && activeExplainDoIndex < activeExplainDoSteps.lastIndex) {
+                    activeExplainDoIndex++
+                    runExplainDoFromIndex(activeExplainDoIndex)
+                }
+            }
+            ExplainControlCommand.BACK -> {
+                if (activeExplainDoSteps.isNotEmpty() && activeExplainDoIndex > 0) {
+                    activeExplainDoIndex--
+                    runExplainDoFromIndex(activeExplainDoIndex)
+                } else {
+                    JarvisSystemBridge.getAccessibilityService()?.pressBackGlobal()
+                }
+            }
+        }
+    }
+
+    private fun startExplainAndDoMode(
+        request: ExplainAndDoRequest,
+        rawInput: String,
+        source: String
+    ) {
+        if (JarvisSystemBridge.getAccessibilityService() == null) {
+            notifyAccessibilityRequiredForExplain()
+            return
+        }
+        explainDoJob?.cancel()
+        planExecutionJob?.cancel()
+        explainDoJob = scope.launch {
+            isExplainSpotlightActive = true
+            waitingForFinalUserTap = false
+            waitingForCandidateConfirm = false
+            pendingFinalStepNode = null
+            pendingCandidateNode = null
+            activeExplainDoTask = request.taskDescription
+            updateLiveCaption("Planning steps...")
+
+            val activePkg = JarvisSystemBridge.activeScreenPackage.value
+            val offlineSteps = ExplainAndDoPlanner.buildOfflineTaskGuideSteps(
+                taskDescription = request.taskDescription,
+                appHint = request.appHint,
+                activePackage = activePkg
+            )
+            val plannedSteps = offlineSteps ?: generateAiExplainDoSteps(request)
+            if (plannedSteps.isEmpty()) {
+                clearExplainSpotlightImmediate()
+                val msg = "I could not build steps for ${request.taskDescription}."
+                showBanner(msg)
+                speechManager.speak(msg)
+                clearLiveCaptionSoon(msg)
+                return@launch
+            }
+
+            activeExplainDoSteps = plannedSteps
+            activeExplainDoIndex = 0
+
+            val summary = "Showing you how to ${request.taskDescription}."
+            conversationMemoryStore.recordTurn(rawInput, summary)
+            persistCommandResult(
+                rawInput = rawInput,
+                source = "$source (Explain & Do)",
+                intentName = "EXPLAIN_AND_DO",
+                spokenResponse = summary,
+                updatedMemory = _uiState.value.memory,
+                navigateTo = null,
+                noteSearchQuery = null,
+                useFollowUp = false,
+                suppressSpeech = true
+            )
+
+            // If user explicitly named another app not currently open, open it first
+            val hintApp = request.appHint?.trim().orEmpty()
+            if (hintApp.isNotBlank() && !activePkg.contains(hintApp.replace(" ", ""), ignoreCase = true)) {
+                val opened = deviceExecutor.openAppByName(hintApp).success
+                if (opened) delay(1_100L)
+            }
+
+            runExplainDoFromIndex(0)
+        }
+    }
+
+    private fun runExplainDoFromIndex(startIndex: Int) {
+        explainDoJob?.cancel()
+        explainDoJob = scope.launch {
+            val acc = JarvisSystemBridge.getAccessibilityService()
+                ?: run {
+                    notifyAccessibilityRequiredForExplain()
+                    return@launch
+                }
+            val steps = activeExplainDoSteps
+            if (steps.isEmpty()) {
+                clearExplainSpotlightImmediate()
+                return@launch
+            }
+            isExplainSpotlightActive = true
+
+            for (idx in startIndex until steps.size) {
+                currentCoroutineContext().ensureActive()
+                activeExplainDoIndex = idx
+                val step = steps[idx]
+                val isLast = idx == steps.lastIndex || step.isLastStep ||
+                    (idx == steps.lastIndex && ExplainAndDoPlanner.isFinalConfirmOrDestructiveStep(step.stepTitle, activeExplainDoTask))
+
+                val candidates = buildList {
+                    if (step.useChatHeaderTitle) {
+                        val headerTitle = runCatching {
+                            acc.getActiveChatHeaderInfo(JarvisSystemBridge.activeScreenPackage.value)?.chatTitle
+                        }.getOrNull().orEmpty()
+                        if (headerTitle.isNotBlank()) add(headerTitle)
+                    }
+                    addAll(step.targetCandidates)
+                }.distinct()
+
+                var resolved: JarvisAccessibilityService.ResolvedScreenNode? = null
+                for (cand in candidates) {
+                    resolved = acc.findBestVisibleNodeByTarget(cand)
+                    if (resolved != null) break
+                }
+                if (resolved == null && step.scrollIfMissing) {
+                    for (cand in candidates) {
+                        resolved = acc.scrollUntilTargetVisible(cand, maxScrolls = 3, settleMs = 150L)
+                        if (resolved != null) break
+                    }
+                }
+
+                if (resolved == null) {
+                    // NEVER guess a tap! Highlight closest match and ask the user.
+                    val fallbackQuery = candidates.firstOrNull { it.isNotBlank() } ?: step.stepTitle
+                    val closest = acc.findClosestMatchingNode(fallbackQuery)
+                    if (closest != null) {
+                        pendingCandidateNode = closest
+                        waitingForCandidateConfirm = true
+                        JarvisSystemBridge.setCurrentHighlightedElement(
+                            HighlightedElementInfo(
+                                text = closest.text,
+                                contentDescription = closest.contentDescription,
+                                label = closest.label,
+                                left = closest.bounds.left,
+                                top = closest.bounds.top,
+                                right = closest.bounds.right,
+                                bottom = closest.bounds.bottom
+                            )
+                        )
+                        JarvisSystemBridge.emitVisualGuide(
+                            VisualGuideCommand.Spotlight(
+                                left = closest.bounds.left.toFloat(),
+                                top = closest.bounds.top.toFloat(),
+                                right = closest.bounds.right.toFloat(),
+                                bottom = closest.bounds.bottom.toFloat(),
+                                label = "Is it this one? (${closest.label})",
+                                dimOutside = true,
+                                pulse = true
+                            )
+                        )
+                        val ask = "I can't find ${step.stepTitle} on this screen. Is it this one?"
+                        updateLiveCaption(ask)
+                        speechManager.speak(ask)
+                    } else {
+                        clearExplainSpotlightImmediate()
+                        val ask = "I can't find ${step.stepTitle} on this screen. Open the right page and try again."
+                        showBanner(ask)
+                        speechManager.speak(ask)
+                        clearLiveCaptionSoon(ask)
+                    }
+                    return@launch
+                }
+
+                val label = ExplainAndDoPlanner.formatStepLabel(
+                    stepNumber = idx + 1,
+                    totalSteps = steps.size,
+                    stepTitle = step.stepTitle,
+                    isLastStep = isLast
+                )
+                JarvisSystemBridge.setCurrentHighlightedElement(
+                    HighlightedElementInfo(
+                        text = resolved.text,
+                        contentDescription = resolved.contentDescription,
+                        label = resolved.label,
+                        left = resolved.bounds.left,
+                        top = resolved.bounds.top,
+                        right = resolved.bounds.right,
+                        bottom = resolved.bounds.bottom
+                    )
+                )
+                JarvisSystemBridge.emitVisualGuide(
+                    VisualGuideCommand.Spotlight(
+                        left = resolved.bounds.left.toFloat(),
+                        top = resolved.bounds.top.toFloat(),
+                        right = resolved.bounds.right.toFloat(),
+                        bottom = resolved.bounds.bottom.toFloat(),
+                        label = label,
+                        dimOutside = true,
+                        pulse = true
+                    )
+                )
+                updateLiveCaption(label)
+
+                if (isLast) {
+                    // Safety rule: Keep spotlight & dim ON, do NOT auto-tap final destructive/confirm step!
+                    waitingForFinalUserTap = true
+                    pendingFinalStepNode = resolved
+                    val prompt = step.spokenInstruction.ifBlank {
+                        "Last step: tap ${resolved.label} here. I will not tap it for you."
+                    }
+                    speechManager.speak(prompt)
+                    return@launch
+                } else {
+                    // Show spotlight for 1.2s, tap exact real bounds center, remove dim immediately, wait 800ms
+                    speechManager.speak(step.spokenInstruction)
+                    delay(1_200L)
+                    val tapped = acc.tapNodeByRealBounds(resolved)
+                    JarvisSystemBridge.emitVisualGuide(VisualGuideCommand.HideAll)
+                    if (!tapped) {
+                        val msg = "Could not tap ${resolved.label}. Tap it yourself and say Next."
+                        updateLiveCaption(msg)
+                        speechManager.speak(msg)
+                        return@launch
+                    }
+                    delay(800L)
+                }
+            }
+            clearExplainSpotlightImmediate()
+        }
+    }
+
+    private suspend fun generateAiExplainDoSteps(request: ExplainAndDoRequest): List<ExplainDoStep> {
+        return runCatching {
+            val acc = JarvisSystemBridge.getAccessibilityService()
+            val visibleSummary = acc?.collectAllVisibleExplainElements(20)
+                ?.joinToString("\n") { "- [${it.elementType}] ${it.label}" }
+                .orEmpty()
+            val sys = """
+                You are Mars Jarvis planning a visual step-by-step UI walkthrough.
+                Return ONLY a valid JSON array of 2 to 5 steps (no markdown, no explanation):
+                [{"title":"Tap Settings","targets":["Settings","More options"],"instruction":"Tap Settings to open options.","isLastStep":false}]
+                The final step MUST have "isLastStep": true.
+                Speak in simple default English.
+            """.trimIndent()
+            val user = """
+                Task: ${request.taskDescription}
+                App hint: ${request.appHint ?: JarvisSystemBridge.activeScreenPackage.value}
+                Currently visible elements:
+                $visibleSummary
+            """.trimIndent()
+            val raw = aiManager.generateWithProviderRouting(
+                systemPrompt = sys,
+                userMessage = user,
+                responseMimeType = "application/json",
+                maxTokens = 700
+            )
+            val clean = raw.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+            val arr = JSONArray(clean)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val title = obj.optString("title").trim()
+                    val targetsArr = obj.optJSONArray("targets")
+                    val targets = buildList {
+                        if (targetsArr != null) {
+                            for (j in 0 until targetsArr.length()) {
+                                val t = targetsArr.optString(j).trim()
+                                if (t.isNotBlank()) add(t)
+                            }
+                        }
+                        if (isEmpty() && title.isNotBlank()) add(title.removePrefix("Tap ").trim())
+                    }
+                    if (title.isNotBlank() && targets.isNotEmpty()) {
+                        add(
+                            ExplainDoStep(
+                                stepTitle = title,
+                                targetCandidates = targets,
+                                spokenInstruction = obj.optString("instruction", title),
+                                isLastStep = obj.optBoolean("isLastStep", i == arr.length() - 1)
+                            )
+                        )
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun copyTextToClipboard(
+        text: String,
+        highlightBounds: android.graphics.Rect? = null,
+        showToast: Boolean = true,
+        announceInChat: Boolean = false,
+        rawInputForChat: String = "Copy"
+    ): Boolean {
+        val clean = text.trim()
+        if (clean.isBlank()) {
+            val emptyMsg = "I didn't find anything to copy. Tell me what to copy or highlight it."
+            showBanner(emptyMsg)
+            if (announceInChat) {
+                speechManager.speak(emptyMsg)
+                clearLiveCaptionSoon(emptyMsg)
+            }
+            return false
+        }
+
+        val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            ?: return false
+        cm.setPrimaryClip(ClipData.newPlainText("Mars", clean))
+
+        scope.launch {
+            copyHistoryRepository.addEntry(clean)
+        }
+
+        if (showToast) {
+            Toast.makeText(appContext, "Copied \u2705", Toast.LENGTH_SHORT).show()
+        }
+        JarvisSystemBridge.emitVisualGuide(
+            VisualGuideCommand.ShowCopiedPill(text = "Copied \u2705", durationMs = 1_500L)
+        )
+        if (highlightBounds != null && !highlightBounds.isEmpty) {
+            JarvisSystemBridge.emitVisualGuide(
+                VisualGuideCommand.Spotlight(
+                    left = highlightBounds.left.toFloat(),
+                    top = highlightBounds.top.toFloat(),
+                    right = highlightBounds.right.toFloat(),
+                    bottom = highlightBounds.bottom.toFloat(),
+                    label = "Copied",
+                    dimOutside = false,
+                    pulse = false,
+                    autoHideMs = 1_200L
+                )
+            )
+        }
+
+        val confirmMsg = ClipboardCommandHelper.formatCopiedConfirmation(clean)
+        showBanner(confirmMsg)
+        if (announceInChat) {
+            scope.launch {
+                persistCommandResult(
+                    rawInput = rawInputForChat,
+                    source = "CLIPBOARD",
+                    intentName = "COPY_TO_CLIPBOARD",
+                    spokenResponse = confirmMsg,
+                    updatedMemory = _uiState.value.memory,
+                    navigateTo = null,
+                    noteSearchQuery = null,
+                    useFollowUp = false,
+                    suppressSpeech = true
+                )
+            }
+            speechManager.speak("Copied. Now paste anywhere.")
+            finishLiveCaption("Copied \u2705")
+        }
+        return true
+    }
+
+    fun clearCopyHistory() {
+        scope.launch {
+            copyHistoryRepository.clearHistory()
+            showBanner("Copy history cleared.")
+        }
+    }
+
+    private fun handleCopyCommand(
+        req: CopyCommandRequest,
+        rawInput: String,
+        source: String
+    ) {
+        val acc = JarvisSystemBridge.getAccessibilityService()
+        val highlighted = JarvisSystemBridge.currentHighlightedElement.value
+        val lastMarsReply = _uiState.value.memory.conversations
+            .firstOrNull { it.response.isNotBlank() }
+            ?.response
+            ?.trim()
+            .orEmpty()
+            .ifBlank { _uiState.value.lastSpokenResponse.trim() }
+            .removePrefix("Mars:")
+            .trim()
+
+        var textToCopy = ""
+        var highlightRect: android.graphics.Rect? = null
+
+        when (req.kind) {
+            CopyCommandKind.SPECIFIC_TEXT -> {
+                textToCopy = req.specificText
+            }
+            CopyCommandKind.HIGHLIGHTED_OR_LAST_REPLY -> {
+                if (highlighted != null && highlighted.copyableText.isNotBlank()) {
+                    textToCopy = highlighted.copyableText
+                    highlightRect = android.graphics.Rect(
+                        highlighted.left,
+                        highlighted.top,
+                        highlighted.right,
+                        highlighted.bottom
+                    )
+                } else {
+                    textToCopy = lastMarsReply
+                }
+            }
+            CopyCommandKind.LAST_REPLY -> {
+                textToCopy = lastMarsReply
+            }
+            CopyCommandKind.SCREEN_ALL_TEXT -> {
+                if (acc == null) {
+                    notifyAccessibilityRequiredForExplain()
+                    return
+                }
+                textToCopy = acc.collectAllVisibleTextTopToBottom()
+            }
+            CopyCommandKind.CODE -> {
+                val src = highlighted?.copyableText.orEmpty().ifBlank { lastMarsReply }
+                textToCopy = ClipboardCommandHelper.extractCodeBlock(src)
+                    ?: ClipboardCommandHelper.extractCodeBlock(lastMarsReply)
+                    .orEmpty()
+            }
+            CopyCommandKind.LINK -> {
+                val src = highlighted?.copyableText.orEmpty().ifBlank { lastMarsReply }
+                textToCopy = ClipboardCommandHelper.extractUrl(src)
+                    ?: ClipboardCommandHelper.extractUrl(lastMarsReply)
+                    ?: acc?.collectAllVisibleTextTopToBottom()?.let { ClipboardCommandHelper.extractUrl(it) }
+                    .orEmpty()
+            }
+            CopyCommandKind.NUMBER -> {
+                val src = highlighted?.copyableText.orEmpty().ifBlank { lastMarsReply }
+                textToCopy = ClipboardCommandHelper.extractPhoneOrNumber(src)
+                    ?: ClipboardCommandHelper.extractPhoneOrNumber(lastMarsReply)
+                    ?: acc?.collectAllVisibleTextTopToBottom()?.let { ClipboardCommandHelper.extractPhoneOrNumber(it) }
+                    .orEmpty()
+            }
+            CopyCommandKind.PASSWORD -> {
+                val src = highlighted?.copyableText.orEmpty().ifBlank { lastMarsReply }
+                textToCopy = ClipboardCommandHelper.extractPassword(src)
+                    ?: ClipboardCommandHelper.extractPassword(lastMarsReply)
+                    .orEmpty()
+            }
+        }
+
+        if (textToCopy.isBlank()) {
+            val emptyMsg = "I didn't find anything to copy. Tell me what to copy or highlight it."
+            scope.launch {
+                persistCommandResult(
+                    rawInput = rawInput,
+                    source = source,
+                    intentName = "COPY_EMPTY",
+                    spokenResponse = emptyMsg,
+                    updatedMemory = _uiState.value.memory,
+                    navigateTo = null,
+                    noteSearchQuery = null,
+                    useFollowUp = false,
+                    suppressSpeech = true
+                )
+            }
+            showBanner(emptyMsg)
+            speechManager.speak(emptyMsg)
+            clearLiveCaptionSoon(emptyMsg)
+            return
+        }
+
+        copyTextToClipboard(
+            text = textToCopy,
+            highlightBounds = highlightRect,
+            showToast = true,
+            announceInChat = true,
+            rawInputForChat = rawInput
+        )
+    }
+
+    private suspend fun handlePasteCommand(rawInput: String, source: String) {
+        val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val clipText = cm?.primaryClip?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)
+            ?.coerceToText(appContext)
+            ?.toString()
+            .orEmpty()
+
+        if (clipText.isBlank()) {
+            val empty = "Your clipboard is empty. Copy something first."
+            showBanner(empty)
+            speechManager.speak(empty)
+            clearLiveCaptionSoon(empty)
+            return
+        }
+
+        val acc = JarvisSystemBridge.getAccessibilityService()
+        if (acc == null) {
+            notifyAccessibilityRequiredForExplain()
+            return
+        }
+
+        val result = acc.pasteIntoFocusedOrBestInput(clipText)
+        val reply = if (result.success) {
+            "Pasted \u2705"
+        } else {
+            "I copied it, long-press the box and tap Paste."
+        }
+        persistCommandResult(
+            rawInput = rawInput,
+            source = source,
+            intentName = "PASTE_FROM_CLIPBOARD",
+            spokenResponse = reply,
+            updatedMemory = _uiState.value.memory,
+            navigateTo = null,
+            noteSearchQuery = null,
+            useFollowUp = false,
+            suppressSpeech = true
+        )
+        showBanner(reply)
+        speechManager.speak(if (result.success) "Pasted." else "I copied it, long-press the box and tap Paste.")
+        finishLiveCaption(reply)
     }
 
     companion object {

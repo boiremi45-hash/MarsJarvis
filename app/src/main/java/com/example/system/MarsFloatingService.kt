@@ -846,9 +846,15 @@ class MarsFloatingService : Service() {
             overlayWindowType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
-        )
+        ).apply {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         return runCatching {
             windowManager.addView(view, params)
             visualGuideView = view
@@ -859,8 +865,11 @@ class MarsFloatingService : Service() {
     private fun handleVisualGuideCommand(command: VisualGuideCommand) {
         when (command) {
             is VisualGuideCommand.MoveAndTap -> {
-                if (!command.showPointer) return
-                ensureVisualGuideView()?.moveAndTap(command.x, command.y, showPointer = true)
+                ensureVisualGuideView()?.moveAndTap(
+                    command.x,
+                    command.y,
+                    showPointer = command.showPointer
+                )
             }
             is VisualGuideCommand.DragHighlight -> {
                 if (!command.showPointer && !command.showHighlight) return
@@ -871,6 +880,24 @@ class MarsFloatingService : Service() {
                     endY = command.endY,
                     showPointer = command.showPointer,
                     showHighlight = command.showHighlight
+                )
+            }
+            is VisualGuideCommand.Spotlight -> {
+                ensureVisualGuideView()?.showSpotlight(
+                    left = command.left,
+                    top = command.top,
+                    right = command.right,
+                    bottom = command.bottom,
+                    label = command.label,
+                    dimOutside = command.dimOutside,
+                    pulse = command.pulse,
+                    autoHideMs = command.autoHideMs
+                )
+            }
+            is VisualGuideCommand.ShowCopiedPill -> {
+                ensureVisualGuideView()?.showCopiedPill(
+                    text = command.text,
+                    durationMs = command.durationMs
                 )
             }
             VisualGuideCommand.HideAll -> {

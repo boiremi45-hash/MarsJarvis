@@ -63,7 +63,42 @@ sealed interface VisualGuideCommand {
         val showHighlight: Boolean = true
     ) : VisualGuideCommand
 
+    /**
+     * Game-style spotlight: dims everything outside [left..right, top..bottom] to 80% black
+     * (leaving target at 100% brightness), draws a glowing pulsing 3dp cyan rounded border,
+     * and places [label] strictly above or below the target.
+     * Set [dimOutside] = false for a crisp border-only highlight (e.g. brief copy confirmation).
+     */
+    data class Spotlight(
+        val left: Float,
+        val top: Float,
+        val right: Float,
+        val bottom: Float,
+        val label: String = "",
+        val dimOutside: Boolean = true,
+        val pulse: Boolean = true,
+        val autoHideMs: Long = 0L
+    ) : VisualGuideCommand
+
+    data class ShowCopiedPill(
+        val text: String = "Copied",
+        val durationMs: Long = 1_500L
+    ) : VisualGuideCommand
+
     data object HideAll : VisualGuideCommand
+}
+
+data class HighlightedElementInfo(
+    val text: String,
+    val contentDescription: String,
+    val label: String,
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int
+) {
+    val copyableText: String
+        get() = text.trim().ifBlank { contentDescription.trim() }.ifBlank { label.trim() }
 }
 
 object JarvisSystemBridge {
@@ -148,6 +183,28 @@ object JarvisSystemBridge {
 
     private val _closeAppSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     val closeAppSignal: SharedFlow<Unit> = _closeAppSignal.asSharedFlow()
+
+    private val _currentHighlightedElement = MutableStateFlow<HighlightedElementInfo?>(null)
+    val currentHighlightedElement: StateFlow<HighlightedElementInfo?> = _currentHighlightedElement.asStateFlow()
+
+    private val _lastTapCalibrationLog = MutableStateFlow("")
+    val lastTapCalibrationLog: StateFlow<String> = _lastTapCalibrationLog.asStateFlow()
+
+    private val _requestAccessibilityPopupFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    val requestAccessibilityPopupFlow: SharedFlow<Unit> = _requestAccessibilityPopupFlow.asSharedFlow()
+
+    fun setCurrentHighlightedElement(info: HighlightedElementInfo?) {
+        _currentHighlightedElement.value = info
+    }
+
+    fun recordTapCalibration(logLine: String) {
+        _lastTapCalibrationLog.value = logLine
+        android.util.Log.d("MarsTapCalibration", logLine)
+    }
+
+    fun emitRequestAccessibilityPopup() {
+        _requestAccessibilityPopupFlow.tryEmit(Unit)
+    }
 
     fun updateSilentScreenNodes(
         packageName: String,

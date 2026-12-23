@@ -29,6 +29,8 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AddTask
 import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.GraphicEq
@@ -72,6 +74,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.ai.ClipboardCommandHelper
 import com.example.ai.ScreenSuggestionOption
 import com.example.ai.SuggestedReplyOption
 import com.example.ai.ImageGenUiState
@@ -135,6 +138,7 @@ fun HomeScreen(
     onStopAutoChat: () -> Unit = {},
     onClearAutoChatDebugLog: () -> Unit = {},
     onDismissImageGen: () -> Unit = {},
+    onCopyText: (String) -> Unit = {},
     onOpenDrawer: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -477,20 +481,69 @@ fun HomeScreen(
                     AiRoutingState.Idle -> {
                         val liveStatus = uiState.partialTranscript.ifBlank { uiState.lastSpokenResponse }
                         if (liveStatus.isNotBlank() && liveStatus != "Hello! I am Mars. How may I assist you today?") {
+                            val lastMarsFull = uiState.lastSpokenResponse.trim()
+                            val codeBlock = ClipboardCommandHelper.extractCodeBlock(lastMarsFull)
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
                                 color = HudGlassPanel,
                                 border = BorderStroke(1.dp, HudBorderMuted),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text(
-                                    text = liveStatus,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = TextPrimary,
-                                    maxLines = 3,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                                )
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                                ) {
+                                    Text(
+                                        text = liveStatus,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = TextPrimary,
+                                        maxLines = 4,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (uiState.partialTranscript.isBlank() && lastMarsFull.isNotBlank()) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(top = 4.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            TextButton(
+                                                onClick = { onCopyText(lastMarsFull) },
+                                                modifier = Modifier
+                                                    .minimumInteractiveComponentSize()
+                                                    .testTag("home_copy_reply_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.ContentCopy,
+                                                    contentDescription = "Copy Mars reply",
+                                                    tint = GoldPrimary,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                Spacer(modifier = Modifier.size(4.dp))
+                                                Text("Copy", color = GoldPrimary, style = MaterialTheme.typography.labelMedium)
+                                            }
+                                            if (!codeBlock.isNullOrBlank()) {
+                                                TextButton(
+                                                    onClick = { onCopyText(codeBlock) },
+                                                    modifier = Modifier
+                                                        .minimumInteractiveComponentSize()
+                                                        .testTag("home_copy_code_button")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.Code,
+                                                        contentDescription = "Copy code block",
+                                                        tint = OrbEmerald,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.size(4.dp))
+                                                    Text("Copy Code", color = OrbEmerald, style = MaterialTheme.typography.labelMedium)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

@@ -1013,6 +1013,35 @@ private fun JarvisSectionContent(
     onOpenDrawer: (() -> Unit)?,
     modifier: Modifier = Modifier
 ) {
+    if (uiState.showAccessibilityRequiredPopup) {
+        AlertDialog(
+            onDismissRequest = viewModel::dismissAccessibilityPopup,
+            title = { Text("Turn ON Mars Accessibility") },
+            text = {
+                Text("Turn ON Mars Accessibility to use Explain & Do, screen spotlight highlighting, accurate tapping, and paste.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.dismissAccessibilityPopup()
+                        viewModel.openSettingsPanel("accessibility")
+                    },
+                    modifier = Modifier.testTag("open_accessibility_popup_button")
+                ) {
+                    Text("Open Settings")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = viewModel::dismissAccessibilityPopup,
+                    modifier = Modifier.testTag("dismiss_accessibility_popup_button")
+                ) {
+                    Text("Not now")
+                }
+            }
+        )
+    }
+
     Crossfade(
         targetState = uiState.activeSection,
         label = "section_crossfade",
@@ -1044,6 +1073,7 @@ private fun JarvisSectionContent(
                 onStopAutoChat = viewModel::stopAutoChat,
                 onClearAutoChatDebugLog = viewModel::clearAutoChatDebugLog,
                 onDismissImageGen = viewModel::dismissImageGenState,
+                onCopyText = { text -> viewModel.copyTextToClipboard(text) },
                 onOpenDrawer = onOpenDrawer
             )
 
@@ -1083,7 +1113,8 @@ private fun JarvisSectionContent(
                 onLearnFromVideo = viewModel::learnCommandFromVideo,
                 onRunLearnedSkill = viewModel::executeLearnedSkill,
                 onDeleteLearnedSkill = viewModel::deleteLearnedSkill,
-                onClearVideoLearningError = viewModel::clearVideoLearningError
+                onClearVideoLearningError = viewModel::clearVideoLearningError,
+                onCopyText = { text -> viewModel.copyTextToClipboard(text) }
             )
 
             AppSection.TASKS -> TasksScreen(
@@ -1118,7 +1149,8 @@ private fun JarvisSectionContent(
                 onClearHistory = viewModel::clearConversations,
                 onRequestAudioPermission = onRequestAudioPermission,
                 onStopAutoChat = viewModel::stopAutoChat,
-                onClearAutoChatDebugLog = viewModel::clearAutoChatDebugLog
+                onClearAutoChatDebugLog = viewModel::clearAutoChatDebugLog,
+                onCopyText = { text -> viewModel.copyTextToClipboard(text) }
             )
 
             AppSection.SETTINGS -> SettingsScreen(
@@ -1164,7 +1196,9 @@ private fun JarvisSectionContent(
                 onTransformUiStyle = onTransformUiStyle,
                 onConfirmPendingUiPreview = viewModel::confirmPendingUiPreview,
                 onCancelPendingUiPreview = viewModel::cancelPendingUiPreview,
-                onResetUiToDefault = viewModel::resetUiToDefault
+                onResetUiToDefault = viewModel::resetUiToDefault,
+                onCopyHistoryItem = { text -> viewModel.copyTextToClipboard(text) },
+                onClearCopyHistory = viewModel::clearCopyHistory
             )
         }
     }

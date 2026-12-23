@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Key
@@ -66,7 +67,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.material3.Surface
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.ui.unit.dp
+import com.example.ai.ClipboardCommandHelper
 import com.example.data.model.AssistantVoicePersona
 import com.example.data.model.AutoChatAppScope
 import com.example.data.model.JarvisSettings
@@ -149,6 +153,8 @@ fun SettingsScreen(
     onConfirmPendingUiPreview: () -> Unit = {},
     onCancelPendingUiPreview: () -> Unit = {},
     onResetUiToDefault: () -> Unit = {},
+    onCopyHistoryItem: (String) -> Unit = {},
+    onClearCopyHistory: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -1385,6 +1391,85 @@ fun SettingsScreen(
                 onCancelPendingPreview = onCancelPendingUiPreview,
                 onResetToDefaultUi = onResetUiToDefault
             )
+        }
+
+        // Local Copy History (last 20 copied items, tap any item to copy again)
+        item {
+            HudGlassCard(borderColor = ArcCyan.copy(alpha = 0.45f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "COPY HISTORY (${uiState.copyHistory.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = ArcCyan
+                    )
+                    if (uiState.copyHistory.isNotEmpty()) {
+                        TextButton(
+                            onClick = onClearCopyHistory,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("clear_copy_history_button")
+                        ) {
+                            Text("Clear", color = DangerCrimson, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                if (uiState.copyHistory.isEmpty()) {
+                    Text(
+                        text = "Say \"Copy this\" or tap Copy on any Mars reply. Your last 20 copied items appear here locally.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        uiState.copyHistory.forEach { entry ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = HudGlassPanel,
+                                border = BorderStroke(1.dp, HudBorderMuted),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clickable { onCopyHistoryItem(entry.text) }
+                                    .testTag("copy_history_item_${entry.id}")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = ClipboardCommandHelper.formatPreview(entry.text, 90),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = TextPrimary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = dateFormat.format(Date(entry.timestamp)),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = TextSecondary
+                                        )
+                                    }
+                                    Icon(
+                                        imageVector = Icons.Filled.ContentCopy,
+                                        contentDescription = "Copy again",
+                                        tint = ArcCyan,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Local jarvis_data.json Storage & Portability

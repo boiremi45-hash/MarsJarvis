@@ -29,21 +29,20 @@ class UniversalStepExecutor(
     @Volatile
     var showMousePointerProvider: () -> Boolean = { true }
 
-    private suspend fun animatePointerIfEnabled(x: Float, y: Float) {
+    private suspend fun emitExactTapRipple(x: Float, y: Float) {
         if (!showMousePointerProvider()) return
+        // Hide fake cursor arrow during real taps; show ripple strictly at the exact tapped center
         JarvisSystemBridge.emitVisualGuide(
-            VisualGuideCommand.MoveAndTap(x = x, y = y, showPointer = true)
+            VisualGuideCommand.MoveAndTap(x = x, y = y, showPointer = false)
         )
-        delay(340L)
     }
 
-    private suspend fun animatePointerToNodeIfEnabled(
+    private suspend fun tapResolvedNodeWithCalibration(
         accService: JarvisAccessibilityService,
-        target: String
-    ) {
-        if (!showMousePointerProvider() || target.isBlank()) return
-        val bounds = accService.findNodeBoundsByTarget(target) ?: return
-        animatePointerIfEnabled(bounds.exactCenterX(), bounds.exactCenterY())
+        resolved: JarvisAccessibilityService.ResolvedScreenNode
+    ): Boolean {
+        emitExactTapRipple(resolved.bounds.exactCenterX(), resolved.bounds.exactCenterY())
+        return accService.tapNodeByRealBounds(resolved)
     }
 
     suspend fun executeStep(
@@ -295,11 +294,16 @@ class UniversalStepExecutor(
                     var typedOk = false
                     for (attempt in 0..TaskCheckpointHelper.MAX_STEP_RETRIES) {
                         if (hint.isNotBlank()) {
-                            animatePointerToNodeIfEnabled(accService, hint)
-                            if (!accService.clickNodeByTarget(hint) && (attempt == 0 || attempt == 3)) {
+                            val hintNode = accService.findBestVisibleNodeByTarget(hint)
+                            val focused = if (hintNode != null) {
+                                tapResolvedNodeWithCalibration(accService, hintNode)
+                            } else {
+                                false
+                            }
+                            if (!focused && (attempt == 0 || attempt == 3)) {
                                 val visionHit = visionLocator.findElementOnScreen(hint, "TYPE", traceSummary)
                                 if (visionHit.found) {
-                                    animatePointerIfEnabled(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
+                                    emitExactTapRipple(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
                                     accService.tapAtCoordinates(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
                                     delay(350L)
                                 }
@@ -619,11 +623,15 @@ class UniversalStepExecutor(
         traceSummary: String,
         allowVision: Boolean
     ): Boolean {
-        animatePointerToNodeIfEnabled(accService, "Search")
         if (accService.typeIntoField(query, "search")) return true
 
-        val focusedByNode = accService.clickNodeByTarget("Search") ||
-            accService.clickNodeByTarget("Find")
+        val searchNode = accService.findBestVisibleNodeByTarget("Search")
+            ?: accService.findBestVisibleNodeByTarget("Find")
+        val focusedByNode = if (searchNode != null) {
+            tapResolvedNodeWithCalibration(accService, searchNode)
+        } else {
+            false
+        }
         if (!focusedByNode && allowVision) {
             val visionHit = visionLocator.findElementOnScreen(
                 "Search icon, magnifying glass, or search bar",
@@ -631,7 +639,7 @@ class UniversalStepExecutor(
                 traceSummary
             )
             if (visionHit.found) {
-                animatePointerIfEnabled(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
+                emitExactTapRipple(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
                 accService.tapAtCoordinates(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
             }
         }
@@ -716,7 +724,7 @@ class UniversalStepExecutor(
 
             val pickedNode = orderedItems.getOrNull(ordinal - 1)
             if (pickedNode != null) {
-                animatePointerIfEnabled(pickedNode.centerX.toFloat(), pickedNode.centerY.toFloat())
+                emitExactTapRipple(pickedNode.centerX.toFloat(), pickedNode.centerY.toFloat())
                 val tapped = accService.tapAtCoordinates(
                     pickedNode.centerX.toFloat(),
                     pickedNode.centerY.toFloat()
@@ -741,7 +749,7 @@ class UniversalStepExecutor(
                     executionTrace = traceSummary
                 )
                 if (visionHit.found) {
-                    animatePointerIfEnabled(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
+                    emitExactTapRipple(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
                     val tapped = accService.tapAtCoordinates(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
                     if (tapped) {
                         delay(750L)
@@ -801,13 +809,13 @@ class UniversalStepExecutor(
             val hit = if (attempt == 0 || attempt == 3) {
                 tryNodeThenVisionTap(targetDescription, actionVerb, accService, traceSummary)
             } else {
-                animatePointerToNodeIfEnabled(accService, targetDescription)
-                if (accService.clickNodeByTarget(targetDescription)) {
+                val resolved = accService.findBestVisibleNodeByTarget(targetDescription)
+                if (resolved != null && tapResolvedNodeWithCalibration(accService, resolved)) {
                     delay(500L)
                     HybridStepExecutionResult(
                         success = true,
-                        message = "Tapped \"$targetDescription\" via Accessibility Node.",
-                        methodUsed = "ACCESSIBILITY_NODE"
+                        message = "Tapped \"${resolved.label}\" via real Accessibility bounds.",
+                        methodUsed = "ACCESSIBILITY_REAL_BOUNDS"
                     )
                 } else {
                     null
@@ -817,6 +825,17 @@ class UniversalStepExecutor(
             if (attempt < TaskCheckpointHelper.MAX_STEP_RETRIES) {
                 delay(TaskCheckpointHelper.RETRY_DELAY_MS)
             }
+        }
+
+        // Scroll + 150ms settle before falling back
+        val scrolledMatch = accService.scrollUntilTargetVisible(targetDescription, maxScrolls = 2, settleMs = 150L)
+        if (scrolledMatch != null && tapResolvedNodeWithCalibration(accService, scrolledMatch)) {
+            delay(500L)
+            return HybridStepExecutionResult(
+                success = true,
+                message = "Scrolled and tapped \"${scrolledMatch.label}\" via real Accessibility bounds.",
+                methodUsed = "ACCESSIBILITY_REAL_BOUNDS"
+            )
         }
 
         // Fallback: small scroll down, tap center to dismiss popup, wait 2s more, check again
@@ -832,19 +851,19 @@ class UniversalStepExecutor(
         accService: JarvisAccessibilityService,
         traceSummary: String
     ): HybridStepExecutionResult? {
-        animatePointerToNodeIfEnabled(accService, targetDescription)
-        if (accService.clickNodeByTarget(targetDescription)) {
+        val resolved = accService.findBestVisibleNodeByTarget(targetDescription)
+        if (resolved != null && tapResolvedNodeWithCalibration(accService, resolved)) {
             delay(500L)
             return HybridStepExecutionResult(
                 success = true,
-                message = "Tapped \"$targetDescription\" via Accessibility Node.",
-                methodUsed = "ACCESSIBILITY_NODE"
+                message = "Tapped \"${resolved.label}\" via real Accessibility bounds.",
+                methodUsed = "ACCESSIBILITY_REAL_BOUNDS"
             )
         }
 
         val visionHit = visionLocator.findElementOnScreen(targetDescription, actionVerb, traceSummary)
         if (visionHit.found) {
-            animatePointerIfEnabled(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
+            emitExactTapRipple(visionHit.xPx.toFloat(), visionHit.yPx.toFloat())
             val tapped = accService.tapAtCoordinates(
                 visionHit.xPx.toFloat(),
                 visionHit.yPx.toFloat()

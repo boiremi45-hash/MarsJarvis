@@ -18,6 +18,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.ClearAll
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Hearing
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Stop
@@ -30,8 +32,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.ui.text.style.TextOverflow
+import com.example.ai.ClipboardCommandHelper
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -77,6 +81,7 @@ fun VoiceConsoleScreen(
     onRequestAudioPermission: () -> Unit,
     onStopAutoChat: () -> Unit = {},
     onClearAutoChatDebugLog: () -> Unit = {},
+    onCopyText: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var commandText by rememberSaveable { mutableStateOf("") }
@@ -384,6 +389,49 @@ fun VoiceConsoleScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = SignalEmerald
                     )
+                    if (entry.response.isNotBlank()) {
+                        val codeBlock = ClipboardCommandHelper.extractCodeBlock(entry.response)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(
+                                onClick = { onCopyText(entry.response) },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("voice_copy_button_${entry.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.ContentCopy,
+                                    contentDescription = "Copy Mars reply",
+                                    tint = ArcCyan,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.size(4.dp))
+                                Text("Copy", color = ArcCyan, style = MaterialTheme.typography.labelMedium)
+                            }
+                            if (!codeBlock.isNullOrBlank()) {
+                                TextButton(
+                                    onClick = { onCopyText(codeBlock) },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("voice_copy_code_button_${entry.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Code,
+                                        contentDescription = "Copy code block",
+                                        tint = SignalEmerald,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.size(4.dp))
+                                    Text("Copy Code", color = SignalEmerald, style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -17,6 +17,7 @@ import com.example.data.model.JarvisSettings
 import com.example.data.model.TaskPriority
 import com.example.data.repository.AiProviderPreference
 import com.example.data.repository.ApiKeyRepository
+import com.example.data.repository.CopyHistoryEntry
 import com.example.data.repository.FloatingOrbBackground
 import com.example.data.repository.JarvisMemoryRepository
 import com.example.data.repository.MemoryStorageMeta
@@ -168,7 +169,10 @@ data class JarvisUiState(
     val uiRebuildState: UiRebuildState = UiRebuildState(),
     // 13. Free direct HTTP image generation state (Pollinations.ai + Picsum backup)
     val imageGenState: ImageGenUiState = ImageGenUiState.Idle,
-    val customImageApiUrl: String = ""
+    val customImageApiUrl: String = "",
+    // 14. Copy History (local-only DataStore, last 20 items) + Accessibility Gate Popup
+    val copyHistory: List<CopyHistoryEntry> = emptyList(),
+    val showAccessibilityRequiredPopup: Boolean = false
 )
 
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
@@ -328,4 +332,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun cancelPendingUiPreview() = controller.cancelPendingUiPreview()
     fun resetUiToDefault() = controller.resetUiToDefault()
     fun forceCloseMarsNow() = controller.closeMarsNow()
+
+    // 11. Copy to Keyboard / Clipboard History & Accessibility Popup
+    fun copyTextToClipboard(text: String) = controller.copyTextToClipboard(text)
+    fun clearCopyHistory() = controller.clearCopyHistory()
+    fun dismissAccessibilityPopup() = controller.dismissAccessibilityPopup()
 }
